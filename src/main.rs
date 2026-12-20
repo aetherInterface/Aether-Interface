@@ -263,12 +263,12 @@ pub fn dispatch_desktop_icon_message(
     })
 }
 
-pub fn dispatch_lock_screen_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+pub fn dispatch_lock_screen_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     APP.with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(app) = opt.as_deref_mut() {
                 app.lock_screen
-                    .handle_message(msg, wparam, lparam, &app.media_svc);
+                    .handle_message(hwnd, msg, wparam, lparam, &app.media_svc);
             }
         }
     });

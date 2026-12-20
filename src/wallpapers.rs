@@ -326,13 +326,15 @@ pub fn apply_preset_wallpaper_async(index: usize) -> Option<[u8; 3]> {
     let preset = *WALLPAPER_PRESETS.get(index)?;
     if let Some(asset_name) = preset.asset_file {
         if let Some(src) = resolve_bundled_wallpaper_path(asset_name) {
-            // Cache lossless 4K PNG copy in AppData so Windows NEVER applies 85% JPEG re-compression blur!
+            // Cache lossless native 4K UHD PNG copy in AppData so Windows NEVER applies 85% JPEG blur!
             let stem = Path::new(asset_name)
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| format!("nb_{}", index));
-            let png_cache = wallpapers_dir().join(format!("{}_4k_lossless.png", stem));
+            let old_cache = wallpapers_dir().join(format!("{}_4k_lossless.png", stem));
+            let png_cache = wallpapers_dir().join(format!("{}_4k_uhd_v5.png", stem));
             std::thread::spawn(move || {
+                let _ = std::fs::remove_file(&old_cache);
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }

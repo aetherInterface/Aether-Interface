@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
@@ -53,7 +53,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: Pantalla de bloqueo estilo iPhone sin contrasena con fondo de Aether y transicion 240 Hz (Ctrl+Alt+L) + arreglo total en juegos pantalla completa (Rocket League sin cuadro negro ni raton bloqueado)."
+    notes        = "Aether Interface Pro v${ver}: 8 fondos nativos 4K UHD (3840x2160) ray-traced de estudio, rediseño completo Apple Studio de Ajustes con controles glass, Widgets iPhone arrastrables a TODAS las pantallas y Bloqueo iPhone multi-monitor ultra-fluido 240 Hz por GPU."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

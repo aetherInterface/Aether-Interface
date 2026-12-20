@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_LEADING;
@@ -32,9 +32,9 @@ use crate::gfx::{
 use crate::media_audio::{format_net_speed, AudioCommand, LiveSystemState, MediaAudioService};
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
-    anchor_widget_above_desktop, copy_text_to_clipboard, downloads_dir_path, get_dpi_scale,
-    get_primary_monitor_rect, get_system_uptime_secs, launch_path, list_local_drives,
-    query_disk_c_usage, read_clipboard_text, DriveUsage,
+    anchor_widget_above_desktop, copy_text_to_clipboard, downloads_dir_path, get_all_monitor_rects,
+    get_dpi_scale, get_monitor_rect_for_point, get_system_uptime_secs, launch_path,
+    list_local_drives, query_disk_c_usage, read_clipboard_text, DriveUsage,
 };
 
 const WIDGET_CLASS: &str = "AetherDesktopWidgetWnd";
@@ -288,15 +288,14 @@ impl WidgetManager {
         }
     }
 
-    /// Re-clamps all desktop widgets inside the primary monitor cleanly after a resolution / display change.
+    /// Re-clamps all desktop widgets cleanly to their nearest connected monitor (supports multi-monitor!).
     pub fn clamp_all_to_monitor(&mut self, cfg: &mut AppConfig) {
-        let mon = get_primary_monitor_rect();
+        let mons: Vec<RECT> = get_all_monitor_rects().into_iter().map(|(r, _)| r).collect();
         let mut changed = false;
         for (&kind, sw) in self.widgets.iter_mut() {
             let w_px = (sw.w_dip * sw.dpi_scale).round() as i32;
             let h_px = (sw.h_dip * sw.dpi_scale).round() as i32;
-            let nx = sw.x_px.clamp(mon.left, (mon.right - w_px).max(mon.left));
-            let ny = sw.y_px.clamp(mon.top, (mon.bottom - h_px).max(mon.top));
+            let (nx, ny) = clamp_rect_to_nearest_monitor(sw.x_px, sw.y_px, w_px, h_px, &mons);
             if nx != sw.x_px || ny != sw.y_px {
                 sw.x_px = nx;
                 sw.y_px = ny;
@@ -623,7 +622,7 @@ impl WidgetManager {
                             (sw.h_dip * sw.dpi_scale).round() as i32,
                         )
                     };
-                    let (nx, ny, did_snap) = self.snap_position(kind, raw_x, raw_y, w_px, h_px);
+                    let (nx, ny, did_snap) = self.snap_position(kind, raw_x, raw_y, w_px, h_px, Some(pt));
                     if let Some(sw) = self.widgets.get_mut(&kind) {
                         if (nx - sw.x_px).abs() > 2 || (ny - sw.y_px).abs() > 2 {
                             sw.drag_moved = true;
@@ -668,9 +667,29 @@ impl WidgetManager {
                         let dpi = sw.dpi_scale;
                         let (wd, hd, sv) = (sw.w_dip, sw.h_dip, sw.size_variant);
                         if moved {
+                            // Settle cleanly inside whichever connected monitor the widget was dropped onto!
+                            let mons: Vec<RECT> = get_all_monitor_rects().into_iter().map(|(r, _)| r).collect();
+                            let w_px = (wd * dpi).round() as i32;
+                            let h_px = (hd * dpi).round() as i32;
+                            let (fx, fy) = clamp_rect_to_nearest_monitor(x, y, w_px, h_px, &mons);
+                            sw.x_px = fx;
+                            sw.y_px = fy;
+                            if fx != x || fy != y {
+                                unsafe {
+                                    let _ = SetWindowPos(
+                                        sw.hwnd,
+                                        HWND_NOTOPMOST,
+                                        fx,
+                                        fy,
+                                        0,
+                                        0,
+                                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                                    );
+                                }
+                            }
                             let p = cfg.widget_placement_mut(kind);
-                            p.x = x;
-                            p.y = y;
+                            p.x = fx;
+                            p.y = fy;
                             cfg.save();
                             actions.push(AppAction::SyncDesktopIcons);
                         }
@@ -1231,18 +1250,32 @@ impl WidgetManager {
         }
     }
 
-    fn snap_position(&self, moving: WidgetKind, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, bool) {
-        let mon = get_primary_monitor_rect();
-        let mut sx = x.clamp(mon.left, (mon.right - w).max(mon.left));
+    fn snap_position(
+        &self,
+        moving: WidgetKind,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        cursor_pt: Option<POINT>,
+    ) -> (i32, i32, bool) {
+        // Multi-monitor free drag: resolve the monitor under the cursor (or widget center),
+        // allow seamless gliding across touching monitor seams, and clamp to the virtual desktop!
+        let focus_pt = cursor_pt.unwrap_or(POINT { x: x + w / 2, y: y + h / 2 });
+        let mon = get_monitor_rect_for_point(focus_pt);
+        let vbounds = crate::shell::get_virtual_desktop_bounds();
+
+        let mut sx = x.clamp(vbounds.left, (vbounds.right - w).max(vbounds.left));
         let mut sy = y.clamp(mon.top, (mon.bottom - h).max(mon.top));
 
-        sx = ((sx + 6) / 12) * 12;
-        sy = ((sy + 6) / 12) * 12;
+        // 12px magnetic grid aligned relative to the active monitor's origin (works cleanly with negative/secondary coords!)
+        sx = mon.left + ((sx - mon.left).div_euclid(12) * 12);
+        sy = mon.top + ((sy - mon.top).div_euclid(12) * 12);
 
         const SNAP: i32 = 14;
         const GAP: i32 = 12;
         let mut snapped = false;
-        // Snap gently to 24px Apple desktop outer margins
+        // Snap gently to 24px Apple desktop outer margins on ANY monitor!
         if (sx - (mon.left + 24)).abs() <= SNAP {
             sx = mon.left + 24;
             snapped = true;
@@ -1252,6 +1285,9 @@ impl WidgetManager {
         }
         if (sy - (mon.top + 24)).abs() <= SNAP {
             sy = mon.top + 24;
+            snapped = true;
+        } else if ((sy + h) - (mon.bottom - 24)).abs() <= SNAP {
+            sy = mon.bottom - 24 - h;
             snapped = true;
         }
 
@@ -3313,9 +3349,63 @@ fn is_nyse_market_open(utc_dow: u16, utc_hour: u16, utc_min: u16, month: u16) ->
     mins >= open_utc && mins < close_utc
 }
 
+fn clamp_rect_to_nearest_monitor(x: i32, y: i32, w: i32, h: i32, monitors: &[RECT]) -> (i32, i32) {
+    if monitors.is_empty() {
+        return (x, y);
+    }
+    let cx = x + w / 2;
+    let cy = y + h / 2;
+    let mut best = monitors[0];
+    let mut best_dist = i64::MAX;
+    for &m in monitors {
+        let dx = if cx < m.left {
+            (m.left - cx) as i64
+        } else if cx > m.right {
+            (cx - m.right) as i64
+        } else {
+            0
+        };
+        let dy = if cy < m.top {
+            (m.top - cy) as i64
+        } else if cy > m.bottom {
+            (cy - m.bottom) as i64
+        } else {
+            0
+        };
+        let d2 = dx * dx + dy * dy;
+        if d2 < best_dist {
+            best_dist = d2;
+            best = m;
+        }
+    }
+    let fx = x.clamp(best.left, (best.right - w).max(best.left));
+    let fy = y.clamp(best.top, (best.bottom - h).max(best.top));
+    (fx, fy)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multi_monitor_widget_clamping_preserves_secondary_displays() {
+        let mons = [
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+            RECT { left: 1920, top: 0, right: 3840, bottom: 1080 },
+        ];
+        // Widget dropped on Monitor 2 stays on Monitor 2!
+        assert_eq!(clamp_rect_to_nearest_monitor(2100, 120, 200, 200, &mons), (2100, 120));
+        // Widget straddling right edge of Monitor 2 clamps cleanly inside Monitor 2
+        assert_eq!(clamp_rect_to_nearest_monitor(3750, 950, 200, 200, &mons), (3640, 880));
+        // Widget on a disconnected Monitor 3 is rescued cleanly onto nearest Monitor 2
+        assert_eq!(clamp_rect_to_nearest_monitor(4200, 100, 200, 200, &mons), (3640, 100));
+        // Negative-coordinate left monitor works too
+        let left_mons = [
+            RECT { left: -1920, top: 0, right: 0, bottom: 1080 },
+            RECT { left: 0, top: 0, right: 1920, bottom: 1080 },
+        ];
+        assert_eq!(clamp_rect_to_nearest_monitor(-1800, 80, 200, 200, &left_mons), (-1800, 80));
+    }
 
     #[test]
     fn gregorian_calendar_math_is_exact() {

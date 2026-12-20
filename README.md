@@ -1,17 +1,17 @@
-# 🚀 Aether Interface Pro (v1.0.4)
+# 🚀 Aether Interface Pro (v1.0.5)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~15 MB` de RAM, `~0%` CPU en reposo, `~0.30 ms/frame`).
 
-## ✨ Novedades v1.0.2
-- **Cursor nativo estilo macOS Sequoia (0% CPU / 0 MB RAM):** reemplaza los cursores de Windows a nivel de plano hardware (`SetSystemCursor` / `SPI_SETCURSORS`) sin impacto en FPS ni en juegos, con copia de seguridad y restauración automática al cerrar o usar `--restore`.
-- **8 Fondos exclusivos Nano Banana 3:** galería integrada con previsualización real en **Ajustes → Fondos 4K** (`Liquid Glass Cobalto`, `VisionOS Zafiro`, `Obsidiana Amatista`, `Titanio Solar`, `Aurora Esmeralda`, `Sakura Crepúsculo`, `Rubí Obsidiana` y `Titanio Ártico`) + 8 sedas 4K procedurales.
-- **Escritorio macOS perfeccionado:** deselección automática al abrir un acceso directo o cambiar de ventana + **caja de selección arrastrando (Marquee)** a 240 Hz con multi-selección y arrastre en grupo.
-- **Acabado Liquid Glass mejorado en toda la interfaz:** sombras suaves de 6 capas y biseles ópticos especulares en Dock, Isla Dinámica, 12 Widgets iPhone, Spotlight, Stack de carpetas y Ajustes.
-- **Mixer completo en la Isla Dinámica:** volumen individual de todas las apps abiertas con scroll y selector instantáneo de salidas (altavoces) y entradas (micrófono) con ganancia y mute.
+## ✨ Novedades v1.0.5
+- **8 Fondos nativos 4K UHD (`3840×2160`) de estudio:** renderizados pixel a pixel a resolución 4K real (sin reescalados ni desenfoque) con ray-tracing 3D, biseles ópticos, cristal estriado y paisajes alpinos con aurora boreal + caché PNG sin pérdidas (`JPEGImportQuality = 100`).
+- **Rediseño Apple Studio de Ajustes:** nuevos controles de cristal líquido (interruptores especulares iOS 18, selectores segmentados empotrados, teclas 3D Magic Keyboard, tarjetas con iconos, barras en vivo de RAM/CPU en la barra lateral y pie de acciones glass refinado).
+- **Bloqueo iPhone multi-monitor ultra-fluido a 240 Hz (`Ctrl+Alt+L`):** cubre **todas las pantallas conectadas** simultáneamente con tu fondo de Aether sincronizado, reloj estilo iPhone iOS 18, física de resorte y deslizamiento GPU por compositor (`< 0.1 ms/frame`).
+- **Widgets iPhone en todas las pantallas:** arrastra y guarda libremente los 12 widgets en cualquier monitor conectado con imantado inteligente a bordes y recuperación automática si desconectas un monitor.
+- **Compatibilidad total con juegos en pantalla completa:** ocultación limpia de Dock e Isla en juegos DirectX/Vulkan (ej. Rocket League) sin cuadros negros ni bloqueo del ratón.
 
 ## 📦 Instalación rápida
-1. Descarga **`AetherInterface-1.0.2-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; si ya tenías `v1.0.0` o `v1.0.1`, se actualiza automáticamente conservando tus ajustes).
+1. Descarga **`AetherInterface-1.0.5-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; si ya tenías una versión anterior, se actualiza automáticamente conservando tus ajustes).
 3. Para recibir futuras actualizaciones automáticamente, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones**.
 
 ## 🧩 Funciones principales

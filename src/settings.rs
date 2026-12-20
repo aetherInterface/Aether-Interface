@@ -355,53 +355,65 @@ impl SettingsWindow {
             s.d2d.clone()
         };
 
-        // 1. Main Pro Dark-Glass Frame
-        draw_soft_shadow(&d2d, card, 22.0, 12.0, 6.0, 0.60);
-        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: 22.0, radiusY: 22.0 };
+        // 1. Main Apple Sequoia Studio Obsidian-Glass Frame
+        draw_soft_shadow(&d2d, card, 24.0, 14.0, 7.0, 0.64);
+        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: 24.0, radiusY: 24.0 };
         if let Some(bg) = linear_gradient_brush(
             &d2d,
             D2D_POINT_2F { x: card.left, y: card.top },
             D2D_POINT_2F { x: card.right, y: card.bottom },
-            rgba(15, 17, 24, 0.98),
-            rgba(10, 11, 16, 0.99),
+            rgba(16, 18, 26, 0.985),
+            rgba(9, 10, 15, 0.995),
         ) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
-        // Subtle accent-synced ambient glow in top-right studio header + Liquid Glass 3-stop rim
+        // Dual studio ambient light blooms + Liquid Glass specular rim
         let [ar, ag, ab] = cfg.accent_rgb();
-        draw_soft_glow_ellipse(&d2d, card.right - 120.0, card.top + 48.0, 190.0, 96.0, ar, ag, ab, 0.16);
-        draw_liquid_glass_rim(&d2d, card, 22.0, 0.34, 0.12, 0.20, 1.05);
-        // Subtle top glass rim highlight
-        if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.26)) {
+        draw_soft_glow_ellipse(&d2d, card.right - 130.0, card.top + 42.0, 220.0, 110.0, ar, ag, ab, 0.14);
+        draw_soft_glow_ellipse(&d2d, card.left + 90.0, card.bottom - 50.0, 170.0, 95.0, ar, ag, ab, 0.08);
+        draw_liquid_glass_rim(&d2d, card, 24.0, 0.36, 0.12, 0.22, 1.1);
+        if let Some(hl) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: card.left + 40.0, y: card.top + 1.0 },
+            D2D_POINT_2F { x: card.right - 40.0, y: card.top + 1.0 },
+            rgba(255, 255, 255, 0.06),
+            rgba(255, 255, 255, 0.32),
+        ) {
             unsafe {
                 d2d.DrawLine(
-                    D2D_POINT_2F { x: card.left + 26.0, y: card.top + 1.0 },
-                    D2D_POINT_2F { x: card.right - 26.0, y: card.top + 1.0 },
+                    D2D_POINT_2F { x: card.left + 28.0, y: card.top + 1.0 },
+                    D2D_POINT_2F { x: card.right - 28.0, y: card.top + 1.0 },
                     &hl,
-                    0.85,
+                    0.9,
                     None,
                 );
             }
         }
 
-        // 2. Left Navigation Sidebar (222px)
-        let side_w = 222.0;
+        // 2. Left Frosted Studio Navigation Sidebar (226px)
+        let side_w = 226.0;
         let side_rect = D2D_RECT_F {
             left: card.left,
             top: card.top,
             right: card.left + side_w,
             bottom: card.bottom,
         };
-        if let Some(sbg) = solid_brush(&d2d, rgba(255, 255, 255, 0.028)) {
+        if let Some(sbg) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: side_rect.left, y: side_rect.top },
+            D2D_POINT_2F { x: side_rect.left, y: side_rect.bottom },
+            rgba(255, 255, 255, 0.036),
+            rgba(255, 255, 255, 0.016),
+        ) {
             unsafe {
-                d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: side_rect, radiusX: 22.0, radiusY: 22.0 }, &sbg);
+                d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: side_rect, radiusX: 24.0, radiusY: 24.0 }, &sbg);
                 d2d.FillRectangle(
-                    &D2D_RECT_F { left: side_rect.right - 22.0, top: side_rect.top, right: side_rect.right, bottom: side_rect.bottom },
+                    &D2D_RECT_F { left: side_rect.right - 24.0, top: side_rect.top, right: side_rect.right, bottom: side_rect.bottom },
                     &sbg,
                 );
             }
         }
-        if let Some(div) = solid_brush(&d2d, rgba(255, 255, 255, 0.08)) {
+        if let Some(div) = solid_brush(&d2d, rgba(255, 255, 255, 0.075)) {
             unsafe {
                 d2d.DrawLine(
                     D2D_POINT_2F { x: side_rect.right, y: card.top + 1.0 },
@@ -413,18 +425,19 @@ impl SettingsWindow {
             }
         }
 
-        // App Brand Identity in Sidebar Header (Vector Prism Logo)
-        let logo_r = D2D_RECT_F { left: card.left + 18.0, top: card.top + 18.0, right: card.left + 48.0, bottom: card.top + 48.0 };
+        // App Brand Identity in Sidebar Header (Luminous Vector Prism Emblem)
+        let logo_r = D2D_RECT_F { left: card.left + 18.0, top: card.top + 18.0, right: card.left + 50.0, bottom: card.top + 50.0 };
+        draw_soft_glow_ellipse(&d2d, logo_r.left + 16.0, logo_r.top + 16.0, 26.0, 26.0, ar, ag, ab, 0.30);
         if let Some(lbg) = linear_gradient_brush(
             &d2d,
             D2D_POINT_2F { x: logo_r.left, y: logo_r.top },
             D2D_POINT_2F { x: logo_r.right, y: logo_r.bottom },
-            rgba(74, 144, 255, 1.0),
-            rgba(168, 72, 248, 1.0),
+            rgba(74, 152, 255, 1.0),
+            rgba(162, 68, 248, 1.0),
         ) {
-            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: logo_r, radiusX: 9.0, radiusY: 9.0 }, &lbg); }
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: logo_r, radiusX: 10.0, radiusY: 10.0 }, &lbg); }
         }
-        // Crisp geometric A-prism emblem inside brand icon
+        draw_liquid_glass_rim(&d2d, logo_r, 10.0, 0.48, 0.16, 0.22, 0.9);
         if let Some(wb) = solid_brush(&d2d, rgba(255, 255, 255, 0.98)) {
             let lcx = (logo_r.left + logo_r.right) * 0.5;
             let lcy = (logo_r.top + logo_r.bottom) * 0.5;
@@ -438,90 +451,98 @@ impl SettingsWindow {
             gfx,
             &d2d,
             "Aether",
-            D2D_RECT_F { left: logo_r.right + 10.0, top: card.top + 16.0, right: side_rect.right - 12.0, bottom: card.top + 35.0 },
-            15.0,
+            D2D_RECT_F { left: logo_r.right + 11.0, top: card.top + 16.0, right: side_rect.right - 12.0, bottom: card.top + 35.0 },
+            15.5,
             weight_bold(),
             rgba(255, 255, 255, 0.98),
         );
         draw_text_left(
             gfx,
             &d2d,
-            "Interface Pro · 240 Hz",
-            D2D_RECT_F { left: logo_r.right + 10.0, top: card.top + 34.0, right: side_rect.right - 12.0, bottom: card.top + 49.0 },
-            10.5,
+            &format!("Pro v{} · 240 Hz", CURRENT_VERSION),
+            D2D_RECT_F { left: logo_r.right + 11.0, top: card.top + 35.0, right: side_rect.right - 12.0, bottom: card.top + 50.0 },
+            10.4,
             weight_medium(),
             rgba(255, 255, 255, 0.46),
         );
 
-        // Top-right clean vector Close button (×)
+        // Top-right crisp Studio Glass Close button (×)
         let close_r = D2D_RECT_F { left: card.right - 44.0, top: card.top + 16.0, right: card.right - 16.0, bottom: card.top + 44.0 };
         let close_hov = self.is_hovered(close_r);
+        let c_center = D2D_POINT_2F { x: (close_r.left + close_r.right) * 0.5, y: (close_r.top + close_r.bottom) * 0.5 };
         if let Some(cbg) = solid_brush(
             &d2d,
-            if close_hov { rgba(255, 69, 58, 0.90) } else { rgba(255, 255, 255, 0.08) },
+            if close_hov { rgba(255, 69, 58, 0.92) } else { rgba(255, 255, 255, 0.075) },
         ) {
-            unsafe {
-                d2d.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: (close_r.left + close_r.right) * 0.5, y: (close_r.top + close_r.bottom) * 0.5 },
-                        radiusX: 13.0,
-                        radiusY: 13.0,
-                    },
-                    &cbg,
-                );
-            }
+            unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: c_center, radiusX: 13.0, radiusY: 13.0 }, &cbg); }
+        }
+        if let Some(cbd) = solid_brush(&d2d, rgba(255, 255, 255, if close_hov { 0.35 } else { 0.14 })) {
+            unsafe { d2d.DrawEllipse(&D2D1_ELLIPSE { point: c_center, radiusX: 13.0, radiusY: 13.0 }, &cbd, 0.9, None); }
         }
         if let Some(xb) = solid_brush(&d2d, rgba(255, 255, 255, if close_hov { 0.99 } else { 0.72 })) {
-            let cx = (close_r.left + close_r.right) * 0.5;
-            let cy = (close_r.top + close_r.bottom) * 0.5;
             unsafe {
-                d2d.DrawLine(D2D_POINT_2F { x: cx - 4.2, y: cy - 4.2 }, D2D_POINT_2F { x: cx + 4.2, y: cy + 4.2 }, &xb, 1.5, &gfx.round_stroke);
-                d2d.DrawLine(D2D_POINT_2F { x: cx + 4.2, y: cy - 4.2 }, D2D_POINT_2F { x: cx - 4.2, y: cy + 4.2 }, &xb, 1.5, &gfx.round_stroke);
+                d2d.DrawLine(D2D_POINT_2F { x: c_center.x - 4.0, y: c_center.y - 4.0 }, D2D_POINT_2F { x: c_center.x + 4.0, y: c_center.y + 4.0 }, &xb, 1.5, &gfx.round_stroke);
+                d2d.DrawLine(D2D_POINT_2F { x: c_center.x + 4.0, y: c_center.y - 4.0 }, D2D_POINT_2F { x: c_center.x - 4.0, y: c_center.y + 4.0 }, &xb, 1.5, &gfx.round_stroke);
             }
         }
         self.hits.push(HitItem { rect: close_r, action: ControlAction::Close });
 
+        // Subtle macOS Sidebar Section Label
+        draw_text_left(
+            gfx, &d2d,
+            tr(lang, "PREFERENCIAS", "PREFERENCES"),
+            D2D_RECT_F { left: card.left + 20.0, top: card.top + 64.0, right: side_rect.right - 14.0, bottom: card.top + 78.0 },
+            9.5, weight_bold(), rgba(255, 255, 255, 0.34),
+        );
+
         let [ar, ag, ab] = cfg.accent_rgb();
         // Sidebar Navigation Tabs with Crisp Vector iOS/macOS Icon Badges
         let tabs = [
-            (SettingsTab::General, tr(lang, "General", "General"), rgba(132, 146, 174, 1.0), rgba(92, 104, 130, 1.0)),
-            (SettingsTab::Dock, "Fluid Dock", rgba(38, 154, 255, 1.0), rgba(8, 108, 232, 1.0)),
-            (SettingsTab::Island, tr(lang, "Isla Dinámica", "Dynamic Island"), rgba(255, 178, 42, 1.0), rgba(235, 118, 10, 1.0)),
-            (SettingsTab::Widgets, "Widgets (iPhone)", rgba(62, 224, 108, 1.0), rgba(28, 174, 72, 1.0)),
-            (SettingsTab::Wallpapers, tr(lang, "Fondos 4K", "4K Wallpapers"), rgba(208, 112, 255, 1.0), rgba(146, 56, 228, 1.0)),
-            (SettingsTab::Updates, tr(lang, "Actualizaciones", "Updates"), rgba(56, 212, 248, 1.0), rgba(14, 132, 232, 1.0)),
+            (SettingsTab::General, tr(lang, "General", "General"), rgba(132, 146, 174, 1.0), rgba(86, 98, 124, 1.0)),
+            (SettingsTab::Dock, "Fluid Dock", rgba(42, 160, 255, 1.0), rgba(10, 106, 232, 1.0)),
+            (SettingsTab::Island, tr(lang, "Isla Dinámica", "Dynamic Island"), rgba(255, 182, 46, 1.0), rgba(235, 114, 10, 1.0)),
+            (SettingsTab::Widgets, "Widgets (iPhone)", rgba(64, 226, 110, 1.0), rgba(26, 172, 72, 1.0)),
+            (SettingsTab::Wallpapers, tr(lang, "Fondos 4K", "4K Wallpapers"), rgba(210, 114, 255, 1.0), rgba(142, 54, 228, 1.0)),
+            (SettingsTab::Updates, tr(lang, "Actualizaciones", "Updates"), rgba(58, 214, 248, 1.0), rgba(14, 128, 232, 1.0)),
         ];
-        // 240 FPS Gliding Sidebar Active Pill + Accent Edge Bar!
-        let glide_top = card.top + 72.0 + self.sidebar_pill_idx * 45.0;
+        // 240 FPS Gliding Sidebar Active Glass Pill + Luminous Accent Bar
+        let nav_top = card.top + 84.0;
+        let glide_top = nav_top + self.sidebar_pill_idx * 44.0;
         let glide_r = D2D_RECT_F {
-            left: card.left + 14.0,
+            left: card.left + 12.0,
             top: glide_top,
-            right: side_rect.right - 14.0,
-            bottom: glide_top + 39.0,
+            right: side_rect.right - 12.0,
+            bottom: glide_top + 38.0,
         };
-        if let Some(ab_b) = solid_brush(&d2d, rgba(ar, ag, ab, 0.24)) {
+        if let Some(ab_b) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: glide_r.left, y: glide_r.top },
+            D2D_POINT_2F { x: glide_r.right, y: glide_r.bottom },
+            rgba(ar, ag, ab, 0.28),
+            rgba(ar, ag, ab, 0.10),
+        ) {
             unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: glide_r, radiusX: 11.0, radiusY: 11.0 }, &ab_b); }
         }
-        if let Some(bar) = solid_brush(&d2d, rgba(ar, ag, ab, 0.98)) {
-            let ind = D2D_RECT_F { left: glide_r.left + 2.0, top: glide_r.top + 9.0, right: glide_r.left + 5.0, bottom: glide_r.bottom - 9.0 };
+        draw_liquid_glass_rim(&d2d, glide_r, 11.0, 0.28, 0.10, 0.14, 0.9);
+        if let Some(bar) = solid_brush(&d2d, rgba(ar, ag, ab, 1.0)) {
+            let ind = D2D_RECT_F { left: glide_r.left + 2.5, top: glide_r.top + 9.0, right: glide_r.left + 5.5, bottom: glide_r.bottom - 9.0 };
             unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ind, radiusX: 1.5, radiusY: 1.5 }, &bar); }
         }
         for (i, &(tab, label, c_top, c_bot)) in tabs.iter().enumerate() {
             let r = D2D_RECT_F {
-                left: card.left + 14.0,
-                top: card.top + 72.0 + i as f32 * 45.0,
-                right: side_rect.right - 14.0,
-                bottom: card.top + 111.0 + i as f32 * 45.0,
+                left: card.left + 12.0,
+                top: nav_top + i as f32 * 44.0,
+                right: side_rect.right - 12.0,
+                bottom: nav_top + 38.0 + i as f32 * 44.0,
             };
             let active = self.tab == tab;
             let hov = self.is_hovered(r);
             if !active && hov {
-                if let Some(ab_b) = solid_brush(&d2d, rgba(255, 255, 255, 0.06)) {
+                if let Some(ab_b) = solid_brush(&d2d, rgba(255, 255, 255, 0.055)) {
                     unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 11.0, radiusY: 11.0 }, &ab_b); }
                 }
             }
-            // Gradient iOS square icon badge
-            let ib = D2D_RECT_F { left: r.left + 10.0, top: r.top + 7.5, right: r.left + 34.0, bottom: r.bottom - 7.5 };
+            let ib = D2D_RECT_F { left: r.left + 10.0, top: r.top + 7.0, right: r.left + 34.0, bottom: r.bottom - 7.0 };
             if let Some(bb) = linear_gradient_brush(
                 &d2d,
                 D2D_POINT_2F { x: ib.left, y: ib.top },
@@ -529,8 +550,9 @@ impl SettingsWindow {
                 c_top,
                 c_bot,
             ) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ib, radiusX: 6.8, radiusY: 6.8 }, &bb); }
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ib, radiusX: 7.0, radiusY: 7.0 }, &bb); }
             }
+            draw_liquid_glass_rim(&d2d, ib, 7.0, 0.34, 0.10, 0.12, 0.75);
             draw_sidebar_tab_icon(gfx, &d2d, tab, ib);
 
             draw_text_left(
@@ -540,7 +562,7 @@ impl SettingsWindow {
                 D2D_RECT_F { left: ib.right + 10.0, top: r.top, right: r.right - 22.0, bottom: r.bottom },
                 13.0,
                 if active { weight_semibold() } else { weight_medium() },
-                if active { rgba(255, 255, 255, 0.98) } else { rgba(255, 255, 255, 0.72) },
+                if active { rgba(255, 255, 255, 0.98) } else { rgba(255, 255, 255, 0.70) },
             );
             if tab == SettingsTab::Updates && matches!(update_status, UpdateStatus::Available(_)) {
                 let bx = r.right - 14.0;
@@ -554,63 +576,122 @@ impl SettingsWindow {
                     }
                 }
                 draw_text_center(
-                    gfx,
-                    &d2d,
-                    "1",
+                    gfx, &d2d, "1",
                     D2D_RECT_F { left: bx - 7.5, top: by - 7.5, right: bx + 7.5, bottom: by + 7.5 },
-                    9.6,
-                    weight_bold(),
-                    rgba(255, 255, 255, 0.99),
+                    9.6, weight_bold(), rgba(255, 255, 255, 0.99),
                 );
             }
             self.hits.push(HitItem { rect: r, action: ControlAction::Tab(tab) });
         }
 
-        // Live Performance Telemetry Card in Bottom-Left Sidebar (Clickable: copies full system diagnostics!)
+        // Studio Live Telemetry Card in Bottom-Left Sidebar (Live RAM & CPU micro-bars · Click to copy diagnostics!)
         let perf = D2D_RECT_F {
-            left: card.left + 14.0,
-            top: card.bottom - 80.0,
-            right: side_rect.right - 14.0,
+            left: card.left + 12.0,
+            top: card.bottom - 94.0,
+            right: side_rect.right - 12.0,
             bottom: card.bottom - 14.0,
         };
         let perf_hov = self.is_hovered(perf);
-        if let Some(pbg) = solid_brush(&d2d, rgba(255, 255, 255, if perf_hov { 0.095 } else { 0.045 })) {
-            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: perf, radiusX: 13.0, radiusY: 13.0 }, &pbg); }
+        if let Some(pbg) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: perf.left, y: perf.top },
+            D2D_POINT_2F { x: perf.left, y: perf.bottom },
+            rgba(255, 255, 255, if perf_hov { 0.085 } else { 0.048 }),
+            rgba(255, 255, 255, if perf_hov { 0.048 } else { 0.022 }),
+        ) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: perf, radiusX: 14.0, radiusY: 14.0 }, &pbg); }
         }
-        if let Some(pbd) = solid_brush(&d2d, if perf_hov { rgba(ar, ag, ab, 0.55) } else { rgba(255, 255, 255, 0.08) }) {
-            unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: perf, radiusX: 13.0, radiusY: 13.0 }, &pbd, 1.0, None); }
+        if perf_hov {
+            if let Some(pbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.60)) {
+                unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: perf, radiusX: 14.0, radiusY: 14.0 }, &pbd, 1.1, None); }
+            }
+        } else {
+            draw_liquid_glass_rim(&d2d, perf, 14.0, 0.18, 0.07, 0.10, 0.9);
+        }
+        // Pulsing emerald status indicator + Header
+        if let Some(dot) = solid_brush(&d2d, rgba(48, 209, 88, 0.96)) {
+            unsafe {
+                d2d.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: perf.left + 14.0, y: perf.top + 14.5 }, radiusX: 3.2, radiusY: 3.2 },
+                    &dot,
+                );
+            }
         }
         draw_text_left(
-            gfx,
-            &d2d,
+            gfx, &d2d,
             if perf_hov {
-                tr(lang, "CLIC: COPIAR INFO", "CLICK: COPY INFO")
+                tr(lang, "COPIAR DIAGNÓSTICO", "COPY DIAGNOSTICS")
             } else {
-                tr(lang, "RENDIMIENTO EN VIVO", "LIVE FOOTPRINT")
+                tr(lang, "MOTOR EN VIVO", "LIVE ENGINE")
             },
-            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 8.0, right: perf.right - 10.0, bottom: perf.top + 22.0 },
-            9.5,
-            weight_bold(),
-            if perf_hov { rgba(ar, ag, ab, 0.98) } else { rgba(255, 255, 255, 0.42) },
+            D2D_RECT_F { left: perf.left + 22.0, top: perf.top + 7.5, right: perf.right - 10.0, bottom: perf.top + 22.0 },
+            9.2, weight_bold(),
+            if perf_hov { rgba(ar, ag, ab, 0.98) } else { rgba(255, 255, 255, 0.44) },
         );
+
+        // RAM row + live micro-bar
         draw_text_left(
-            gfx,
-            &d2d,
-            &format!("RAM: {:.1} MB", live.telemetry.own_ram_mb),
-            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 24.0, right: perf.right - 10.0, bottom: perf.top + 42.0 },
-            12.2,
-            weight_bold(),
-            rgba(48, 209, 88, 0.98),
+            gfx, &d2d, "RAM",
+            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 26.0, right: perf.left + 58.0, bottom: perf.top + 40.0 },
+            10.2, weight_semibold(), rgba(255, 255, 255, 0.56),
         );
+        draw_text_right(
+            gfx, &d2d, &format!("{:.1} MB", live.telemetry.own_ram_mb),
+            D2D_RECT_F { left: perf.left + 54.0, top: perf.top + 26.0, right: perf.right - 12.0, bottom: perf.top + 40.0 },
+            10.6, weight_bold(), rgba(56, 224, 112, 0.98),
+        );
+        let ram_bar = D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 42.5, right: perf.right - 12.0, bottom: perf.top + 46.0 };
+        if let Some(tb) = solid_brush(&d2d, rgba(255, 255, 255, 0.09)) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ram_bar, radiusX: 1.8, radiusY: 1.8 }, &tb); }
+        }
+        let ram_f = (live.telemetry.own_ram_mb / 120.0).clamp(0.08, 1.0);
+        if let Some(fb) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: ram_bar.left, y: ram_bar.top },
+            D2D_POINT_2F { x: ram_bar.right, y: ram_bar.top },
+            rgba(48, 209, 88, 0.95),
+            rgba(92, 240, 152, 0.98),
+        ) {
+            let fw = (ram_bar.right - ram_bar.left) * ram_f;
+            unsafe {
+                d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { right: ram_bar.left + fw, ..ram_bar }, radiusX: 1.8, radiusY: 1.8 },
+                    &fb,
+                );
+            }
+        }
+
+        // CPU row + live micro-bar
         draw_text_left(
-            gfx,
-            &d2d,
-            &format!("CPU: {:.1}%  ·  Direct2D", live.telemetry.own_cpu_pct),
-            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 43.0, right: perf.right - 10.0, bottom: perf.bottom - 6.0 },
-            10.8,
-            weight_medium(),
-            rgba(100, 178, 255, 0.90),
+            gfx, &d2d, "CPU · D2D",
+            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 52.0, right: perf.left + 86.0, bottom: perf.top + 66.0 },
+            10.2, weight_semibold(), rgba(255, 255, 255, 0.56),
         );
+        draw_text_right(
+            gfx, &d2d, &format!("{:.1}%", live.telemetry.own_cpu_pct),
+            D2D_RECT_F { left: perf.left + 80.0, top: perf.top + 52.0, right: perf.right - 12.0, bottom: perf.top + 66.0 },
+            10.6, weight_bold(), rgba(102, 186, 255, 0.96),
+        );
+        let cpu_bar = D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 68.5, right: perf.right - 12.0, bottom: perf.top + 72.0 };
+        if let Some(tb) = solid_brush(&d2d, rgba(255, 255, 255, 0.09)) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cpu_bar, radiusX: 1.8, radiusY: 1.8 }, &tb); }
+        }
+        let cpu_f = (live.telemetry.own_cpu_pct / 12.0).clamp(0.05, 1.0);
+        if let Some(fb) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: cpu_bar.left, y: cpu_bar.top },
+            D2D_POINT_2F { x: cpu_bar.right, y: cpu_bar.top },
+            rgba(56, 152, 255, 0.95),
+            rgba(122, 206, 255, 0.98),
+        ) {
+            let fw = (cpu_bar.right - cpu_bar.left) * cpu_f;
+            unsafe {
+                d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { right: cpu_bar.left + fw, ..cpu_bar }, radiusX: 1.8, radiusY: 1.8 },
+                    &fb,
+                );
+            }
+        }
         self.hits.push(HitItem { rect: perf, action: ControlAction::CopyDiagnostics });
 
         // 3. Right Content Canvas
@@ -675,17 +756,17 @@ impl SettingsWindow {
         h: f32,
     ) {
         let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
-        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 14.0, radiusY: 14.0 };
+        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 15.0, radiusY: 15.0 };
         if let Some(bg) = linear_gradient_brush(
             d2d,
             D2D_POINT_2F { x, y },
             D2D_POINT_2F { x, y: y + h },
-            rgba(255, 255, 255, 0.056),
-            rgba(255, 255, 255, 0.032),
+            rgba(255, 255, 255, 0.058),
+            rgba(255, 255, 255, 0.026),
         ) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
-        draw_liquid_glass_rim(d2d, r, 14.0, 0.18, 0.07, 0.10, 1.0);
+        draw_liquid_glass_rim(d2d, r, 15.0, 0.20, 0.065, 0.11, 1.0);
     }
 
     fn draw_row_divider(
@@ -695,7 +776,7 @@ impl SettingsWindow {
         y: f32,
         w: f32,
     ) {
-        if let Some(dv) = solid_brush(d2d, rgba(255, 255, 255, 0.065)) {
+        if let Some(dv) = solid_brush(d2d, rgba(255, 255, 255, 0.058)) {
             unsafe {
                 d2d.DrawLine(
                     D2D_POINT_2F { x: x + 16.0, y },
@@ -706,6 +787,134 @@ impl SettingsWindow {
                 );
             }
         }
+    }
+
+    fn draw_ios_switch(
+        &self,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        right_edge: f32,
+        cy: f32,
+        checked: bool,
+    ) {
+        let sw = D2D_RECT_F { left: right_edge - 44.0, top: cy - 12.0, right: right_edge, bottom: cy + 12.0 };
+        let sw_rr = D2D1_ROUNDED_RECT { rect: sw, radiusX: 12.0, radiusY: 12.0 };
+        if checked {
+            draw_soft_glow_ellipse(d2d, (sw.left + sw.right) * 0.5, cy, 24.0, 12.0, 48, 209, 88, 0.18);
+            if let Some(tb) = linear_gradient_brush(
+                d2d,
+                D2D_POINT_2F { x: sw.left, y: sw.top },
+                D2D_POINT_2F { x: sw.left, y: sw.bottom },
+                rgba(58, 226, 108, 1.0),
+                rgba(32, 184, 74, 1.0),
+            ) {
+                unsafe { d2d.FillRoundedRectangle(&sw_rr, &tb); }
+            }
+            if let Some(bd) = solid_brush(d2d, rgba(168, 255, 192, 0.28)) {
+                unsafe { d2d.DrawRoundedRectangle(&sw_rr, &bd, 0.8, None); }
+            }
+        } else {
+            if let Some(tb) = solid_brush(d2d, rgba(255, 255, 255, 0.11)) {
+                unsafe { d2d.FillRoundedRectangle(&sw_rr, &tb); }
+            }
+            if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.14)) {
+                unsafe { d2d.DrawRoundedRectangle(&sw_rr, &bd, 0.85, None); }
+            }
+        }
+        let knob_x = if checked { sw.right - 12.0 } else { sw.left + 12.0 };
+        if let Some(sh) = solid_brush(d2d, rgba(0, 0, 0, 0.34)) {
+            unsafe {
+                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy + 1.3 }, radiusX: 9.8, radiusY: 9.8 }, &sh);
+            }
+        }
+        if let Some(kb) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: knob_x, y: cy - 9.5 },
+            D2D_POINT_2F { x: knob_x, y: cy + 9.5 },
+            rgba(255, 255, 255, 1.0),
+            rgba(226, 232, 242, 1.0),
+        ) {
+            unsafe {
+                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy }, radiusX: 9.4, radiusY: 9.4 }, &kb);
+            }
+        }
+    }
+
+    /// Upgraded macOS Studio icon-badged toggle row with optional subtitle badge & keycap pill!
+    #[allow(clippy::too_many_arguments)]
+    fn draw_studio_toggle_row(
+        &mut self,
+        gfx: &mut GfxContext,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        x: f32,
+        y: f32,
+        w: f32,
+        badge: ([u8; 3], &str),
+        label: &str,
+        tag_right: &str,
+        is_keycap: bool,
+        checked: bool,
+        action: ControlAction,
+        divider_above: bool,
+    ) -> f32 {
+        let h = 41.0;
+        if divider_above {
+            self.draw_row_divider(d2d, x + 32.0, y, w - 32.0);
+        }
+        let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        if self.is_hovered(row) {
+            if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.04)) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 12.0, radiusY: 12.0 }, &hb); }
+            }
+        }
+        // Crisp mini squircle color icon badge
+        let [br, bg_, bb] = badge.0;
+        let ib = D2D_RECT_F { left: x + 14.0, top: y + 9.5, right: x + 36.0, bottom: y + 31.5 };
+        if let Some(bgb) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: ib.left, y: ib.top },
+            D2D_POINT_2F { x: ib.left, y: ib.bottom },
+            rgba(br, bg_, bb, 0.28),
+            rgba(br, bg_, bb, 0.14),
+        ) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ib, radiusX: 6.5, radiusY: 6.5 }, &bgb); }
+        }
+        if let Some(bd) = solid_brush(d2d, rgba(br, bg_, bb, 0.42)) {
+            unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ib, radiusX: 6.5, radiusY: 6.5 }, &bd, 0.85, None); }
+        }
+        draw_text_center(gfx, d2d, badge.1, ib, 11.2, weight_bold(), rgba(br, bg_, bb, 1.0));
+
+        // Optional right-side frosted keycap or muted micro-tag cleanly separated from the switch!
+        let right_reserve = if tag_right.is_empty() { 70.0 } else if is_keycap { 164.0 } else { 200.0 };
+        draw_text_left(
+            gfx,
+            d2d,
+            label,
+            D2D_RECT_F { left: ib.right + 12.0, top: y, right: x + w - right_reserve, bottom: y + h },
+            13.0,
+            weight_medium(),
+            rgba(255, 255, 255, 0.93),
+        );
+
+        if !tag_right.is_empty() {
+            if is_keycap {
+                let kr = D2D_RECT_F { left: x + w - 156.0, top: y + 10.0, right: x + w - 70.0, bottom: y + 31.0 };
+                self.draw_keycap(gfx, d2d, kr, tag_right);
+            } else {
+                draw_text_right(
+                    gfx,
+                    d2d,
+                    tag_right,
+                    D2D_RECT_F { left: x + w - 216.0, top: y, right: x + w - 70.0, bottom: y + h },
+                    10.8,
+                    weight_medium(),
+                    rgba(255, 255, 255, 0.40),
+                );
+            }
+        }
+
+        self.draw_ios_switch(d2d, x + w - 14.0, y + h * 0.5, checked);
+        self.hits.push(HitItem { rect: row, action });
+        y + h
     }
 
     fn draw_toggle_in_group(
@@ -727,7 +936,7 @@ impl SettingsWindow {
         }
         let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
         if self.is_hovered(row) {
-            if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.035)) {
+            if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.038)) {
                 unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 12.0, radiusY: 12.0 }, &hb); }
             }
         }
@@ -738,7 +947,7 @@ impl SettingsWindow {
                 d2d,
                 label,
                 D2D_RECT_F { left: x + 16.0, top: y, right: x + w - 72.0, bottom: y + h },
-                13.2,
+                13.0,
                 weight_medium(),
                 rgba(255, 255, 255, 0.92),
             );
@@ -763,26 +972,95 @@ impl SettingsWindow {
             );
         }
 
-        // Authentic iOS / macOS Pill Toggle Switch
-        let cy = y + h * 0.5;
-        let sw = D2D_RECT_F { left: x + w - 58.0, top: cy - 12.0, right: x + w - 14.0, bottom: cy + 12.0 };
-        let track_col = if checked { rgba(48, 209, 88, 0.96) } else { rgba(255, 255, 255, 0.16) };
-        if let Some(tb) = solid_brush(d2d, track_col) {
-            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw, radiusX: 12.0, radiusY: 12.0 }, &tb); }
-        }
-        let knob_x = if checked { sw.right - 12.0 } else { sw.left + 12.0 };
-        if let Some(sh) = solid_brush(d2d, rgba(0, 0, 0, 0.28)) {
-            unsafe {
-                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy + 1.2 }, radiusX: 9.8, radiusY: 9.8 }, &sh);
-            }
-        }
-        if let Some(kb) = solid_brush(d2d, rgba(255, 255, 255, 0.99)) {
-            unsafe {
-                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy }, radiusX: 9.5, radiusY: 9.5 }, &kb);
-            }
-        }
+        self.draw_ios_switch(d2d, x + w - 14.0, y + h * 0.5, checked);
         self.hits.push(HitItem { rect: row, action });
         y + h
+    }
+
+    /// Tactile 3D Apple Magic Keyboard physical keycap badge
+    fn draw_keycap(
+        &self,
+        gfx: &mut GfxContext,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        r: D2D_RECT_F,
+        text: &str,
+    ) {
+        let lip = D2D_RECT_F { top: r.top + 1.5, bottom: r.bottom + 1.5, ..r };
+        if let Some(lb) = solid_brush(d2d, rgba(0, 0, 0, 0.45)) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: lip, radiusX: 6.5, radiusY: 6.5 }, &lb); }
+        }
+        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 6.5, radiusY: 6.5 };
+        if let Some(kb) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: r.left, y: r.top },
+            D2D_POINT_2F { x: r.left, y: r.bottom },
+            rgba(255, 255, 255, 0.135),
+            rgba(255, 255, 255, 0.065),
+        ) {
+            unsafe { d2d.FillRoundedRectangle(&rr, &kb); }
+        }
+        draw_liquid_glass_rim(d2d, r, 6.5, 0.24, 0.08, 0.12, 0.85);
+        draw_text_center(gfx, d2d, text, r, 10.2, weight_semibold(), rgba(255, 255, 255, 0.92));
+    }
+
+    /// Authentic Apple recessed Segmented Pill Control (used for Language, Material & Card Theme)
+    fn draw_segmented_control(
+        &mut self,
+        gfx: &mut GfxContext,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        rect: D2D_RECT_F,
+        items: &[(&str, bool, ControlAction)],
+        accent: [u8; 3],
+    ) {
+        let [ar, ag, ab] = accent;
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 10.5, radiusY: 10.5 };
+        if let Some(trough) = solid_brush(d2d, rgba(0, 0, 0, 0.34)) {
+            unsafe { d2d.FillRoundedRectangle(&rr, &trough); }
+        }
+        if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.09)) {
+            unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 0.9, None); }
+        }
+        if items.is_empty() {
+            return;
+        }
+        let pad = 3.0;
+        let seg_w = (rect.right - rect.left - pad * 2.0) / items.len() as f32;
+        for (i, (lbl, active, act)) in items.iter().enumerate() {
+            let sr = D2D_RECT_F {
+                left: rect.left + pad + i as f32 * seg_w,
+                top: rect.top + pad,
+                right: rect.left + pad + (i + 1) as f32 * seg_w,
+                bottom: rect.bottom - pad,
+            };
+            let hov = self.is_hovered(sr);
+            let srr = D2D1_ROUNDED_RECT { rect: sr, radiusX: 8.0, radiusY: 8.0 };
+            if *active {
+                if let Some(abg) = linear_gradient_brush(
+                    d2d,
+                    D2D_POINT_2F { x: sr.left, y: sr.top },
+                    D2D_POINT_2F { x: sr.left, y: sr.bottom },
+                    rgba(ar.saturating_add(18), ag.saturating_add(18), ab.saturating_add(18), 0.96),
+                    rgba(ar, ag, ab, 0.88),
+                ) {
+                    unsafe { d2d.FillRoundedRectangle(&srr, &abg); }
+                }
+                draw_liquid_glass_rim(d2d, sr, 8.0, 0.42, 0.14, 0.16, 0.85);
+            } else if hov {
+                if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.07)) {
+                    unsafe { d2d.FillRoundedRectangle(&srr, &hb); }
+                }
+            }
+            draw_text_center(
+                gfx,
+                d2d,
+                lbl,
+                sr,
+                12.0,
+                if *active { weight_semibold() } else { weight_medium() },
+                if *active { rgba(255, 255, 255, 0.99) } else { rgba(255, 255, 255, 0.66) },
+            );
+            self.hits.push(HitItem { rect: sr, action: act.clone() });
+        }
     }
 
     fn draw_slider_in_group(
@@ -834,10 +1112,28 @@ impl SettingsWindow {
                 );
             }
         }
-        // Crisp circular Apple slider thumb knob
+        // Crisp circular Apple slider thumb knob with subtle shadow & hover halo
         let kx = (srect.left + fill_w).clamp(srect.left + 6.0, srect.right - 6.0);
-        let kr = if hov { 8.2 } else { 7.4 };
-        if let Some(kb) = solid_brush(d2d, rgba(255, 255, 255, 0.99)) {
+        let kr = if hov { 8.4 } else { 7.5 };
+        if hov {
+            if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.16)) {
+                unsafe {
+                    d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: cy }, radiusX: kr + 4.5, radiusY: kr + 4.5 }, &hb);
+                }
+            }
+        }
+        if let Some(sh) = solid_brush(d2d, rgba(0, 0, 0, 0.36)) {
+            unsafe {
+                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: cy + 1.3 }, radiusX: kr + 0.3, radiusY: kr + 0.3 }, &sh);
+            }
+        }
+        if let Some(kb) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: kx, y: cy - kr },
+            D2D_POINT_2F { x: kx, y: cy + kr },
+            rgba(255, 255, 255, 1.0),
+            rgba(224, 230, 242, 1.0),
+        ) {
             unsafe {
                 d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: cy }, radiusX: kr, radiusY: kr }, &kb);
             }
@@ -867,21 +1163,113 @@ impl SettingsWindow {
         action: ControlAction,
     ) {
         let hov = self.is_hovered(rect);
-        let col = if hov {
-            windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
-                r: (bg_col.r * 1.12).min(1.0),
-                g: (bg_col.g * 1.12).min(1.0),
-                b: (bg_col.b * 1.12).min(1.0),
-                a: (bg_col.a + 0.08).min(1.0),
-            }
-        } else {
-            bg_col
+        let boost = if hov { 1.16 } else { 1.0 };
+        let top_col = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+            r: (bg_col.r * boost * 1.12).min(1.0),
+            g: (bg_col.g * boost * 1.12).min(1.0),
+            b: (bg_col.b * boost * 1.12).min(1.0),
+            a: (bg_col.a + if hov { 0.08 } else { 0.03 }).min(1.0),
         };
-        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 10.0, radiusY: 10.0 };
-        if let Some(bg) = solid_brush(d2d, col) {
+        let bot_col = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+            r: (bg_col.r * boost * 0.88).min(1.0),
+            g: (bg_col.g * boost * 0.88).min(1.0),
+            b: (bg_col.b * boost * 0.88).min(1.0),
+            a: (bg_col.a + if hov { 0.06 } else { 0.0 }).min(1.0),
+        };
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 11.0, radiusY: 11.0 };
+        if let Some(bg) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: rect.left, y: rect.top },
+            D2D_POINT_2F { x: rect.left, y: rect.bottom },
+            top_col,
+            bot_col,
+        ) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
-        draw_text_center(gfx, d2d, label, rect, 12.5, weight_semibold(), fg_col);
+        draw_liquid_glass_rim(d2d, rect, 11.0, if hov { 0.34 } else { 0.22 }, 0.08, 0.12, 0.9);
+        draw_text_center(gfx, d2d, label, rect, 12.3, weight_semibold(), fg_col);
+        self.hits.push(HitItem { rect, action });
+    }
+
+    /// Refined dark frosted-glass utility pill with optional colored accent indicator dot
+    fn draw_glass_utility_pill(
+        &mut self,
+        gfx: &mut GfxContext,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        rect: D2D_RECT_F,
+        dot_rgb: Option<[u8; 3]>,
+        label: &str,
+        action: ControlAction,
+    ) {
+        let hov = self.is_hovered(rect);
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 10.5, radiusY: 10.5 };
+        if let Some(bg) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: rect.left, y: rect.top },
+            D2D_POINT_2F { x: rect.left, y: rect.bottom },
+            rgba(255, 255, 255, if hov { 0.12 } else { 0.072 }),
+            rgba(255, 255, 255, if hov { 0.065 } else { 0.036 }),
+        ) {
+            unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
+        }
+        draw_liquid_glass_rim(d2d, rect, 10.5, if hov { 0.30 } else { 0.18 }, 0.07, 0.10, 0.9);
+        if let Some([dr, dg, db]) = dot_rgb {
+            let cy = (rect.top + rect.bottom) * 0.5;
+            if let Some(dot) = solid_brush(d2d, rgba(dr, dg, db, 0.96)) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: rect.left + 18.0, y: cy }, radiusX: 4.0, radiusY: 4.0 },
+                        &dot,
+                    );
+                }
+            }
+            draw_text_center(
+                gfx,
+                d2d,
+                label,
+                D2D_RECT_F { left: rect.left + 12.0, ..rect },
+                12.0,
+                weight_semibold(),
+                rgba(255, 255, 255, 0.92),
+            );
+        } else {
+            draw_text_center(gfx, d2d, label, rect, 12.0, weight_semibold(), rgba(255, 255, 255, 0.90));
+        }
+        self.hits.push(HitItem { rect, action });
+    }
+
+    /// Refined translucent dark-crimson glass destructive button (replaces flat solid red brick!)
+    fn draw_destructive_glass_pill(
+        &mut self,
+        gfx: &mut GfxContext,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        rect: D2D_RECT_F,
+        label: &str,
+        action: ControlAction,
+    ) {
+        let hov = self.is_hovered(rect);
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 11.5, radiusY: 11.5 };
+        if let Some(bg) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: rect.left, y: rect.top },
+            D2D_POINT_2F { x: rect.left, y: rect.bottom },
+            rgba(235, 58, 52, if hov { 0.36 } else { 0.18 }),
+            rgba(182, 32, 30, if hov { 0.28 } else { 0.12 }),
+        ) {
+            unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
+        }
+        if let Some(bd) = solid_brush(d2d, rgba(255, 92, 86, if hov { 0.72 } else { 0.42 })) {
+            unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
+        }
+        draw_text_center(
+            gfx,
+            d2d,
+            label,
+            rect,
+            12.2,
+            weight_semibold(),
+            rgba(255, 148, 144, if hov { 1.0 } else { 0.96 }),
+        );
         self.hits.push(HitItem { rect, action });
     }
 
@@ -899,53 +1287,65 @@ impl SettingsWindow {
             d2d,
             c,
             tr(lang, "General y Sistema", "General & System"),
-            tr(lang, "Controla la ocultación de Windows, idioma y atajos rápidos", "Control Windows UI hiding, language and global hotkeys"),
+            tr(lang, "Integración nativa con Windows, apariencia global y accesos directos", "Native Windows shell integration, global theme and system shortcuts"),
         );
 
-        // Group 1: Windows Shell Integration + macOS Icons + Zero-CPU macOS Cursor + Hot Corners (6 rows x 40px = 240px)
-        self.draw_group_box(d2d, c.left, y, w, 240.0);
+        // Group 1: Windows Shell Integration + macOS Icons + Zero-CPU macOS Cursor + Hot Corners (6 icon-badged rows x 41px = 246px)
+        self.draw_group_box(d2d, c.left, y, w, 246.0);
         let mut gy = y;
-        gy = self.draw_toggle_in_group(
+        gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            tr(lang, "Ocultar barra de tareas de Windows  (Ctrl+Alt+T)", "Hide Windows Taskbar  (Ctrl+Alt+T)"),
-            "",
+            ([56, 172, 255], "▭"),
+            tr(lang, "Ocultar barra de tareas de Windows", "Hide Windows Taskbar"),
+            "Ctrl + Alt + T",
+            true,
             cfg.hide_taskbar, ControlAction::ToggleHideTaskbar, false,
         );
-        gy = self.draw_toggle_in_group(
+        gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            tr(lang, "Iconos de escritorio estilo macOS (selección y arrastre, evitan widgets)", "macOS Desktop Icons (marquee drag selection, avoid widgets)"),
-            "",
+            ([180, 120, 255], "⊞"),
+            tr(lang, "Iconos de escritorio estilo macOS", "macOS Desktop Icons"),
+            tr(lang, "Arrastre · evitan widgets", "Marquee · avoid widgets"),
+            false,
             cfg.macos_desktop_icons, ControlAction::ToggleMacDesktopIcons, true,
         );
-        gy = self.draw_toggle_in_group(
+        gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            tr(lang, "Cursor estilo macOS Sequoia (nativo hardware · 0% CPU)", "macOS Sequoia Cursor (native hardware · 0% CPU)"),
-            "",
+            ([64, 212, 244], "↖"),
+            tr(lang, "Cursor macOS Sequoia", "macOS Sequoia Cursor"),
+            tr(lang, "Hardware nativo · 0% CPU", "Native hardware · 0% CPU"),
+            false,
             cfg.macos_cursor, ControlAction::ToggleMacosCursor, true,
         );
-        gy = self.draw_toggle_in_group(
+        gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            tr(lang, "Ocultar todos los iconos del escritorio (modo Zen)", "Hide all desktop icons (Zen clean mode)"),
-            "",
+            ([142, 152, 174], "◌"),
+            tr(lang, "Ocultar todos los iconos del escritorio", "Hide all desktop icons"),
+            tr(lang, "Modo Zen limpio", "Clean Zen mode"),
+            false,
             cfg.hide_desktop_icons, ControlAction::ToggleHideDesktopIcons, true,
         );
-        gy = self.draw_toggle_in_group(
+        gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
+            ([52, 214, 108], "⚡"),
             tr(lang, "Iniciar automáticamente con Windows", "Start automatically with Windows"),
             "",
+            false,
             cfg.start_with_windows, ControlAction::ToggleStartWithWindows, true,
         );
-        let _ = self.draw_toggle_in_group(
+        let _ = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            tr(lang, "Esquinas activas macOS (Hot Corners)", "macOS Hot Corners (TL/TR/BR/BL)"),
-            "",
+            ([255, 172, 54], "◰"),
+            tr(lang, "Esquinas activas macOS", "macOS Hot Corners"),
+            "Hot Corners",
+            false,
             cfg.hot_corners_enabled, ControlAction::ToggleHotCorners, true,
         );
-        y += 248.0;
+        y += 256.0;
 
-        // Group 2: Language + Global System Accent Theme in one compact 2-row card (96px)
+        // Group 2: Language Segmented Control + Specular Global Accent Orbs (94px)
         let [ar, ag, ab] = cfg.accent_rgb();
-        self.draw_group_box(d2d, c.left, y, w, 96.0);
+        self.draw_group_box(d2d, c.left, y, w, 94.0);
         draw_text_left(
             gfx,
             d2d,
@@ -955,21 +1355,15 @@ impl SettingsWindow {
             weight_medium(),
             rgba(255, 255, 255, 0.92),
         );
-        self.draw_button(
-            gfx, d2d,
-            D2D_RECT_F { left: c.right - 184.0, top: y + 8.0, right: c.right - 100.0, bottom: y + 38.0 },
-            "Español",
-            if lang == Language::Es { rgba(ar, ag, ab, 0.92) } else { rgba(255, 255, 255, 0.09) },
-            rgba(255, 255, 255, 0.98),
-            ControlAction::SetLang(Language::Es),
-        );
-        self.draw_button(
-            gfx, d2d,
-            D2D_RECT_F { left: c.right - 92.0, top: y + 8.0, right: c.right - 12.0, bottom: y + 38.0 },
-            "English",
-            if lang == Language::En { rgba(ar, ag, ab, 0.92) } else { rgba(255, 255, 255, 0.09) },
-            rgba(255, 255, 255, 0.98),
-            ControlAction::SetLang(Language::En),
+        self.draw_segmented_control(
+            gfx,
+            d2d,
+            D2D_RECT_F { left: c.right - 196.0, top: y + 8.0, right: c.right - 14.0, bottom: y + 38.0 },
+            &[
+                ("Español", lang == Language::Es, ControlAction::SetLang(Language::Es)),
+                ("English", lang == Language::En, ControlAction::SetLang(Language::En)),
+            ],
+            [ar, ag, ab],
         );
         self.draw_row_divider(d2d, c.left, y + 46.0, w);
         let ay = y + 46.0;
@@ -977,113 +1371,133 @@ impl SettingsWindow {
             gfx,
             d2d,
             tr(lang, "Color de acento global", "System Accent Color"),
-            D2D_RECT_F { left: c.left + 16.0, top: ay, right: c.left + 210.0, bottom: ay + 50.0 },
+            D2D_RECT_F { left: c.left + 16.0, top: ay, right: c.left + 210.0, bottom: ay + 48.0 },
             13.0,
             weight_medium(),
             rgba(255, 255, 255, 0.92),
         );
         let themes = AccentTheme::all();
-        let sw_r = 12.0f32;
+        let sw_r = 11.8f32;
         for (i, &th) in themes.iter().enumerate() {
             let cx = c.right - 26.0 - (themes.len() - 1 - i) as f32 * 36.0;
-            let cy = ay + 25.0;
+            let cy = ay + 24.0;
             let [tr_, tg_, tb_] = th.rgb(cfg.wallpaper_accent_rgb);
             let sr = D2D_RECT_F { left: cx - 15.0, top: cy - 15.0, right: cx + 15.0, bottom: cy + 15.0 };
-            if let Some(sb) = solid_brush(d2d, rgba(tr_, tg_, tb_, 0.98)) {
+            let active_th = cfg.accent_theme == th;
+            if active_th {
+                draw_soft_glow_ellipse(d2d, cx, cy, 18.0, 18.0, tr_, tg_, tb_, 0.36);
+            }
+            if let Some(sb) = linear_gradient_brush(
+                d2d,
+                D2D_POINT_2F { x: cx - sw_r, y: cy - sw_r },
+                D2D_POINT_2F { x: cx + sw_r, y: cy + sw_r },
+                rgba(tr_.saturating_add(36), tg_.saturating_add(36), tb_.saturating_add(36), 1.0),
+                rgba(tr_, tg_, tb_, 0.98),
+            ) {
                 unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r, radiusY: sw_r }, &sb); }
             }
-            if cfg.accent_theme == th {
-                if let Some(wb) = solid_brush(d2d, rgba(255, 255, 255, 0.99)) {
-                    unsafe { d2d.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r + 3.0, radiusY: sw_r + 3.0 }, &wb, 1.8, None); }
+            // Specular glass highlight dot inside each accent orb
+            if let Some(sp) = solid_brush(d2d, rgba(255, 255, 255, 0.32)) {
+                unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 3.6, y: cy - 4.0 }, radiusX: 3.0, radiusY: 1.9 }, &sp); }
+            }
+            if active_th {
+                if let Some(wb) = solid_brush(d2d, rgba(255, 255, 255, 0.98)) {
+                    unsafe { d2d.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r + 3.2, radiusY: sw_r + 3.2 }, &wb, 1.8, None); }
                 }
             }
             if th == AccentTheme::MatchWallpaper {
-                draw_text_center(gfx, d2d, "A", sr, 9.5, weight_bold(), rgba(255, 255, 255, 0.98));
+                draw_text_center(gfx, d2d, "A", sr, 9.6, weight_bold(), rgba(255, 255, 255, 0.98));
             }
             self.hits.push(HitItem { rect: sr, action: ControlAction::SetAccentTheme(th) });
         }
         y += 104.0;
 
-        // Group 3: Global Shortcuts Reference Card (8 shortcuts in crisp 4x2 grid = 148px)
-        self.draw_group_box(d2d, c.left, y, w, 148.0);
+        // Group 3: Global Shortcuts Reference Card (Tactile Magic Keyboard Keycaps · 142px)
+        self.draw_group_box(d2d, c.left, y, w, 142.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "ATAJOS GLOBALES DE TECLADO", "GLOBAL KEYBOARD SHORTCUTS"),
             D2D_RECT_F { left: c.left + 16.0, top: y + 9.0, right: c.right - 16.0, bottom: y + 25.0 },
-            10.2, weight_bold(), rgba(255, 255, 255, 0.44),
+            9.8, weight_bold(), rgba(255, 255, 255, 0.42),
         );
         let shortcuts = [
             ("Alt + Space", tr(lang, "Spotlight / Archivos / Calc", "Spotlight / Files / Calc")),
             ("Ctrl + Alt + V", tr(lang, "Historial del Portapapeles", "Clipboard History")),
-            ("Ctrl + Alt + C", tr(lang, "Cuentagotas de Color (Lupa)", "Screen Color Picker Loupe")),
-            ("Ctrl+Alt+←→↑↓", tr(lang, "Encajar ventanas (Tiling)", "Snap / Tile Active Window")),
-            ("Ctrl + Alt + S", tr(lang, "Abrir Ajustes (tabs 1-6)", "Open Settings (tabs 1-6)")),
-            ("Ctrl + Alt + T", tr(lang, "Barra tareas Windows", "Toggle Windows Taskbar")),
+            ("Ctrl + Alt + C", tr(lang, "Cuentagotas de Color", "Color Picker Loupe")),
+            ("Ctrl+Alt+←→↑↓", tr(lang, "Encajar ventanas (Tiling)", "Snap / Tile Window")),
+            ("Ctrl + Alt + S", tr(lang, "Ajustes (tabs 1–6)", "Settings (tabs 1–6)")),
+            ("Ctrl + Alt + L", tr(lang, "Bloqueo iPhone (Multi-screen)", "iPhone Lock (Multi-screen)")),
             ("Ctrl + Alt + W", tr(lang, "Mostrar / Ocultar Widgets", "Toggle Desktop Widgets")),
-            ("Ctrl + Alt + I", tr(lang, "Expandir Isla · L: Bloqueo iPhone", "Island · Ctrl+Alt+L: iPhone Lock")),
+            ("Ctrl + Alt + I", tr(lang, "Expandir Isla Dinámica", "Expand Dynamic Island")),
         ];
         let col_w = (w - 32.0) * 0.5;
         for (i, (key, desc)) in shortcuts.iter().enumerate() {
             let sx = c.left + 16.0 + (i % 2) as f32 * col_w;
-            let sy = y + 31.0 + (i / 2) as f32 * 29.0;
-            let kr = D2D_RECT_F { left: sx, top: sy, right: sx + 96.0, bottom: sy + 22.0 };
-            if let Some(kb) = solid_brush(d2d, rgba(255, 255, 255, 0.10)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: kr, radiusX: 6.0, radiusY: 6.0 }, &kb); }
-            }
-            draw_text_center(gfx, d2d, key, kr, 10.4, weight_bold(), rgba(255, 255, 255, 0.94));
+            let sy = y + 29.0 + (i / 2) as f32 * 27.5;
+            let kr = D2D_RECT_F { left: sx, top: sy, right: sx + 106.0, bottom: sy + 21.5 };
+            self.draw_keycap(gfx, d2d, kr, key);
             draw_text_left(
                 gfx, d2d, desc,
-                D2D_RECT_F { left: kr.right + 10.0, top: sy, right: sx + col_w - 8.0, bottom: sy + 22.0 },
-                11.0, weight_normal(), rgba(255, 255, 255, 0.64),
+                D2D_RECT_F { left: kr.right + 10.0, top: sy, right: sx + col_w - 6.0, bottom: sy + 21.5 },
+                11.0, weight_normal(), rgba(255, 255, 255, 0.68),
             );
         }
 
-        // Studio Utility Strip: Backup Export | Backup Import | Config Folder | Color Picker
+        // Studio Utility Strip: Uniform Frosted Glass Pills (no mismatched maroon box!)
         let uy = c.bottom - 82.0;
         let ubw = (w - 24.0) / 4.0;
-        self.draw_button(
+        self.draw_glass_utility_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.left, top: uy, right: c.left + ubw, bottom: uy + 32.0 },
-            tr(lang, "Exportar JSON", "Export JSON"),
-            rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.92),
+            D2D_RECT_F { left: c.left, top: uy, right: c.left + ubw, bottom: uy + 33.0 },
+            None,
+            tr(lang, "↗ Exportar JSON", "↗ Export JSON"),
             ControlAction::ExportConfig,
         );
-        self.draw_button(
+        self.draw_glass_utility_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.left + ubw + 8.0, top: uy, right: c.left + ubw * 2.0 + 8.0, bottom: uy + 32.0 },
-            tr(lang, "Importar JSON", "Import JSON"),
-            rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.92),
+            D2D_RECT_F { left: c.left + ubw + 8.0, top: uy, right: c.left + ubw * 2.0 + 8.0, bottom: uy + 33.0 },
+            None,
+            tr(lang, "↙ Importar JSON", "↙ Import JSON"),
             ControlAction::ImportConfig,
         );
-        self.draw_button(
+        self.draw_glass_utility_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.left + (ubw + 8.0) * 2.0, top: uy, right: c.left + ubw * 3.0 + 16.0, bottom: uy + 32.0 },
-            tr(lang, "Carpeta config", "Config folder"),
-            rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.92),
+            D2D_RECT_F { left: c.left + (ubw + 8.0) * 2.0, top: uy, right: c.left + ubw * 3.0 + 16.0, bottom: uy + 33.0 },
+            None,
+            tr(lang, "⊞ Carpeta config", "⊞ Config folder"),
             ControlAction::OpenConfigFolder,
         );
-        self.draw_button(
+        self.draw_glass_utility_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.right - ubw, top: uy, right: c.right, bottom: uy + 32.0 },
+            D2D_RECT_F { left: c.right - ubw, top: uy, right: c.right, bottom: uy + 33.0 },
+            Some([255, 84, 128]),
             tr(lang, "Cuentagotas", "Color Picker"),
-            rgba(255, 55, 95, 0.24), rgba(255, 168, 188, 0.98),
             ControlAction::StartColorPicker,
         );
 
-        // Bottom Actions: Safe Exit + Quick Spotlight Launch
-        self.draw_button(
+        // Bottom Studio Primary Action Dock: Refined Crimson Destructive Glass | Quick Lock | Accent Spotlight CTA
+        let by = c.bottom - 39.0;
+        let left_w = 224.0;
+        let mid_w = 184.0;
+        let right_w = w - left_w - mid_w - 20.0;
+        self.draw_destructive_glass_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.left, top: c.bottom - 38.0, right: c.left + 290.0, bottom: c.bottom },
-            tr(lang, "Salir y restaurar Windows", "Quit & Restore Windows"),
-            rgba(240, 66, 62, 0.86),
-            rgba(255, 255, 255, 0.99),
+            D2D_RECT_F { left: c.left, top: by, right: c.left + left_w, bottom: c.bottom },
+            tr(lang, "⏻ Salir y restaurar Windows", "⏻ Quit & Restore Windows"),
             ControlAction::QuitAndRestore,
+        );
+        self.draw_glass_utility_pill(
+            gfx, d2d,
+            D2D_RECT_F { left: c.left + left_w + 10.0, top: by, right: c.left + left_w + 10.0 + mid_w, bottom: c.bottom },
+            Some([ar, ag, ab]),
+            tr(lang, "Bloquear PC (L)", "Lock Screen (L)"),
+            ControlAction::TriggerLockNow,
         );
         self.draw_button(
             gfx, d2d,
-            D2D_RECT_F { left: c.right - 290.0, top: c.bottom - 38.0, right: c.right, bottom: c.bottom },
-            tr(lang, "Abrir Spotlight (Alt+Space)", "Launch Spotlight (Alt+Space)"),
-            rgba(ar, ag, ab, 0.88),
+            D2D_RECT_F { left: c.right - right_w, top: by, right: c.right, bottom: c.bottom },
+            tr(lang, "⌘ Spotlight  (Alt+Space)", "⌘ Spotlight  (Alt+Space)"),
+            rgba(ar, ag, ab, 0.92),
             rgba(255, 255, 255, 0.99),
             ControlAction::OpenSpotlight,
         );
@@ -1142,32 +1556,25 @@ impl SettingsWindow {
         );
         y += 104.0;
 
-        // Dock Glass Material Selector (3-way)
+        // Dock Glass Material Segmented Control (3-way Apple recessed pill)
         draw_text_left(
             gfx, d2d,
             tr(lang, "MATERIAL DEL DOCK", "DOCK GLASS MATERIAL"),
-            D2D_RECT_F { left: c.left + 4.0, top: y, right: c.left + 170.0, bottom: y + 32.0 },
+            D2D_RECT_F { left: c.left + 4.0, top: y, right: c.left + 170.0, bottom: y + 34.0 },
             10.2, weight_bold(), rgba(255, 255, 255, 0.46),
         );
-        let mats = [
-            (DockMaterial::LiquidGlass, "Liquid Glass"),
-            (DockMaterial::Obsidian, "Obsidian OLED"),
-            (DockMaterial::FrostLight, "Frost Light"),
-        ];
-        let mbw = (w - 178.0 - 16.0) / 3.0;
-        for (i, &(mat, lbl)) in mats.iter().enumerate() {
-            let mx = c.left + 178.0 + i as f32 * (mbw + 8.0);
-            let [ar, ag, ab] = cfg.accent_rgb();
-            self.draw_button(
-                gfx, d2d,
-                D2D_RECT_F { left: mx, top: y, right: mx + mbw, bottom: y + 32.0 },
-                lbl,
-                if cfg.dock_material == mat { rgba(ar, ag, ab, 0.92) } else { rgba(255, 255, 255, 0.08) },
-                rgba(255, 255, 255, 0.96),
-                ControlAction::SetDockMaterial(mat),
-            );
-        }
-        y += 44.0;
+        let [ar, ag, ab] = cfg.accent_rgb();
+        self.draw_segmented_control(
+            gfx, d2d,
+            D2D_RECT_F { left: c.left + 174.0, top: y, right: c.right, bottom: y + 34.0 },
+            &[
+                ("Liquid Glass", cfg.dock_material == DockMaterial::LiquidGlass, ControlAction::SetDockMaterial(DockMaterial::LiquidGlass)),
+                ("Obsidian OLED", cfg.dock_material == DockMaterial::Obsidian, ControlAction::SetDockMaterial(DockMaterial::Obsidian)),
+                ("Frost Light", cfg.dock_material == DockMaterial::FrostLight, ControlAction::SetDockMaterial(DockMaterial::FrostLight)),
+            ],
+            [ar, ag, ab],
+        );
+        y += 46.0;
 
         // Icon Tint Swatches
         draw_text_left(
@@ -1325,7 +1732,7 @@ impl SettingsWindow {
         let mut y = self.draw_header(
             gfx, d2d, c,
             tr(lang, "Widgets estilo iPhone (iOS 18)", "iPhone Desktop Widgets (iOS 18)"),
-            tr(lang, "Tamaños S (1×1), M (2×1) y L (2×2) · Arrastra libremente o clic derecho en cada widget", "Sizes S (1×1), M (2×1) & L (2×2) · Drag freely or right-click any widget"),
+            tr(lang, "Tamaños S, M y L · Arrastra libremente entre TODAS tus pantallas · clic derecho en cada widget", "Sizes S, M & L · Drag freely across ALL connected monitors · right-click any widget"),
         );
 
         // Top master toggle + 3-way style segmented control in one sleek group (40 + 48 = 88px)
@@ -1375,23 +1782,16 @@ impl SettingsWindow {
             rgba(255, 255, 255, 0.95),
             ControlAction::ToggleWidgetsLocked,
         );
-        let styles = [
-            (WidgetStyle::Glass, "Glass"),
-            (WidgetStyle::Dark, tr(lang, "Oscuro", "Dark")),
-            (WidgetStyle::Light, tr(lang, "Claro", "Light")),
-        ];
-        let sbw = 86.0;
-        for (i, &(st, lbl)) in styles.iter().enumerate() {
-            let sx = c.right - 14.0 - (3 - i) as f32 * (sbw + 6.0) + 6.0;
-            self.draw_button(
-                gfx, d2d,
-                D2D_RECT_F { left: sx, top: gy + 9.0, right: sx + sbw, bottom: gy + 39.0 },
-                lbl,
-                if cfg.widget_style == st { rgba(ar, ag, ab, 0.92) } else { rgba(255, 255, 255, 0.08) },
-                rgba(255, 255, 255, 0.96),
-                ControlAction::SetWidgetStyle(st),
-            );
-        }
+        self.draw_segmented_control(
+            gfx, d2d,
+            D2D_RECT_F { left: c.right - 274.0, top: gy + 8.0, right: c.right - 14.0, bottom: gy + 40.0 },
+            &[
+                ("Glass", cfg.widget_style == WidgetStyle::Glass, ControlAction::SetWidgetStyle(WidgetStyle::Glass)),
+                (tr(lang, "Oscuro", "Dark"), cfg.widget_style == WidgetStyle::Dark, ControlAction::SetWidgetStyle(WidgetStyle::Dark)),
+                (tr(lang, "Claro", "Light"), cfg.widget_style == WidgetStyle::Light, ControlAction::SetWidgetStyle(WidgetStyle::Light)),
+            ],
+            [ar, ag, ab],
+        );
         y += 100.0;
 
         // 2x6 Interactive iPhone Widget Cards (All 12 Widgets with S | M | L Size Picker!)
@@ -1632,8 +2032,8 @@ impl SettingsWindow {
         let w = c.right - c.left;
         let y0 = self.draw_header(
             gfx, d2d, c,
-            tr(lang, "Fondos de Pantalla · Nano Banana 3", "4K Wallpapers · Nano Banana 3"),
-            tr(lang, "8 diseños exclusivos Nano Banana 3 + 8 sedas 4K · clic para aplicar al instante", "8 exclusive Nano Banana 3 artworks + 8 procedural 4K silks · 1-click apply"),
+            tr(lang, "Fondos 4K UHD · Studio Pro", "4K UHD Wallpapers · Studio Pro"),
+            tr(lang, "8 diseños 4K nativos (3840×2160) + 8 sedas 4K · sincronizados con Bloqueo iPhone", "8 native 4K UHD artworks (3840×2160) + 8 4K silks · synced with iPhone Lock"),
         );
 
         // Lazily decode compact 240x135 thumbnails ONLY while this tab is open (freed automatically on close!)
@@ -1666,14 +2066,14 @@ impl SettingsWindow {
             let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 14.0, radiusY: 14.0 };
 
             if let Some(bmp) = self.wallpaper_thumbs.get(&i) {
-                // Real Nano Banana 3 artwork live preview thumbnail!
+                // Real native 4K UHD Studio artwork live preview thumbnail!
                 draw_cover_squircle_bitmap(gfx, d2d, bmp, r, 14.0, 1.0);
-                // Sleek frosted "✦ NB3" badge in top-left corner
-                let badge_r = D2D_RECT_F { left: r.left + 7.0, top: r.top + 7.0, right: r.left + 53.0, bottom: r.top + 23.0 };
-                if let Some(bb) = solid_brush(d2d, rgba(8, 10, 16, 0.72)) {
+                let badge_r = D2D_RECT_F { left: r.left + 7.0, top: r.top + 7.0, right: r.left + 58.0, bottom: r.top + 23.0 };
+                if let Some(bb) = solid_brush(d2d, rgba(8, 10, 16, 0.74)) {
                     unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.0, radiusY: 7.0 }, &bb); }
                 }
-                draw_text_center(gfx, d2d, "✦ NB3", badge_r, 8.8, weight_bold(), rgba(255, 255, 255, 0.92));
+                draw_liquid_glass_rim(d2d, badge_r, 7.0, 0.30, 0.10, 0.14, 0.75);
+                draw_text_center(gfx, d2d, "✦ 4K UHD", badge_r, 8.4, weight_bold(), rgba(255, 255, 255, 0.95));
             } else {
                 let c0 = rgba(
                     (preset.base[0] + preset.glow1.0[0] * 0.72).min(255.0) as u8,

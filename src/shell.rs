@@ -9,8 +9,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
 use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM};
@@ -83,6 +83,75 @@ pub fn get_primary_monitor_rect() -> RECT {
         }
     }
     RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+}
+
+/// Returns all connected monitors as `(rcMonitor, is_primary)`, sorted Primary first, then left-to-right.
+pub fn get_all_monitor_rects() -> Vec<(RECT, bool)> {
+    unsafe extern "system" fn enum_mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _clip: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let list = &mut *(lparam.0 as *mut Vec<(RECT, bool)>);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            let is_primary = (mi.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY == 0x1
+            list.push((mi.rcMonitor, is_primary));
+        }
+        BOOL(1)
+    }
+
+    let mut list: Vec<(RECT, bool)> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_mon_cb),
+            LPARAM(&mut list as *mut Vec<(RECT, bool)> as isize),
+        );
+    }
+    if list.is_empty() {
+        list.push((get_primary_monitor_rect(), true));
+    } else {
+        list.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.0.left.cmp(&b.0.left))
+                .then_with(|| a.0.top.cmp(&b.0.top))
+        });
+    }
+    list
+}
+
+/// Returns the monitor `RECT` containing (or nearest to) the given virtual desktop point.
+pub fn get_monitor_rect_for_point(pt: POINT) -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcMonitor;
+        }
+    }
+    get_primary_monitor_rect()
+}
+
+/// Returns the bounding union of all connected monitors across the virtual desktop.
+pub fn get_virtual_desktop_bounds() -> RECT {
+    let mons = get_all_monitor_rects();
+    let mut union = mons[0].0;
+    for (r, _) in mons.iter().skip(1) {
+        union.left = union.left.min(r.left);
+        union.top = union.top.min(r.top);
+        union.right = union.right.max(r.right);
+        union.bottom = union.bottom.max(r.bottom);
+    }
+    union
 }
 
 pub fn get_primary_work_area() -> RECT {
