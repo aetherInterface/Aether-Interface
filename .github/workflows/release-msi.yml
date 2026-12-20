@@ -1,0 +1,60 @@
+name: Release Windows MSI Installer
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-msi:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (GNU toolchain)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Run unit tests
+        run: cargo test --release
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Extract version from Cargo.toml
+        id: meta
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Build .MSI installer with WiX
+        id: wixbuild
+        shell: pwsh
+        run: |
+          $wix = "$env:WIX\bin"
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $ver = "${{ steps.meta.outputs.version }}"
+          & "$wix\candle.exe" -nologo -arch x64 "-dProductVersion=$ver" -out "dist\AetherInterface.wixobj" "installer\AetherInterface.wxs"
+          & "$wix\light.exe" -nologo -ext WixUIExtension -spdb -sice:ICE61 -sice:ICE91 -out "dist\AetherInterface-$ver-x64.msi" "dist\AetherInterface.wixobj"
+          $hash = (Get-FileHash "dist\AetherInterface-$ver-x64.msi" -Algorithm SHA256).Hash.ToLower()
+          Set-Content "dist\AetherInterface-$ver-x64.msi.sha256" "$hash  AetherInterface-$ver-x64.msi"
+          echo "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body: |
+            ## Aether Interface Pro v${{ steps.meta.outputs.version }}
+            Instalador nativo de Windows (.msi) con actualización automática integrada.
+
+            SHA256: `${{ steps.wixbuild.outputs.sha256 }}`
+          files: |
+            dist/AetherInterface-${{ steps.meta.outputs.version }}-x64.msi
+            dist/AetherInterface-${{ steps.meta.outputs.version }}-x64.msi.sha256

@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# Portable WiX toolset binaries (downloaded automatically on CI)
+/tools/
+
+# WiX intermediate objects
+*.wixobj
+*.wixpdb
+
+# Compiled installers (published in GitHub Releases, not tracked in git history)
+/dist/*.msi
+/dist/*.sha256
+
+# Logs & temporary files
+*.log
+*.tmp

@@ -1,0 +1,7 @@
+﻿{
+    "version":  "1.0.1",
+    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v1.0.1/AetherInterface-1.0.1-x64.msi",
+    "sha256":  "adffd05c01f5421b0e34a4cc6273c3359cf2abe6e4b3fb48d098871b02ba8c5e",
+    "published_at":  "2026-12-20",
+    "notes":  "Aether Interface Pro v1.0.1: Mixer de todas las apps abiertas con scroll y selector instantaneo de salidas (altavoces) y entradas (microfono) desde la Isla Dinamica."
+}

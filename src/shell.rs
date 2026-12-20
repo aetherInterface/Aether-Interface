@@ -1,0 +1,1547 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use windows::core::{Interface, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY,
+};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
+};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+    KEY_SET_VALUE, REG_SZ,
+};
+use windows::Win32::System::Shutdown::LockWorkStation;
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW,
+    SHQueryUserNotificationState, ShellExecuteW, ShellLink, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+    FOF_SILENT, FO_DELETE, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW, SHQUERYRBINFO,
+    SLGP_RAWPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_TOP, SPIF_SENDCHANGE, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_THICKFRAME,
+};
+
+use crate::config::{AppConfig, RecoveryState};
+use crate::gfx::wide;
+
+static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static DESKTOP_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
+static ORIGINAL_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
+
+#[derive(Debug, Clone)]
+pub struct AppEntry {
+    pub id: String,
+    pub name: String,
+    pub target_path: String,
+    pub args: String,
+    pub is_pinned: bool,
+    pub is_running: bool,
+    pub is_active: bool,
+    pub hwnds: Vec<isize>,
+}
+
+pub fn get_primary_monitor_rect() -> RECT {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return mi.rcMonitor;
+        }
+    }
+    RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+}
+
+pub fn get_primary_work_area() -> RECT {
+    let mut rc = RECT::default();
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut _ as *mut _),
+            windows::Win32::UI::WindowsAndMessaging::SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return rc;
+        }
+    }
+    get_primary_monitor_rect()
+}
+
+pub fn get_dpi_scale(hwnd: HWND) -> f32 {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi >= 96 {
+            (dpi as f32) / 96.0
+        } else {
+            1.0
+        }
+    }
+}
+
+pub fn set_click_through(hwnd: HWND, click_through: bool) {
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let flag = WS_EX_TRANSPARENT.0 as isize;
+        let is_set = (cur & flag) != 0;
+        if is_set != click_through {
+            let next = if click_through { cur | flag } else { cur & !flag };
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
+/// Keeps a desktop widget pinned at the very bottom of the normal Z-order band (`HWND_BOTTOM`),
+/// which on Windows 10/11 sits immediately ABOVE `Progman` (the `ZBID_DESKTOP` band) and strictly
+/// BEHIND every application window, avoiding UIPI `ERROR_ACCESS_DENIED` on elevated system windows.
+pub fn anchor_widget_above_desktop(hwnd: HWND) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+fn find_all_taskbars() -> Vec<HWND> {
+    let mut list = Vec::new();
+    unsafe {
+        let primary_cls = wide("Shell_TrayWnd");
+        if let Ok(hwnd) = FindWindowW(PCWSTR(primary_cls.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                list.push(hwnd);
+            }
+        }
+        let sec_cls = wide("Shell_SecondaryTrayWnd");
+        let mut prev = HWND::default();
+        loop {
+            match FindWindowExW(HWND::default(), prev, PCWSTR(sec_cls.as_ptr()), PCWSTR::null()) {
+                Ok(h) if !h.0.is_null() => {
+                    list.push(h);
+                    prev = h;
+                }
+                _ => break,
+            }
+        }
+    }
+    list
+}
+
+/// Completely hides the original Windows taskbar(s) and reclaims full screen work area.
+pub fn hide_windows_taskbar(reclaim_work_area: bool) {
+    let mut orig_guard = ORIGINAL_WORK_AREA.lock().unwrap();
+    if orig_guard.is_none() {
+        if let Some(prev) = RecoveryState::load() {
+            let r = prev.original_work_area;
+            *orig_guard = Some(RECT {
+                left: r[0],
+                top: r[1],
+                right: r[2],
+                bottom: r[3],
+            });
+        } else {
+            let wa = get_primary_work_area();
+            *orig_guard = Some(wa);
+        }
+    }
+    let orig = orig_guard.unwrap();
+    drop(orig_guard);
+
+    save_recovery_snapshot(true, DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst), orig);
+
+    unsafe {
+        for hwnd in find_all_taskbars() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        if reclaim_work_area {
+            let mut mon = get_primary_monitor_rect();
+            let _ = SystemParametersInfoW(
+                SPI_SETWORKAREA,
+                0,
+                Some(&mut mon as *mut _ as *mut _),
+                SPIF_SENDCHANGE,
+            );
+        }
+    }
+    TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
+}
+
+pub fn restore_windows_taskbar() {
+    let orig = {
+        let guard = ORIGINAL_WORK_AREA.lock().unwrap();
+        guard.or_else(|| {
+            RecoveryState::load().map(|r| RECT {
+                left: r.original_work_area[0],
+                top: r.original_work_area[1],
+                right: r.original_work_area[2],
+                bottom: r.original_work_area[3],
+            })
+        })
+    };
+
+    unsafe {
+        for hwnd in find_all_taskbars() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if let Some(mut wa) = orig {
+            if wa.right - wa.left >= 640 && wa.bottom - wa.top >= 480 {
+                let _ = SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut wa as *mut _ as *mut _),
+                    SPIF_SENDCHANGE,
+                );
+            }
+        }
+    }
+    TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+    if !DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst) {
+        RecoveryState::clear();
+    } else if let Some(o) = orig {
+        save_recovery_snapshot(false, true, o);
+    }
+}
+
+pub fn enforce_taskbar_hidden_if_enabled(enabled: bool) {
+    if !enabled {
+        return;
+    }
+    unsafe {
+        for hwnd in find_all_taskbars() {
+            if IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+fn find_desktop_listview() -> Option<HWND> {
+    unsafe {
+        let progman_cls = wide("Progman");
+        let defview_cls = wide("SHELLDLL_DefView");
+        let listview_cls = wide("SysListView32");
+        let worker_cls = wide("WorkerW");
+
+        if let Ok(progman) = FindWindowW(PCWSTR(progman_cls.as_ptr()), PCWSTR::null()) {
+            if !progman.0.is_null() {
+                if let Ok(defview) = FindWindowExW(
+                    progman,
+                    HWND::default(),
+                    PCWSTR(defview_cls.as_ptr()),
+                    PCWSTR::null(),
+                ) {
+                    if !defview.0.is_null() {
+                        if let Ok(lv) = FindWindowExW(
+                            defview,
+                            HWND::default(),
+                            PCWSTR(listview_cls.as_ptr()),
+                            PCWSTR::null(),
+                        ) {
+                            if !lv.0.is_null() {
+                                return Some(lv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut worker = HWND::default();
+        loop {
+            match FindWindowExW(
+                HWND::default(),
+                worker,
+                PCWSTR(worker_cls.as_ptr()),
+                PCWSTR::null(),
+            ) {
+                Ok(w) if !w.0.is_null() => {
+                    worker = w;
+                    if let Ok(defview) = FindWindowExW(
+                        w,
+                        HWND::default(),
+                        PCWSTR(defview_cls.as_ptr()),
+                        PCWSTR::null(),
+                    ) {
+                        if !defview.0.is_null() {
+                            if let Ok(lv) = FindWindowExW(
+                                defview,
+                                HWND::default(),
+                                PCWSTR(listview_cls.as_ptr()),
+                                PCWSTR::null(),
+                            ) {
+                                if !lv.0.is_null() {
+                                    return Some(lv);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+    None
+}
+
+pub fn set_desktop_icons_visible(visible: bool) {
+    if let Some(lv) = find_desktop_listview() {
+        unsafe {
+            let _ = ShowWindow(lv, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+    DESKTOP_ICONS_HIDDEN.store(!visible, Ordering::SeqCst);
+    let orig = ORIGINAL_WORK_AREA
+        .lock()
+        .unwrap()
+        .unwrap_or_else(get_primary_work_area);
+    if visible && !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+        RecoveryState::clear();
+    } else {
+        save_recovery_snapshot(TASKBAR_HIDDEN.load(Ordering::SeqCst), !visible, orig);
+    }
+}
+
+pub fn restore_all_windows_ui() {
+    restore_windows_taskbar();
+    set_desktop_icons_visible(true);
+    RecoveryState::clear();
+}
+
+fn save_recovery_snapshot(taskbar_hidden: bool, icons_hidden: bool, orig: RECT) {
+    RecoveryState {
+        taskbar_was_hidden: taskbar_hidden,
+        desktop_icons_were_hidden: icons_hidden,
+        original_work_area: [orig.left, orig.top, orig.right, orig.bottom],
+    }
+    .save();
+}
+
+pub fn set_start_with_windows(enable: bool) {
+    unsafe {
+        let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let val_name = wide("AetherInterface");
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            if enable {
+                if let Ok(exe) = std::env::current_exe() {
+                    let cmd = format!("\"{}\"", exe.display());
+                    let wcmd = wide(&cmd);
+                    let bytes = std::slice::from_raw_parts(
+                        wcmd.as_ptr() as *const u8,
+                        wcmd.len() * 2,
+                    );
+                    let _ = RegSetValueExW(
+                        hkey,
+                        PCWSTR(val_name.as_ptr()),
+                        0,
+                        REG_SZ,
+                        Some(bytes),
+                    );
+                }
+            } else {
+                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            }
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
+pub fn is_foreground_true_fullscreen(own_pid: u32) -> bool {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN
+                || state == QUNS_BUSY
+                || state == QUNS_PRESENTATION_MODE
+            {
+                return true;
+            }
+        }
+
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == own_pid || pid == 0 {
+            return false;
+        }
+
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+
+        let mut win_rc = RECT::default();
+        if GetWindowRect(fg, &mut win_rc).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        let covers_monitor = win_rc.left <= m.left + 2
+            && win_rc.top <= m.top + 2
+            && win_rc.right >= m.right - 2
+            && win_rc.bottom >= m.bottom - 2;
+        if !covers_monitor {
+            return false;
+        }
+
+        let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+        let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+        let zoomed = IsZoomed(fg).as_bool();
+        !zoomed || !has_thickframe
+    }
+}
+
+/// Intelligent Dock Window Dodging: returns true whenever any visible normal window on the
+/// primary monitor is maximized or overlaps the bottom dock zone, or on true fullscreen.
+pub fn should_dock_auto_hide(
+    own_pid: u32,
+    dock_zone_top: i32,
+    dodge_windows: bool,
+    hide_fullscreen: bool,
+) -> bool {
+    if hide_fullscreen && is_foreground_true_fullscreen(own_pid) {
+        return true;
+    }
+    if !dodge_windows {
+        return false;
+    }
+
+    struct DodgeCtx {
+        own_pid: u32,
+        dock_zone_top: i32,
+        primary: RECT,
+        overlapped: bool,
+    }
+
+    unsafe extern "system" fn dodge_enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut DodgeCtx);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "Xaml_WindowedPopupClass"
+                | "NotifyIconOverflowWindow"
+                | "ForegroundStaging"
+                | "ApplicationManager_DesktopShellWindow"
+        ) {
+            return BOOL(1);
+        }
+
+        let mut rc = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            if GetWindowRect(hwnd, &mut rc).is_err() {
+                return BOOL(1);
+            }
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 180 || h < 120 {
+            return BOOL(1);
+        }
+        if rc.right <= ctx.primary.left + 40 || rc.left >= ctx.primary.right - 40 {
+            return BOOL(1);
+        }
+
+        if IsZoomed(hwnd).as_bool() || rc.bottom > ctx.dock_zone_top {
+            ctx.overlapped = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = DodgeCtx {
+        own_pid,
+        dock_zone_top,
+        primary: get_primary_monitor_rect(),
+        overlapped: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(dodge_enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.overlapped
+}
+
+pub(crate) fn resolve_lnk(lnk_path: &Path) -> Option<(String, String)> {
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        let wpath = wide(&lnk_path.to_string_lossy());
+        persist.Load(PCWSTR(wpath.as_ptr()), STGM(0)).ok()?;
+
+        let mut target_buf = [0u16; MAX_PATH as usize * 2];
+        let mut find_data = Default::default();
+        let _ = link.GetPath(&mut target_buf, &mut find_data, SLGP_RAWPATH.0 as u32);
+        let tlen = target_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let target = String::from_utf16_lossy(&target_buf[..tlen]).trim().to_string();
+
+        let mut args_buf = [0u16; 512];
+        let _ = link.GetArguments(&mut args_buf);
+        let alen = args_buf.iter().position(|&c| c == 0).unwrap_or(0);
+        let args = String::from_utf16_lossy(&args_buf[..alen]).trim().to_string();
+
+        if !target.is_empty() && Path::new(&target).exists() {
+            return Some((target, args));
+        }
+        Some((lnk_path.to_string_lossy().to_string(), String::new()))
+    }
+}
+
+pub fn get_process_exe_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; MAX_PATH as usize * 2];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(handle);
+        if ok && size > 0 {
+            Some(String::from_utf16_lossy(&buf[..size as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+fn friendly_app_name(path: &str) -> String {
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "App".to_string());
+    match stem.to_lowercase().as_str() {
+        "chrome" => "Chrome".into(),
+        "msedge" => "Edge".into(),
+        "firefox" => "Firefox".into(),
+        "brave" => "Brave".into(),
+        "explorer" => "Finder".into(),
+        "code" => "VS Code".into(),
+        "spotify" => "Spotify".into(),
+        "discord" => "Discord".into(),
+        "notepad" => "Notas".into(),
+        "windowsterminal" | "wt" => "Terminal".into(),
+        "steam" => "Steam".into(),
+        "telegram" => "Telegram".into(),
+        "whatsapp" => "WhatsApp".into(),
+        "notion" => "Notion".into(),
+        "obs64" => "OBS Studio".into(),
+        "vlc" => "VLC".into(),
+        _ => {
+            let mut chars = stem.chars();
+            match chars.next() {
+                None => stem,
+                Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+            }
+        }
+    }
+}
+
+pub fn collect_dock_apps(cfg: &AppConfig) -> Vec<AppEntry> {
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let fg_hwnd = unsafe { GetForegroundWindow().0 as isize };
+    let hidden_set: HashSet<String> = cfg
+        .hidden_pin_paths
+        .iter()
+        .map(|s| s.to_lowercase())
+        .collect();
+
+    let mut entries: Vec<AppEntry> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+
+    if cfg.dock_sync_taskbar_pins {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let pin_dir = Path::new(&appdata)
+                .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+            if let Ok(rd) = std::fs::read_dir(&pin_dir) {
+                let mut lnks: Vec<_> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.extension()
+                            .map(|ext| ext.eq_ignore_ascii_case("lnk"))
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                lnks.sort();
+
+                for lnk in lnks {
+                    let display_name = lnk
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "App".to_string());
+                    if let Some((target, args)) = resolve_lnk(&lnk) {
+                        let id = target.to_lowercase();
+                        if hidden_set.contains(&id) || index_by_id.contains_key(&id) {
+                            continue;
+                        }
+                        let idx = entries.len();
+                        index_by_id.insert(id.clone(), idx);
+                        entries.push(AppEntry {
+                            id,
+                            name: display_name,
+                            target_path: target,
+                            args,
+                            is_pinned: true,
+                            is_running: false,
+                            is_active: false,
+                            hwnds: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if entries.is_empty() && cfg.custom_pins.is_empty() {
+        let defaults = [
+            ("Finder", r"C:\Windows\explorer.exe"),
+            ("Notas", r"C:\Windows\System32\notepad.exe"),
+        ];
+        for (name, path) in defaults {
+            if Path::new(path).exists() {
+                let id = path.to_lowercase();
+                if !hidden_set.contains(&id) {
+                    let idx = entries.len();
+                    index_by_id.insert(id.clone(), idx);
+                    entries.push(AppEntry {
+                        id,
+                        name: name.to_string(),
+                        target_path: path.to_string(),
+                        args: String::new(),
+                        is_pinned: true,
+                        is_running: false,
+                        is_active: false,
+                        hwnds: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    for pin in &cfg.custom_pins {
+        let id = pin.target_path.to_lowercase();
+        if hidden_set.contains(&id) {
+            continue;
+        }
+        if let Some(&idx) = index_by_id.get(&id) {
+            entries[idx].is_pinned = true;
+        } else {
+            let idx = entries.len();
+            index_by_id.insert(id.clone(), idx);
+            entries.push(AppEntry {
+                id,
+                name: pin.name.clone(),
+                target_path: pin.target_path.clone(),
+                args: pin.args.clone(),
+                is_pinned: true,
+                is_running: false,
+                is_active: false,
+                hwnds: Vec::new(),
+            });
+        }
+    }
+
+    if !cfg.pin_order.is_empty() {
+        let rank: HashMap<String, usize> = cfg
+            .pin_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.to_lowercase(), i))
+            .collect();
+        entries.sort_by_key(|e| rank.get(&e.id).copied().unwrap_or(usize::MAX));
+        index_by_id.clear();
+        for (i, e) in entries.iter().enumerate() {
+            index_by_id.insert(e.id.clone(), i);
+        }
+    }
+
+    struct EnumCtx {
+        own_pid: u32,
+        windows: Vec<(HWND, u32, String)>,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumCtx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut title_buf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf) as usize;
+        if tlen == 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&title_buf[..tlen]);
+        ctx.windows.push((hwnd, pid, title));
+        BOOL(1)
+    }
+
+    let mut ctx = EnumCtx {
+        own_pid,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+
+    let ignored_exes = [
+        "shellexperiencehost.exe",
+        "searchhost.exe",
+        "startmenuexperiencehost.exe",
+        "textinputhost.exe",
+        "lockapp.exe",
+        "widgets.exe",
+        "systemsettings.exe",
+        "applicationframehost.exe",
+        "screenclippinghost.exe",
+    ];
+
+    for (hwnd, pid, title) in ctx.windows {
+        let Some(exe) = get_process_exe_path(pid) else {
+            continue;
+        };
+        let file_name_lower = Path::new(&exe)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+
+        if ignored_exes.contains(&file_name_lower.as_str()) {
+            continue;
+        }
+        if file_name_lower == "explorer.exe" && title == "Program Manager" {
+            continue;
+        }
+
+        let id = exe.to_lowercase();
+        let h_val = hwnd.0 as isize;
+        let is_fg = h_val == fg_hwnd;
+
+        if let Some(&idx) = index_by_id.get(&id) {
+            entries[idx].is_running = true;
+            if is_fg {
+                entries[idx].is_active = true;
+            }
+            if !entries[idx].hwnds.contains(&h_val) {
+                entries[idx].hwnds.push(h_val);
+            }
+        } else {
+            let idx = entries.len();
+            index_by_id.insert(id.clone(), idx);
+            entries.push(AppEntry {
+                id,
+                name: friendly_app_name(&exe),
+                target_path: exe,
+                args: String::new(),
+                is_pinned: false,
+                is_running: true,
+                is_active: is_fg,
+                hwnds: vec![h_val],
+            });
+        }
+    }
+
+    entries
+}
+
+pub fn activate_or_launch_app(entry: &AppEntry) -> bool {
+    let valid_hwnds: Vec<HWND> = entry
+        .hwnds
+        .iter()
+        .map(|&h| HWND(h as *mut _))
+        .filter(|&h| unsafe { IsWindow(h).as_bool() })
+        .collect();
+
+    if !valid_hwnds.is_empty() {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if valid_hwnds.len() == 1 {
+                let target = valid_hwnds[0];
+                if target == fg && !IsIconic(target).as_bool() {
+                    let _ = ShowWindow(target, SW_MINIMIZE);
+                } else {
+                    if IsIconic(target).as_bool() {
+                        let _ = ShowWindow(target, SW_RESTORE);
+                    }
+                    let _ = BringWindowToTop(target);
+                    let _ = SetForegroundWindow(target);
+                }
+            } else {
+                let next_idx = valid_hwnds
+                    .iter()
+                    .position(|&h| h == fg)
+                    .map(|i| (i + 1) % valid_hwnds.len())
+                    .unwrap_or(0);
+                let target = valid_hwnds[next_idx];
+                if IsIconic(target).as_bool() {
+                    let _ = ShowWindow(target, SW_RESTORE);
+                }
+                let _ = BringWindowToTop(target);
+                let _ = SetForegroundWindow(target);
+            }
+        }
+        return false;
+    }
+
+    launch_path(&entry.target_path, &entry.args);
+    true
+}
+
+pub fn launch_path(target_path: &str, args: &str) {
+    let op = wide("open");
+    let file = wide(target_path);
+    let params = wide(args);
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            if args.is_empty() {
+                PCWSTR::null()
+            } else {
+                PCWSTR(params.as_ptr())
+            },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn close_app_windows(entry: &AppEntry) {
+    unsafe {
+        for &h in &entry.hwnds {
+            let hwnd = HWND(h as *mut _);
+            if IsWindow(hwnd).as_bool() {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+pub fn open_file_location(target_path: &str) {
+    let op = wide("open");
+    let explorer = wide("explorer.exe");
+    let args = wide(&format!("/select,\"{}\"", target_path));
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(op.as_ptr()),
+            PCWSTR(explorer.as_ptr()),
+            PCWSTR(args.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IndexedApp {
+    pub name: String,
+    pub subtitle: String,
+    pub launch_path: String,
+    pub icon_path: String,
+    pub args: String,
+}
+
+fn scan_lnk_dir(dir: &Path, depth: u32, seen: &mut HashSet<String>, out: &mut Vec<IndexedApp>) {
+    if depth > 3 || !dir.exists() {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            scan_lnk_dir(&path, depth + 1, seen, out);
+        } else if path
+            .extension()
+            .map(|e| e.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            let name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let low = name.to_lowercase();
+            if low.is_empty()
+                || low.contains("uninstall")
+                || low.contains("desinstalar")
+                || low.contains("readme")
+                || low.contains("help")
+                || low.contains("documentation")
+                || seen.contains(&low)
+            {
+                continue;
+            }
+            let (target, args) = resolve_lnk(&path)
+                .unwrap_or_else(|| (path.to_string_lossy().to_string(), String::new()));
+            let icon_path = if Path::new(&target).exists() {
+                target.clone()
+            } else {
+                path.to_string_lossy().to_string()
+            };
+            seen.insert(low);
+            out.push(IndexedApp {
+                name,
+                subtitle: "App".to_string(),
+                launch_path: path.to_string_lossy().to_string(),
+                icon_path,
+                args,
+            });
+        }
+    }
+}
+
+/// Indexes installed Windows Start Menu & Desktop applications cleanly in ~15ms for Spotlight.
+pub fn index_installed_apps() -> Vec<IndexedApp> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+
+    let builtins = [
+        ("Finder / Explorador", "Archivos", r"C:\Windows\explorer.exe", ""),
+        ("Terminal", "Consola", r"C:\Windows\System32\cmd.exe", ""),
+        ("Bloc de notas / Notas", "Texto", r"C:\Windows\System32\notepad.exe", ""),
+        ("Calculadora", "Utilidad", r"C:\Windows\System32\calc.exe", ""),
+        ("Administrador de tareas", "Sistema", r"C:\Windows\System32\Taskmgr.exe", ""),
+        ("Configuración de Windows", "Sistema", "ms-settings:", ""),
+        ("Papelera de reciclaje", "Sistema", "shell:RecycleBinFolder", ""),
+    ];
+    for (name, sub, path, args) in builtins {
+        seen.insert(name.to_lowercase());
+        out.push(IndexedApp {
+            name: name.to_string(),
+            subtitle: sub.to_string(),
+            launch_path: path.to_string(),
+            icon_path: path.to_string(),
+            args: args.to_string(),
+        });
+    }
+
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        scan_lnk_dir(
+            &Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            0,
+            &mut seen,
+            &mut out,
+        );
+    }
+    if let Ok(progdata) = std::env::var("PROGRAMDATA") {
+        scan_lnk_dir(
+            &Path::new(&progdata).join(r"Microsoft\Windows\Start Menu\Programs"),
+            0,
+            &mut seen,
+            &mut out,
+        );
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        scan_lnk_dir(&Path::new(&profile).join("Desktop"), 2, &mut seen, &mut out);
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+pub fn copy_text_to_clipboard(text: &str) {
+    let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = utf16.len() * 2;
+    unsafe {
+        if OpenClipboard(HWND::default()).is_ok() {
+            let _ = EmptyClipboard();
+            if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+                let ptr = GlobalLock(hmem);
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, ptr as *mut u8, byte_len);
+                    let _ = GlobalUnlock(hmem);
+                    // CF_UNICODETEXT = 13
+                    let _ = SetClipboardData(13, windows::Win32::Foundation::HANDLE(hmem.0));
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+pub fn query_recycle_bin_items() -> u64 {
+    unsafe {
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            ..Default::default()
+        };
+        if SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() {
+            info.i64NumItems.max(0) as u64
+        } else {
+            0
+        }
+    }
+}
+
+pub fn open_recycle_bin() {
+    launch_path("shell:RecycleBinFolder", "");
+}
+
+pub fn empty_recycle_bin(hwnd: HWND) {
+    unsafe {
+        let _ = SHEmptyRecycleBinW(
+            hwnd,
+            PCWSTR::null(),
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        );
+    }
+}
+
+/// Parses a Windows Internet/Game `.url` shortcut (e.g. Steam / Epic Games `.url`) into `(launch_url, icon_file, icon_index)`.
+pub fn resolve_url_shortcut(url_path: &Path) -> (String, String, i32) {
+    let mut url = url_path.to_string_lossy().to_string();
+    let mut icon_file = String::new();
+    let mut icon_index = 0i32;
+    if let Ok(raw) = std::fs::read_to_string(url_path) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(v) = trimmed.strip_prefix("URL=").or_else(|| trimmed.strip_prefix("url=")) {
+                let v = v.trim();
+                if !v.is_empty() {
+                    url = v.to_string();
+                }
+            } else if let Some(v) = trimmed
+                .strip_prefix("IconFile=")
+                .or_else(|| trimmed.strip_prefix("iconfile="))
+            {
+                let v = v.trim().trim_matches('"');
+                if !v.is_empty() {
+                    icon_file = v.to_string();
+                }
+            } else if let Some(v) = trimmed
+                .strip_prefix("IconIndex=")
+                .or_else(|| trimmed.strip_prefix("iconindex="))
+            {
+                if let Ok(idx) = v.trim().parse::<i32>() {
+                    icon_index = idx;
+                }
+            }
+        }
+    }
+    (url, icon_file, icon_index)
+}
+
+/// Safely moves a file or shortcut to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
+pub fn delete_path_to_recycle_bin(path: &str) -> bool {
+    let mut dbl_null: Vec<u16> = path.encode_utf16().collect();
+    dbl_null.push(0);
+    dbl_null.push(0);
+    let mut op = SHFILEOPSTRUCTW {
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(dbl_null.as_ptr()),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+        ..Default::default()
+    };
+    unsafe { SHFileOperationW(&mut op) == 0 }
+}
+
+pub fn lock_workstation() {
+    unsafe {
+        let _ = LockWorkStation();
+    }
+}
+
+pub fn launch_snipping_tool() {
+    launch_path("ms-screenclip:", "");
+}
+
+/// Returns `(used_gb, total_gb)` for drive `C:\`.
+pub fn query_disk_c_usage() -> (f32, f32) {
+    let root = wide(r"C:\");
+    let mut avail = 0u64;
+    let mut total = 0u64;
+    let mut free = 0u64;
+    unsafe {
+        if GetDiskFreeSpaceExW(
+            PCWSTR(root.as_ptr()),
+            Some(&mut avail),
+            Some(&mut total),
+            Some(&mut free),
+        )
+        .is_ok()
+            && total > 0
+        {
+            let gb = 1024.0 * 1024.0 * 1024.0;
+            let tot_gb = total as f64 / gb;
+            let used_gb = total.saturating_sub(free) as f64 / gb;
+            return (used_gb as f32, tot_gb as f32);
+        }
+    }
+    (0.0, 1.0)
+}
+
+pub fn get_system_uptime_secs() -> u64 {
+    unsafe { GetTickCount64() / 1000 }
+}
+
+pub fn clipboard_sequence_number() -> u32 {
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    unsafe {
+        if OpenClipboard(HWND::default()).is_err() {
+            return None;
+        }
+        let mut result = None;
+        // CF_UNICODETEXT = 13
+        if let Ok(handle) = GetClipboardData(13) {
+            if !handle.is_invalid() {
+                let hglob = windows::Win32::Foundation::HGLOBAL(handle.0);
+                let ptr = GlobalLock(hglob) as *const u16;
+                if !ptr.is_null() {
+                    let mut len = 0usize;
+                    while len < 512 && *ptr.add(len) != 0 {
+                        len += 1;
+                    }
+                    if len > 0 {
+                        let slice = std::slice::from_raw_parts(ptr, len);
+                        let text = String::from_utf16_lossy(slice).trim().to_string();
+                        if !text.is_empty() {
+                            result = Some(text);
+                        }
+                    }
+                    let _ = GlobalUnlock(hglob);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenWindowInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub app_name: String,
+    pub exe_path: String,
+}
+
+pub fn collect_open_windows(own_pid: u32) -> Vec<OpenWindowInfo> {
+    struct Ctx {
+        own_pid: u32,
+        out: Vec<OpenWindowInfo>,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
+        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
+        if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut tbuf = [0u16; 256];
+        let tlen = GetWindowTextW(hwnd, &mut tbuf) as usize;
+        if tlen == 0 {
+            return BOOL(1);
+        }
+        let title = String::from_utf16_lossy(&tbuf[..tlen]);
+        if title == "Program Manager" {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let Some(exe_path) = get_process_exe_path(pid) else {
+            return BOOL(1);
+        };
+        let app_name = friendly_app_name(&exe_path);
+        ctx.out.push(OpenWindowInfo {
+            hwnd: hwnd.0 as isize,
+            title,
+            app_name,
+            exe_path,
+        });
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        own_pid,
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.out
+}
+
+pub fn focus_window_hwnd(hwnd_val: isize) {
+    let hwnd = HWND(hwnd_val as *mut _);
+    unsafe {
+        if IsWindow(hwnd).as_bool() {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+pub fn get_window_title_short(hwnd_val: isize) -> String {
+    let hwnd = HWND(hwnd_val as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return String::new();
+        }
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut buf) as usize;
+        if len == 0 {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len]);
+        let mut s: String = full.chars().take(46).collect();
+        if full.chars().count() > 46 {
+            s.push('…');
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DownloadFileEntry {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+    pub modified_secs_ago: u64,
+}
+
+pub fn downloads_dir_path() -> std::path::PathBuf {
+    user_folder_path("Downloads")
+}
+
+pub fn user_folder_path(sub: &str) -> std::path::PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("C:\\"))
+        .join(sub)
+}
+
+pub fn list_recent_in_dir(dir: &std::path::Path, max_items: usize) -> Vec<DownloadFileEntry> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now();
+    let mut list: Vec<(std::time::SystemTime, DownloadFileEntry)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name.is_empty() || name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let ago = now.duration_since(mtime).map(|d| d.as_secs()).unwrap_or(0);
+        list.push((
+            mtime,
+            DownloadFileEntry {
+                name,
+                path: path.to_string_lossy().to_string(),
+                size_bytes: if meta.is_dir() { 0 } else { meta.len() },
+                is_dir: meta.is_dir(),
+                modified_secs_ago: ago,
+            },
+        ));
+    }
+    list.sort_by(|a, b| b.0.cmp(&a.0));
+    list.into_iter().take(max_items).map(|(_, e)| e).collect()
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveUsage {
+    pub letter: String,
+    pub used_gb: f32,
+    pub total_gb: f32,
+}
+
+pub fn list_local_drives() -> Vec<DriveUsage> {
+    let mut out = Vec::new();
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if (mask & (1 << i)) == 0 {
+            continue;
+        }
+        let ch = (b'A' + i as u8) as char;
+        let root_str = format!("{}:\\", ch);
+        let root = wide(&root_str);
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free = 0u64;
+        unsafe {
+            if GetDiskFreeSpaceExW(
+                PCWSTR(root.as_ptr()),
+                Some(&mut avail),
+                Some(&mut total),
+                Some(&mut free),
+            )
+            .is_ok()
+                && total > 1024 * 1024 * 1024
+            {
+                let gb = 1024.0 * 1024.0 * 1024.0;
+                out.push(DriveUsage {
+                    letter: format!("{}:", ch),
+                    used_gb: (total.saturating_sub(free) as f64 / gb) as f32,
+                    total_gb: (total as f64 / gb) as f32,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Keeps the display and PC awake (macOS Amphetamine / Caffeine mode) or releases cleanly.
+pub fn set_keep_awake(enable: bool) {
+    unsafe {
+        if enable {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        } else {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}
+
+/// Pixel-perfect Magnet / macOS Window Tiling with invisible Win11 DWM border compensation!
+/// mode: 0 = Left Half, 1 = Right Half, 2 = Maximize, 3 = Centered Studio (76% x 84%)
+pub fn snap_foreground_window(own_pid: u32, mode: u8) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindow(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return false;
+        }
+
+        if mode == 2 {
+            let _ = ShowWindow(fg, SW_MAXIMIZE);
+            return true;
+        }
+
+        if IsZoomed(fg).as_bool() || IsIconic(fg).as_bool() {
+            let _ = ShowWindow(fg, SW_RESTORE);
+        }
+
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return false;
+        }
+        let wa = mi.rcWork;
+        let wa_w = (wa.right - wa.left).max(400);
+        let wa_h = (wa.bottom - wa.top).max(300);
+
+        const GAP: i32 = 8;
+        let (vis_x, vis_y, vis_w, vis_h) = match mode {
+            0 => {
+                // Crisp Left Half with 8px outer + center gap
+                let w = (wa_w - GAP * 3) / 2;
+                (wa.left + GAP, wa.top + GAP, w, wa_h - GAP * 2)
+            }
+            1 => {
+                // Crisp Right Half
+                let w = (wa_w - GAP * 3) / 2;
+                (wa.left + GAP * 2 + w, wa.top + GAP, w, wa_h - GAP * 2)
+            }
+            _ => {
+                // Centered Studio Window (76% width x 84% height)
+                let w = ((wa_w as f32) * 0.76).round() as i32;
+                let h = ((wa_h as f32) * 0.84).round() as i32;
+                (wa.left + (wa_w - w) / 2, wa.top + (wa_h - h) / 2, w, h)
+            }
+        };
+
+        // Compensate for Windows 10/11 invisible 7px resize shadow borders so visible edges align pixel-perfect!
+        let mut raw_rc = RECT::default();
+        let mut ext_rc = RECT::default();
+        let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0, 0, 0, 0);
+        if GetWindowRect(fg, &mut raw_rc).is_ok()
+            && DwmGetWindowAttribute(
+                fg,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut ext_rc as *mut _ as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+        {
+            pad_l = (ext_rc.left - raw_rc.left).clamp(-16, 16);
+            pad_t = (ext_rc.top - raw_rc.top).clamp(-16, 16);
+            pad_r = (raw_rc.right - ext_rc.right).clamp(-16, 16);
+            pad_b = (raw_rc.bottom - ext_rc.bottom).clamp(-16, 16);
+        }
+
+        let _ = SetWindowPos(
+            fg,
+            HWND_TOP,
+            vis_x - pad_l,
+            vis_y - pad_t,
+            vis_w + pad_l + pad_r,
+            vis_h + pad_t + pad_b,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        true
+    }
+}

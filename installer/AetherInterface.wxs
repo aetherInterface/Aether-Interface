@@ -1,0 +1,122 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product
+    Id="*"
+    Name="Aether Interface Pro"
+    Language="1033"
+    Version="$(var.ProductVersion)"
+    Manufacturer="Aether Interface"
+    UpgradeCode="8E7B4F2A-9D31-4C5E-A284-1F9E3C6B7A01">
+
+    <Package
+      InstallerVersion="500"
+      Compressed="yes"
+      InstallScope="perUser"
+      Platform="x64"
+      Description="Aether Interface Pro - Entorno de escritorio 240 Hz para Windows"
+      Comments="Fluid Dock, Isla Dinamica, Widgets iPhone e Iconos macOS" />
+
+    <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
+      DowngradeErrorMessage="Ya tienes instalada una version mas reciente de Aether Interface Pro." />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AetherAppIcon.ico" SourceFile="installer\aether.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AetherAppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/aetherInterface/Aether-Interface" />
+
+    <!-- Clean standard minimal Windows Installer UI -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="installer\License.rtf" />
+    <UIRef Id="WixUI_Minimal" />
+
+    <!-- Directory layout inside %LOCALAPPDATA%\Programs\Aether Interface Pro (no UAC needed!) -->
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="LocalProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Aether Interface Pro" />
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="Aether Interface Pro" />
+      </Directory>
+      <Directory Id="DesktopFolder" Name="Desktop" />
+    </Directory>
+
+    <!-- Core application files -->
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="5C2E9A11-4F8B-4A6D-9B73-2E0C4D8A1101" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\AetherInterface\Install" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+        <File Id="AetherExe" Source="target\release\aether-interface.exe" Name="aether-interface.exe" />
+        <File Id="RestoreBat" Source="Restaurar_Windows.bat" Name="Restaurar_Windows.bat" />
+        <File Id="ReadmeMd" Source="README.md" Name="README.md" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveLocalProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- Start Menu Shortcuts -->
+    <DirectoryRef Id="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcuts" Guid="5C2E9A11-4F8B-4A6D-9B73-2E0C4D8A1102" Win64="yes">
+        <Shortcut
+          Id="StartMenuMainShortcut"
+          Name="Aether Interface Pro"
+          Description="Iniciar Aether Interface Pro (240 Hz)"
+          Target="[INSTALLFOLDER]aether-interface.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AetherAppIcon.ico" />
+        <Shortcut
+          Id="StartMenuRestoreShortcut"
+          Name="Restaurar interfaz de Windows"
+          Description="Restaura inmediatamente la barra de tareas y los iconos de Windows"
+          Target="[INSTALLFOLDER]aether-interface.exe"
+          Arguments="--restore"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AetherAppIcon.ico" />
+        <RemoveFolder Id="RemoveAppProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\AetherInterface\Install" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- Desktop Shortcut -->
+    <DirectoryRef Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="5C2E9A11-4F8B-4A6D-9B73-2E0C4D8A1103" Win64="yes">
+        <Shortcut
+          Id="DesktopMainShortcut"
+          Name="Aether Interface Pro"
+          Description="Iniciar Aether Interface Pro (240 Hz)"
+          Target="[INSTALLFOLDER]aether-interface.exe"
+          WorkingDirectory="INSTALLFOLDER"
+          Icon="AetherAppIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\AetherInterface\Install" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="Aether Interface Pro" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcuts" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+    <!-- Custom Actions: stop running instance before upgrade, restore Windows cleanly on uninstall! -->
+    <CustomAction
+      Id="StopRunningAether"
+      Directory="INSTALLFOLDER"
+      ExeCommand='cmd.exe /c taskkill /IM aether-interface.exe /T &gt;nul 2&gt;&amp;1 || exit 0'
+      Execute="immediate"
+      Return="ignore" />
+
+    <CustomAction
+      Id="RestoreWindowsOnUninstall"
+      FileKey="AetherExe"
+      ExeCommand="--restore"
+      Execute="immediate"
+      Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopRunningAether" Before="InstallValidate">Installed OR UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RestoreWindowsOnUninstall" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>
