@@ -113,7 +113,7 @@ pub fn default_stocks(tickers: &[String]) -> Vec<StockQuote> {
         .collect()
 }
 
-fn winhttp_get(host: &str, path: &str) -> Option<String> {
+pub(crate) fn winhttp_get(host: &str, path: &str) -> Option<String> {
     unsafe {
         let ua = wide("AetherInterface/2.5");
         let h_session = WinHttpOpen(
@@ -194,7 +194,7 @@ fn winhttp_get(host: &str, path: &str) -> Option<String> {
     }
 }
 
-fn url_encode_simple(s: &str) -> String {
+pub(crate) fn url_encode_simple(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {

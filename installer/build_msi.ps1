@@ -14,11 +14,23 @@ $m = [regex]::Match($cargoRaw, '(?m)^version\s*=\s*"([^"]+)"')
 $ver = if ($m.Success) { $m.Groups[1].Value } else { '1.0.0' }
 Write-Host "[1/4] Version detectada en Cargo.toml: v$ver"
 
-# 2. Compilar binario release optimizado
-Write-Host '[2/4] Compilando binario release (Rust + Direct2D)...'
+# 2. Compilar binario release optimizado + motor local offline "Oye Siri" (aether-siri.exe)
+Write-Host '[2/4] Compilando binario release (Rust + Direct2D) y motor de voz aether-siri.exe...'
 & cargo build --release
 if ($LASTEXITCODE -ne 0) {
     throw 'Fallo la compilacion de Cargo.'
+}
+
+$csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$speechDll = Get-ChildItem 'C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System.Speech' -Recurse -Filter 'System.Speech.dll' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+if (-not $speechDll) {
+    $speechDll = 'C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework\v4.8\System.Speech.dll'
+}
+$siriSrc = Join-Path $root 'siri_engine\AetherSiri.cs'
+$siriOut = Join-Path $root 'target\release\aether-siri.exe'
+& $csc /nologo /optimize+ /platform:x64 /target:exe "/reference:$speechDll" "/out:$siriOut" $siriSrc
+if ($LASTEXITCODE -ne 0) {
+    throw 'Fallo la compilacion de aether-siri.exe.'
 }
 
 # 3. Empaquetar instalador .msi con WiX Toolset 3.14 portable
@@ -53,7 +65,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: 8 fondos nativos 4K UHD (3840x2160) ray-traced de estudio, rediseño completo Apple Studio de Ajustes con controles glass, Widgets iPhone arrastrables a TODAS las pantallas y Bloqueo iPhone multi-monitor ultra-fluido 240 Hz por GPU."
+    notes        = "Aether Interface Pro v${ver}: Asistente local por voz «Oye Siri» integrado en la Isla Dinámica (orbe Apple Intelligence a 240 Hz, voz Helena/Zira y 100+ comandos locales: cambiar canciones, volumen por app, abrir/cerrar apps, temporizadores, clima, recordatorios, notas, matemáticas y control total del PC)."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

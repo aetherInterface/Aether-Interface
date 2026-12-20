@@ -1,16 +1,16 @@
-# 🚀 Aether Interface Pro (v1.0.5)
+# 🚀 Aether Interface Pro (v1.0.6)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~15 MB` de RAM, `~0%` CPU en reposo, `~0.30 ms/frame`).
 
-## ✨ Novedades v1.0.5
-- **8 Fondos nativos 4K UHD (`3840×2160`) de estudio:** renderizados pixel a pixel a resolución 4K real (sin reescalados ni desenfoque) con ray-tracing 3D, biseles ópticos, cristal estriado y paisajes alpinos con aurora boreal + caché PNG sin pérdidas (`JPEGImportQuality = 100`).
-- **Rediseño Apple Studio de Ajustes:** nuevos controles de cristal líquido (interruptores especulares iOS 18, selectores segmentados empotrados, teclas 3D Magic Keyboard, tarjetas con iconos, barras en vivo de RAM/CPU en la barra lateral y pie de acciones glass refinado).
-- **Bloqueo iPhone multi-monitor ultra-fluido a 240 Hz (`Ctrl+Alt+L`):** cubre **todas las pantallas conectadas** simultáneamente con tu fondo de Aether sincronizado, reloj estilo iPhone iOS 18, física de resorte y deslizamiento GPU por compositor (`< 0.1 ms/frame`).
-- **Widgets iPhone en todas las pantallas:** arrastra y guarda libremente los 12 widgets en cualquier monitor conectado con imantado inteligente a bordes y recuperación automática si desconectas un monitor.
-- **Compatibilidad total con juegos en pantalla completa:** ocultación limpia de Dock e Isla en juegos DirectX/Vulkan (ej. Rocket League) sin cuadros negros ni bloqueo del ratón.
+## ✨ Novedades v1.0.6
+- **🎙️ «Oye Siri» por voz 100% local (sin internet ni API):** di **«Oye Siri»** (o pulsa `Ctrl + Alt + Space`) para desplegar el **orbe multicolor Apple Intelligence a 240 Hz** en la Isla Dinámica, con respuesta hablada en español (*Voz Helena / Zira*) y **más de 100 comandos locales**:
+  - **Música y canciones:** *«cambia la canción a…»*, *«pon la canción… en YouTube/Spotify»*, *«pausa»*, *«siguiente canción»*, *«qué está sonando»*.
+  - **Volumen maestro y por aplicación:** *«baja el volumen de Spotify»*, *«pon Discord al 30%»*, *«silencia Chrome»*, *«silencia el micrófono»*, *«cambia a auriculares / altavoces»*.
+  - **Apps y sistema:** *«abre/cierra cualquier app instalada»*, *«pon un temporizador de 10 minutos»*, *«recuérdame…»*, *«anota…»*, *«qué tiempo hace»*, *«bloquea el PC»*, *«cambia el fondo a aurora»*, *«haz una captura»*, *«cuánto es 25 por 14»*, *«tira una moneda / dado»*, *«cuenta un chiste»* y mucho más.
+- **8 Fondos nativos 4K UHD (`3840×2160`)**, **Ajustes Apple Studio**, **Widgets iPhone en todas las pantallas** y **Bloqueo iPhone multi-monitor a 240 Hz**.
 
 ## 📦 Instalación rápida
-1. Descarga **`AetherInterface-1.0.5-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+1. Descarga **`AetherInterface-1.0.6-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
 2. Ábrelo y sigue el asistente (no requiere permisos de administrador; si ya tenías una versión anterior, se actualiza automáticamente conservando tus ajustes).
 3. Para recibir futuras actualizaciones automáticamente, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones**.
 
@@ -34,7 +34,8 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 | `Ctrl + Alt + T` | Mostrar / ocultar barra de tareas de Windows |
 | `Ctrl + Alt + W` | Mostrar / ocultar widgets de escritorio |
 | `Ctrl + Alt + I` | Expandir / contraer Isla Dinámica |
-| `Ctrl + Alt + L` | Pantalla de bloqueo estilo iPhone (sin contraseña, con fondo de Aether) |
+| `Ctrl + Alt + L` | Pantalla de bloqueo estilo iPhone multi-monitor (240 Hz) |
+| `Ctrl + Alt + Space` | Activar asistente por voz «Oye Siri» en la Isla Dinámica |
 
 ## 🛠️ Compilar desde código fuente
 - **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-<versión>-x64.msi`, `.sha256` y `dist\version.json`).

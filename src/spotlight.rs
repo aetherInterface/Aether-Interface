@@ -177,6 +177,36 @@ impl SpotlightWindow {
         self.visible && self.fade_alpha < 0.995
     }
 
+    /// Fuzzy-matches any installed Start Menu / Desktop app by voice query (used by Siri "abre <app>").
+    pub fn find_installed_app(&mut self, query: &str) -> Option<(String, String, String)> {
+        if self.apps.is_empty() {
+            self.apps = index_installed_apps();
+        }
+        let q = crate::siri::normalize_voice(query);
+        if q.is_empty() {
+            return None;
+        }
+        let mut best: Option<(i32, &IndexedApp)> = None;
+        for app in &self.apps {
+            let name = crate::siri::normalize_voice(&app.name);
+            let score = if name == q {
+                100
+            } else if name.starts_with(&q) {
+                80
+            } else if name.contains(&q) {
+                60
+            } else if q.contains(&name) && name.len() >= 3 {
+                45
+            } else {
+                continue;
+            };
+            if best.map(|(bs, _)| score > bs).unwrap_or(true) {
+                best = Some((score, app));
+            }
+        }
+        best.map(|(_, a)| (a.name.clone(), a.launch_path.clone(), a.args.clone()))
+    }
+
     pub fn open(&mut self, cfg: &AppConfig, own_pid: u32) {
         self.open_with_query(cfg, own_pid, "");
     }

@@ -33,6 +33,7 @@ use crate::media_audio::{
 };
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{get_dpi_scale, get_primary_monitor_rect, launch_path, set_click_through};
+use crate::siri::{SiriPhase, SiriUiState};
 
 const ISLAND_CLASS: &str = "AetherDynamicIslandWnd";
 const CANVAS_W_DIP: f32 = 448.0;
@@ -115,6 +116,8 @@ enum HitAction {
     OpenSpotlight,
     Screenshot,
     LockPc,
+    SiriListen,
+    SiriCancel,
 }
 
 struct HitRegion {
@@ -149,6 +152,8 @@ pub struct IslandWindow {
     pill_rect: D2D_RECT_F,
     eq_phase: f32,
     eq_smooth_peak: f32,
+    siri_phase: f32,
+    siri_active: bool,
 
     // Interactive state
     mixer_view: MixerSubView,
@@ -258,6 +263,8 @@ impl IslandWindow {
                 pill_rect: D2D_RECT_F::default(),
                 eq_phase: 0.0,
                 eq_smooth_peak: 0.0,
+                siri_phase: 0.0,
+                siri_active: false,
                 mixer_view: MixerSubView::Apps,
                 mixer_scroll: 0,
                 hit_regions: Vec::new(),
@@ -359,6 +366,7 @@ impl IslandWindow {
         live: &LiveSystemState,
         timer: &SharedTimer,
         media_svc: &MediaAudioService,
+        siri: &SiriUiState,
         is_true_fullscreen: bool,
     ) {
         if !self.visible {
@@ -512,7 +520,30 @@ impl IslandWindow {
                 .map(|t| now.duration_since(t) < Duration::from_secs(4))
                 .unwrap_or(false);
 
-        let (target_w, target_h) = if self.expanded {
+        let siri_now = siri.phase != SiriPhase::Idle;
+        if siri_now != self.siri_active {
+            self.siri_active = siri_now;
+            if siri_now {
+                self.expanded = false;
+            }
+            self.dirty = true;
+        }
+        if siri_now {
+            let speed = if siri.phase == SiriPhase::Listening {
+                3.0 + siri.audio_level * 7.5
+            } else {
+                1.9
+            };
+            self.siri_phase += dt * speed;
+            if now.duration_since(self.last_eq_draw) >= Duration::from_millis(16) {
+                self.last_eq_draw = now;
+                self.dirty = true;
+            }
+        }
+
+        let (target_w, target_h) = if siri_now {
+            (412.0, 124.0)
+        } else if self.expanded {
             let h = match self.active_tab {
                 IslandTab::Media => 222.0,
                 IslandTab::Mixer => match self.mixer_view {
@@ -632,7 +663,7 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        self.animating = moving || tab_moving;
+        self.animating = moving || tab_moving || siri_now;
     }
 
     pub fn render_if_dirty(
@@ -642,6 +673,7 @@ impl IslandWindow {
         live: &LiveSystemState,
         net: &SharedNetState,
         timer: &SharedTimer,
+        siri: &SiriUiState,
     ) {
         if !self.visible || self.hidden_for_fs || !self.dirty {
             return;
@@ -758,12 +790,40 @@ impl IslandWindow {
                 );
             }
         }
-        let (rt, rm, rb) = if self.hovered || self.expanded {
+        let (rt, rm, rb) = if self.hovered || self.expanded || self.siri_active {
             (0.36, 0.16, 0.22)
         } else {
             (0.24, 0.10, 0.15)
         };
         draw_liquid_glass_rim(&d2d, rect, radius, rt, rm, rb, 1.05);
+
+        // Iridescent Apple Intelligence rotating border aura when Siri is active!
+        if siri.phase != SiriPhase::Idle {
+            let p = self.siri_phase;
+            let c1 = rgba(
+                (82.0 + 96.0 * (p * 0.9).sin().abs()) as u8,
+                (176.0 + 68.0 * (p * 0.7 + 1.1).cos().abs()) as u8,
+                255,
+                0.86,
+            );
+            let c2 = rgba(
+                (212.0 + 40.0 * (p * 0.8 + 2.0).sin().abs()) as u8,
+                (76.0 + 70.0 * (p * 1.1).cos().abs()) as u8,
+                (232.0 + 22.0 * (p * 0.6).sin().abs()) as u8,
+                0.86,
+            );
+            if let Some(irid) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: rect.left, y: rect.top },
+                D2D_POINT_2F { x: rect.right, y: rect.bottom },
+                c1,
+                c2,
+            ) {
+                unsafe {
+                    d2d.DrawRoundedRectangle(&rr, &irid, 1.7, None);
+                }
+            }
+        }
 
         let now = Instant::now();
         let vol_hud = self.vol_hud_until.map(|t| now < t).unwrap_or(false);
@@ -774,9 +834,11 @@ impl IslandWindow {
                 .map(|t| now.duration_since(t) < Duration::from_secs(4))
                 .unwrap_or(false);
 
-        if self.expanded && self.cur_h > 142.0 {
+        if siri.phase != SiriPhase::Idle && self.cur_h > 84.0 {
+            self.render_siri_panel(gfx, &d2d, cfg, siri, rect);
+        } else if self.expanded && self.cur_h > 142.0 {
             self.render_expanded(gfx, &d2d, cfg, live, net, timer, rect);
-        } else if !self.expanded {
+        } else if !self.expanded && siri.phase == SiriPhase::Idle {
             if vol_hud {
                 self.render_compact_volume_hud(gfx, &d2d, live, rect);
             } else if let Some((msg, rgb, _)) = toast_snap {
@@ -2329,14 +2391,14 @@ impl IslandWindow {
             );
         }
 
-        let bw = (body.right - body.left - 12.0) / 3.0;
         let bw4 = (body.right - body.left - 18.0) / 4.0;
         let by1 = body.bottom - 62.0;
         let by2 = body.bottom - 28.0;
 
-        let b1 = D2D_RECT_F { left: body.left, top: by1, right: body.left + bw, bottom: by1 + 27.0 };
-        let b2 = D2D_RECT_F { left: b1.right + 6.0, top: by1, right: b1.right + 6.0 + bw, bottom: by1 + 27.0 };
-        let b3 = D2D_RECT_F { left: b2.right + 6.0, top: by1, right: body.right, bottom: by1 + 27.0 };
+        let b1 = D2D_RECT_F { left: body.left, top: by1, right: body.left + bw4, bottom: by1 + 27.0 };
+        let b2 = D2D_RECT_F { left: b1.right + 6.0, top: by1, right: b1.right + 6.0 + bw4, bottom: by1 + 27.0 };
+        let b_siri = D2D_RECT_F { left: b2.right + 6.0, top: by1, right: b2.right + 6.0 + bw4, bottom: by1 + 27.0 };
+        let b3 = D2D_RECT_F { left: b_siri.right + 6.0, top: by1, right: body.right, bottom: by1 + 27.0 };
 
         let b4 = D2D_RECT_F { left: body.left, top: by2, right: body.left + bw4, bottom: by2 + 27.0 };
         let b_awake = D2D_RECT_F { left: b4.right + 6.0, top: by2, right: b4.right + 6.0 + bw4, bottom: by2 + 27.0 };
@@ -2345,21 +2407,27 @@ impl IslandWindow {
 
         draw_pill_btn(
             gfx, d2d, b1,
-            if cfg.hide_taskbar { tr(lang, "Barra: Oculta", "Taskbar: Off") } else { tr(lang, "Barra: Visible", "Taskbar: On") },
+            if cfg.hide_taskbar { tr(lang, "Barra: No", "Bar: Off") } else { tr(lang, "Barra: Sí", "Bar: On") },
             if cfg.hide_taskbar { rgba(96, 152, 255, if self.is_rect_hovered(b1) { 0.40 } else { 0.28 }) } else { rgba(255, 255, 255, 0.10) },
-            rgba(255, 255, 255, 0.94), 10.6,
+            rgba(255, 255, 255, 0.94), 10.2,
         );
         draw_pill_btn(
             gfx, d2d, b2,
             if cfg.show_widgets { tr(lang, "Widgets: Sí", "Widgets: On") } else { tr(lang, "Widgets: No", "Widgets: Off") },
             if cfg.show_widgets { rgba(96, 152, 255, if self.is_rect_hovered(b2) { 0.40 } else { 0.28 }) } else { rgba(255, 255, 255, 0.10) },
-            rgba(255, 255, 255, 0.94), 10.6,
+            rgba(255, 255, 255, 0.94), 10.2,
+        );
+        draw_pill_btn(
+            gfx, d2d, b_siri,
+            "✦ Siri",
+            rgba(182, 86, 255, if self.is_rect_hovered(b_siri) { 0.46 } else { 0.28 }),
+            rgba(242, 224, 255, 0.99), 10.4,
         );
         draw_pill_btn(
             gfx, d2d, b3,
             tr(lang, "Ajustes", "Settings"),
             rgba(255, 255, 255, if self.is_rect_hovered(b3) { 0.22 } else { 0.13 }),
-            rgba(255, 255, 255, 0.96), 10.6,
+            rgba(255, 255, 255, 0.96), 10.2,
         );
 
         draw_pill_btn(
@@ -2394,11 +2462,144 @@ impl IslandWindow {
 
         self.hit_regions.push(HitRegion { rect: b1, action: HitAction::ToggleTaskbar });
         self.hit_regions.push(HitRegion { rect: b2, action: HitAction::ToggleWidgets });
+        self.hit_regions.push(HitRegion { rect: b_siri, action: HitAction::SiriListen });
         self.hit_regions.push(HitRegion { rect: b3, action: HitAction::OpenSettings });
         self.hit_regions.push(HitRegion { rect: b4, action: HitAction::OpenSpotlight });
         self.hit_regions.push(HitRegion { rect: b_awake, action: HitAction::ToggleKeepAwake });
         self.hit_regions.push(HitRegion { rect: b5, action: HitAction::Screenshot });
         self.hit_regions.push(HitRegion { rect: b6, action: HitAction::LockPc });
+    }
+
+    /// 240 Hz Apple Intelligence / iOS 18 Animated Siri Orb + Live Transcript & Reply Panel
+    fn render_siri_panel(
+        &mut self,
+        gfx: &mut GfxContext,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        cfg: &AppConfig,
+        siri: &SiriUiState,
+        rect: D2D_RECT_F,
+    ) {
+        let lang = cfg.language;
+        let cx = rect.left + 48.0;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        let ph = self.siri_phase;
+        let amp = siri.audio_level.clamp(0.0, 1.0);
+        let base_r = 21.0 + amp * 9.5;
+
+        // Ambient multi-chromatic Apple Intelligence glow inside the OLED pill
+        draw_soft_glow_ellipse(d2d, cx, cy, base_r * 2.2, base_r * 1.6, 86, 164, 255, 0.22 + amp * 0.14);
+        draw_soft_glow_ellipse(d2d, cx + 10.0, cy - 6.0, base_r * 1.6, base_r * 1.3, 232, 72, 212, 0.20 + amp * 0.12);
+
+        // 4 counter-rotating luminous translucent Siri wave lobes!
+        let lobes: [([u8; 3], f32, f32, f32); 4] = [
+            ([44, 218, 255], ph * 1.0, 4.5 + amp * 5.0, 0.62),
+            ([246, 68, 214], -ph * 1.25 + 1.4, 4.2 + amp * 4.5, 0.58),
+            ([76, 126, 255], ph * 0.85 + 2.8, 3.8 + amp * 4.0, 0.60),
+            ([176, 92, 255], -ph * 0.95 + 4.3, 3.5 + amp * 4.5, 0.54),
+        ];
+        for ([r, g, b], ang, off, a) in lobes {
+            let ox = cx + ang.cos() * off;
+            let oy = cy + ang.sin() * off;
+            let rx = base_r * (0.86 + 0.14 * (ang * 1.3).sin().abs());
+            let ry = base_r * (0.86 + 0.14 * (ang * 1.3).cos().abs());
+            if let Some(lb) = solid_brush(d2d, rgba(r, g, b, a)) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: ox, y: oy }, radiusX: rx, radiusY: ry },
+                        &lb,
+                    );
+                }
+            }
+        }
+        // Luminous pearlescent crystal Siri core + specular highlight
+        if let Some(core) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: cx - 12.0, y: cy - 12.0 },
+            D2D_POINT_2F { x: cx + 12.0, y: cy + 12.0 },
+            rgba(255, 255, 255, 0.95),
+            rgba(182, 224, 255, 0.72),
+        ) {
+            let cr = 11.5 + amp * 3.5;
+            unsafe {
+                d2d.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: cr, radiusY: cr },
+                    &core,
+                );
+            }
+        }
+        // Clicking the Siri Orb triggers listening again!
+        let orb_hit = D2D_RECT_F { left: cx - 30.0, top: cy - 30.0, right: cx + 30.0, bottom: cy + 30.0 };
+        self.hit_regions.push(HitRegion { rect: orb_hit, action: HitAction::SiriListen });
+
+        // Right panel: Header + Live Transcript + Crisp Siri Reply
+        let tx = rect.left + 86.0;
+        let tr_right = rect.right - 16.0;
+
+        let (status_txt, status_col) = match siri.phase {
+            SiriPhase::Listening => (
+                tr(lang, "✦ Siri · Escuchando...", "✦ Siri · Listening..."),
+                rgba(98, 218, 255, 0.98),
+            ),
+            SiriPhase::Responding => (
+                tr(lang, "✦ Siri · Aether", "✦ Siri · Aether"),
+                rgba(216, 152, 255, 0.98),
+            ),
+            SiriPhase::Error => (
+                tr(lang, "✦ Siri · Aviso", "✦ Siri · Notice"),
+                rgba(255, 184, 76, 0.98),
+            ),
+            SiriPhase::Idle => ("✦ Siri", rgba(255, 255, 255, 0.85)),
+        };
+        draw_text_left(
+            gfx, d2d, status_txt,
+            D2D_RECT_F { left: tx, top: rect.top + 12.0, right: tr_right - 60.0, bottom: rect.top + 30.0 },
+            11.4, weight_bold(), status_col,
+        );
+
+        // Quick Listen-Again & Close mini glass pills
+        let mic_btn = D2D_RECT_F { left: tr_right - 56.0, top: rect.top + 10.0, right: tr_right - 30.0, bottom: rect.top + 32.0 };
+        let close_btn = D2D_RECT_F { left: tr_right - 24.0, top: rect.top + 10.0, right: tr_right, bottom: rect.top + 32.0 };
+        draw_pill_btn(
+            gfx, d2d, mic_btn, "🎙",
+            rgba(98, 182, 255, if self.is_rect_hovered(mic_btn) { 0.36 } else { 0.18 }),
+            rgba(255, 255, 255, 0.96), 10.5,
+        );
+        draw_pill_btn(
+            gfx, d2d, close_btn, "×",
+            rgba(255, 255, 255, if self.is_rect_hovered(close_btn) { 0.24 } else { 0.10 }),
+            rgba(255, 255, 255, 0.88), 11.5,
+        );
+        self.hit_regions.push(HitRegion { rect: mic_btn, action: HitAction::SiriListen });
+        self.hit_regions.push(HitRegion { rect: close_btn, action: HitAction::SiriCancel });
+
+        // Live speech transcript line
+        let spoken_line = if !siri.transcript.is_empty() {
+            format!("«{}»", siri.transcript)
+        } else if siri.phase == SiriPhase::Listening {
+            tr(
+                lang,
+                "Prueba: «abre Spotify», «baja el volumen de Discord»...",
+                "Try: «open Spotify», «turn down Discord», «set timer»...",
+            )
+            .to_string()
+        } else {
+            String::new()
+        };
+        if !spoken_line.is_empty() {
+            draw_text_left(
+                gfx, d2d, &spoken_line,
+                D2D_RECT_F { left: tx, top: rect.top + 33.0, right: tr_right, bottom: rect.top + 53.0 },
+                11.6, weight_medium(), rgba(255, 255, 255, 0.56),
+            );
+        }
+
+        // Primary Siri reply / status message
+        let reply_top = if spoken_line.is_empty() { rect.top + 40.0 } else { rect.top + 56.0 };
+        draw_text_left(
+            gfx, d2d, &siri.reply,
+            D2D_RECT_F { left: tx, top: reply_top, right: tr_right, bottom: rect.bottom - 12.0 },
+            13.6, weight_semibold(), rgba(255, 255, 255, 0.97),
+        );
     }
 
     pub fn handle_wheel(
@@ -2455,7 +2656,7 @@ impl IslandWindow {
         let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
         let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
 
-        if !self.expanded {
+        if !self.expanded && !self.siri_active {
             self.expanded = true;
             self.dirty = true;
             self.animating = true;
@@ -2566,6 +2767,13 @@ impl IslandWindow {
                     self.expanded = false;
                     actions.push(AppAction::LockPc);
                 }
+                HitAction::SiriListen => {
+                    self.expanded = false;
+                    actions.push(AppAction::TriggerSiri);
+                }
+                HitAction::SiriCancel => {
+                    actions.push(AppAction::CancelSiri);
+                }
             }
             self.dirty = true;
             self.animating = true;
@@ -2618,6 +2826,7 @@ impl IslandWindow {
                 self.animating = true;
                 return;
             };
+            let m_siri = wide(tr(lang, "✦ Activar «Oye Siri» (Ctrl+Alt+Space)", "✦ Activate «Hey Siri» (Ctrl+Alt+Space)"));
             let m_media = wide(tr(lang, "Música (SMTC)", "Media (SMTC)"));
             let m_mixer = wide(tr(lang, "Mixer de Audio (WASAPI)", "Audio Mixer (WASAPI)"));
             let m_timer = wide(tr(lang, "Temporizador", "Timer"));
@@ -2632,6 +2841,8 @@ impl IslandWindow {
             let m_awake = wide(tr(lang, "Mantener PC despierto (Café)", "Keep PC Awake (Caffeine)"));
             let m_cfg = wide(tr(lang, "Ajustes de Aether...", "Aether Settings..."));
 
+            let _ = AppendMenuW(menu, MF_STRING, 14, PCWSTR(m_siri.as_ptr()));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::Media { MF_CHECKED } else { MF_UNCHECKED }, 1, PCWSTR(m_media.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::Mixer { MF_CHECKED } else { MF_UNCHECKED }, 2, PCWSTR(m_mixer.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::Timer { MF_CHECKED } else { MF_UNCHECKED }, 3, PCWSTR(m_timer.as_ptr()));
@@ -2657,6 +2868,7 @@ impl IslandWindow {
                 11 => { self.expanded = false; actions.push(AppAction::OpenSettings); }
                 12 => { self.expanded = false; actions.push(AppAction::StartColorPicker); }
                 13 => { actions.push(AppAction::ToggleKeepAwake); }
+                14 => { self.expanded = false; actions.push(AppAction::TriggerSiri); }
                 _ => return,
             }
         }

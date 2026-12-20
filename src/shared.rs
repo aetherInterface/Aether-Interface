@@ -33,7 +33,11 @@ impl SharedTimer {
     }
 
     pub fn start_minutes(&mut self, mins: u64) {
-        self.total_secs = (mins * 60).max(10);
+        self.start_seconds(mins * 60);
+    }
+
+    pub fn start_seconds(&mut self, secs: u64) {
+        self.total_secs = secs.max(5);
         self.remaining_secs = self.total_secs as f64;
         self.running = true;
         self.last_tick = Instant::now();
@@ -145,6 +149,9 @@ pub enum AppAction {
     MediaCommand(u8),
     SetMasterVolumePct(u8),
     LockPc,
+    TriggerSiri,
+    CancelSiri,
+    SyncSiriConfig,
     Screenshot,
     OpenTrash,
     EmptyTrash,

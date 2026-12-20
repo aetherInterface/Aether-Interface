@@ -110,6 +110,9 @@ enum ControlAction {
     ToggleIslandHover,
     ToggleIslandScrollVol,
     ToggleIslandCharging,
+    ToggleSiriEnabled,
+    ToggleSiriVoiceReply,
+    TriggerSiriNow,
     StartTimer(u64),
 
     ToggleShowWidgets,
@@ -1640,8 +1643,8 @@ impl SettingsWindow {
         let w = c.right - c.left;
         let mut y = self.draw_header(
             gfx, d2d, c,
-            tr(lang, "Isla Dinámica", "Dynamic Island"),
-            tr(lang, "Música SMTC, mezclador WASAPI por aplicación, rueda de volumen y temporizador", "SMTC media, per-app WASAPI mixer, scroll volume HUD & timer"),
+            tr(lang, "Isla Dinámica y «Oye Siri»", "Dynamic Island & «Hey Siri»"),
+            tr(lang, "Música SMTC, mezclador WASAPI por app, temporizador y asistente local por voz", "SMTC media, per-app WASAPI mixer, timer & offline voice assistant"),
         );
 
         // Group 1: Island Toggles + Top Margin Slider (4*40 + 46 = 206px)
@@ -1661,15 +1664,55 @@ impl SettingsWindow {
             rgba(ar, ag, ab, 0.96),
             true,
         );
-        y += 240.0;
+        y += 216.0;
 
-        // Group 2: Quick Timer Launcher Card
-        self.draw_group_box(d2d, c.left, y, w, 96.0);
+        // Group 2: «Oye Siri» Local Voice Assistant Card (126px)
+        self.draw_group_box(d2d, c.left, y, w, 126.0);
+        let mut sy = y;
+        sy = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, sy, w,
+            ([176, 98, 255], "✦"),
+            tr(lang, "Activar «Oye Siri» por voz (local · sin internet)", "Enable «Hey Siri» voice assistant (offline)"),
+            "Ctrl+Alt+Space",
+            true,
+            cfg.siri_enabled,
+            ControlAction::ToggleSiriEnabled,
+            false,
+        );
+        sy = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, sy, w,
+            ([56, 198, 248], "🔊"),
+            tr(lang, "Responder hablando en voz alta", "Speak replies aloud (Windows TTS)"),
+            "Helena / Zira",
+            false,
+            cfg.siri_voice_reply,
+            ControlAction::ToggleSiriVoiceReply,
+            true,
+        );
+        self.draw_row_divider(d2d, c.left, sy, w);
+        draw_text_left(
+            gfx, d2d,
+            tr(lang, "Di: «abre Spotify», «baja el volumen de Discord», «cambia la canción a...»", "Say: «open Spotify», «turn down Discord», «change the song to...»"),
+            D2D_RECT_F { left: c.left + 16.0, top: sy, right: c.right - 166.0, bottom: sy + 44.0 },
+            11.0, weight_normal(), rgba(255, 255, 255, 0.56),
+        );
+        self.draw_button(
+            gfx, d2d,
+            D2D_RECT_F { left: c.right - 156.0, top: sy + 7.0, right: c.right - 14.0, bottom: sy + 37.0 },
+            tr(lang, "✦ Probar Siri", "✦ Test Siri"),
+            rgba(164, 86, 255, 0.90),
+            rgba(255, 255, 255, 0.99),
+            ControlAction::TriggerSiriNow,
+        );
+        y += 136.0;
+
+        // Group 3: Quick Timer Launcher Card (84px)
+        self.draw_group_box(d2d, c.left, y, w, 84.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "LANZAR TEMPORIZADOR RÁPIDO EN LA ISLA", "LAUNCH QUICK TIMER ON ISLAND"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 12.0, right: c.right - 16.0, bottom: y + 28.0 },
-            10.2, weight_bold(), rgba(255, 168, 52, 0.90),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 9.0, right: c.right - 16.0, bottom: y + 25.0 },
+            9.8, weight_bold(), rgba(255, 168, 52, 0.90),
         );
         let presets = [5u64, 10, 25, 45];
         let bw = (w - 32.0 - 24.0) / 4.0;
@@ -1678,9 +1721,9 @@ impl SettingsWindow {
                 gfx, d2d,
                 D2D_RECT_F {
                     left: c.left + 16.0 + i as f32 * (bw + 8.0),
-                    top: y + 40.0,
+                    top: y + 34.0,
                     right: c.left + 16.0 + i as f32 * (bw + 8.0) + bw,
-                    bottom: y + 78.0,
+                    bottom: y + 70.0,
                 },
                 &format!("{} min", m),
                 rgba(255, 159, 10, 0.22),
@@ -1688,34 +1731,30 @@ impl SettingsWindow {
                 ControlAction::StartTimer(m),
             );
         }
-        y += 112.0;
+        y += 94.0;
 
-        // Group 3: Dynamic Island Gestures & Live Capabilities Card
-        self.draw_group_box(d2d, c.left, y, w, 166.0);
+        // Group 4: Dynamic Island Gestures & Live Capabilities Card (144px)
+        self.draw_group_box(d2d, c.left, y, w, 144.0);
         draw_text_left(
             gfx, d2d,
-            tr(lang, "GESTOS Y FUNCIONES EN VIVO", "GESTURES & LIVE CAPABILITIES"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 10.0, right: c.right - 16.0, bottom: y + 26.0 },
-            10.2, weight_bold(), rgba(255, 255, 255, 0.46),
+            tr(lang, "COMANDOS DE VOZ Y GESTOS EN VIVO", "VOICE COMMANDS & LIVE GESTURES"),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 9.0, right: c.right - 16.0, bottom: y + 25.0 },
+            9.8, weight_bold(), rgba(255, 255, 255, 0.44),
         );
         let tips = [
+            ("«Oye Siri»", tr(lang, "100+ comandos locales: apps, volumen por app, canciones, clima, timer", "100+ local commands: apps, per-app volume, songs, weather, timers")),
             (tr(lang, "Clic central", "Middle click"), tr(lang, "Reproducir / Pausar música al instante", "Instant Play / Pause active media")),
             (tr(lang, "Rueda ratón", "Mouse wheel"), tr(lang, "HUD de volumen OLED con vúmetro WASAPI", "OLED Volume HUD with live WASAPI meter")),
-            (tr(lang, "Clic derecho", "Right click"), tr(lang, "Salto directo de pestaña, Café y Cuentagotas", "Quick tab jump, Caffeine & Color Picker")),
-            (tr(lang, "Punto naranja", "Orange dot"), tr(lang, "Indicador de privacidad cuando se usa el micrófono", "iOS privacy indicator whenever mic is active")),
-            (tr(lang, "Multi-sesión", "Multi-session"), tr(lang, "Cambia entre Spotify, navegador y reproductores", "Switch between Spotify, browser & players")),
+            (tr(lang, "Clic derecho", "Right click"), tr(lang, "Siri, salto directo de pestaña, Café y Cuentagotas", "Siri, quick tab jump, Caffeine & Color Picker")),
         ];
         for (i, (k, desc)) in tips.iter().enumerate() {
-            let ty = y + 32.0 + i as f32 * 25.0;
-            let kr = D2D_RECT_F { left: c.left + 16.0, top: ty, right: c.left + 114.0, bottom: ty + 20.0 };
-            if let Some(kb) = solid_brush(d2d, rgba(ar, ag, ab, 0.20)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: kr, radiusX: 6.0, radiusY: 6.0 }, &kb); }
-            }
-            draw_text_center(gfx, d2d, k, kr, 10.0, weight_bold(), rgba(255, 255, 255, 0.94));
+            let ty = y + 30.0 + i as f32 * 26.5;
+            let kr = D2D_RECT_F { left: c.left + 16.0, top: ty, right: c.left + 114.0, bottom: ty + 20.5 };
+            self.draw_keycap(gfx, d2d, kr, k);
             draw_text_left(
                 gfx, d2d, desc,
-                D2D_RECT_F { left: kr.right + 12.0, top: ty, right: c.right - 16.0, bottom: ty + 20.0 },
-                11.4, weight_normal(), rgba(255, 255, 255, 0.72),
+                D2D_RECT_F { left: kr.right + 12.0, top: ty, right: c.right - 16.0, bottom: ty + 20.5 },
+                11.1, weight_normal(), rgba(255, 255, 255, 0.72),
             );
         }
     }
@@ -2603,6 +2642,20 @@ impl SettingsWindow {
                         ControlAction::ToggleIslandCharging => {
                             cfg.island_show_charging_alerts = !cfg.island_show_charging_alerts;
                             cfg.save();
+                        }
+                        ControlAction::ToggleSiriEnabled => {
+                            cfg.siri_enabled = !cfg.siri_enabled;
+                            cfg.save();
+                            actions.push(AppAction::SyncSiriConfig);
+                        }
+                        ControlAction::ToggleSiriVoiceReply => {
+                            cfg.siri_voice_reply = !cfg.siri_voice_reply;
+                            cfg.save();
+                            actions.push(AppAction::SyncSiriConfig);
+                        }
+                        ControlAction::TriggerSiriNow => {
+                            self.close();
+                            actions.push(AppAction::TriggerSiri);
                         }
                         ControlAction::StartTimer(m) => actions.push(AppAction::StartQuickTimer(m)),
 

@@ -24,8 +24,13 @@ jobs:
       - name: Run unit tests
         run: cargo test --release
 
-      - name: Build release binary
-        run: cargo build --release
+      - name: Build release binary & offline Siri worker
+        shell: pwsh
+        run: |
+          cargo build --release
+          $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+          $speechDll = (Get-ChildItem 'C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System.Speech' -Recurse -Filter 'System.Speech.dll' | Select-Object -First 1).FullName
+          & $csc /nologo /optimize+ /platform:x64 /target:exe "/reference:$speechDll" /out:target\release\aether-siri.exe siri_engine\AetherSiri.cs
 
       - name: Extract version from Cargo.toml
         id: meta

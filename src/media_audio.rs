@@ -731,9 +731,18 @@ fn poll_mic_in_use() -> bool {
             return false;
         };
         let count = session_enum.GetCount().unwrap_or(0);
+        let siri_pid = crate::siri::siri_worker_pid();
         for i in 0..count {
             if let Ok(ctrl) = session_enum.GetSession(i) {
                 if ctrl.GetState().unwrap_or(AudioSessionStateExpired) == AudioSessionStateActive {
+                    // Ignore passive "Oye Siri" wake-word listener (just like iPhone!)
+                    if siri_pid != 0 {
+                        if let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() {
+                            if ctrl2.GetProcessId().unwrap_or(0) == siri_pid {
+                                continue;
+                            }
+                        }
+                    }
                     return true;
                 }
             }

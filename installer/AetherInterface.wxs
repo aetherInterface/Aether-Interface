@@ -51,6 +51,7 @@
       <Component Id="MainExecutable" Guid="5C2E9A11-4F8B-4A6D-9B73-2E0C4D8A1101" Win64="yes">
         <RegistryValue Root="HKCU" Key="Software\AetherInterface\Install" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
         <File Id="AetherExe" Source="target\release\aether-interface.exe" Name="aether-interface.exe" />
+        <File Id="AetherSiriExe" Source="target\release\aether-siri.exe" Name="aether-siri.exe" />
         <File Id="RestoreBat" Source="Restaurar_Windows.bat" Name="Restaurar_Windows.bat" />
         <File Id="ReadmeMd" Source="README.md" Name="README.md" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
