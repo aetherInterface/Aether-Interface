@@ -120,6 +120,7 @@ pub struct DockWindow {
     dirty: bool,
     animating: bool,
     visible: bool,
+    hidden_for_fs: bool,
 }
 
 impl DockWindow {
@@ -229,6 +230,7 @@ impl DockWindow {
                 dirty: true,
                 animating: false,
                 visible: cfg.show_dock,
+                hidden_for_fs: false,
             };
             dock.refresh_apps(gfx, cfg);
             Ok(dock)
@@ -240,10 +242,10 @@ impl DockWindow {
         unsafe {
             let _ = ShowWindow(
                 self.hwnd,
-                if show { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                if show && !self.hidden_for_fs { SW_SHOWNOACTIVATE } else { SW_HIDE },
             );
         }
-        if show {
+        if show && !self.hidden_for_fs {
             self.dirty = true;
         }
     }
@@ -397,7 +399,7 @@ impl DockWindow {
                     y,
                     w_px,
                     h_px,
-                    SWP_NOACTIVATE | if self.visible { SWP_SHOWWINDOW } else { Default::default() },
+                    SWP_NOACTIVATE | if self.visible && !self.hidden_for_fs { SWP_SHOWWINDOW } else { Default::default() },
                 );
             }
             let _ = self.surface.resize_if_needed(w_px as u32, h_px as u32, dpi);
@@ -411,8 +413,31 @@ impl DockWindow {
         cfg: &AppConfig,
         should_dodge: bool,
         downloads_stack_open: bool,
+        is_true_fullscreen: bool,
     ) {
         if !self.visible {
+            self.animating = false;
+            return;
+        }
+
+        // Completely SW_HIDE the topmost Dock window during true fullscreen games (Rocket League, VALORANT, etc.)
+        // so DirectX/Vulkan Exclusive Fullscreen Independent Flip & ClipCursor NEVER get interrupted!
+        let want_fs_hide = is_true_fullscreen && cfg.dock_auto_hide_fullscreen && self.drag_idx.is_none() && !downloads_stack_open;
+        if want_fs_hide != self.hidden_for_fs {
+            self.hidden_for_fs = want_fs_hide;
+            unsafe {
+                let _ = ShowWindow(
+                    self.hwnd,
+                    if self.hidden_for_fs { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                );
+            }
+            if !self.hidden_for_fs {
+                self.dirty = true;
+            }
+        }
+        if self.hidden_for_fs {
+            self.reveal_until = None;
+            self.mouse_local = None;
             self.animating = false;
             return;
         }
@@ -710,7 +735,7 @@ impl DockWindow {
     }
 
     pub fn render_if_dirty(&mut self, gfx: &mut GfxContext, cfg: &AppConfig) {
-        if !self.visible || !self.dirty {
+        if !self.visible || self.hidden_for_fs || !self.dirty {
             return;
         }
         self.dirty = false;

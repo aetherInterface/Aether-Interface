@@ -53,7 +53,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: Corregidos los iconos del Dock al cambiar de fondo y fondos Nano Banana 3 remasterizados en 4K real (3840x2160) sin compresion borrosa de Windows."
+    notes        = "Aether Interface Pro v${ver}: Pantalla de bloqueo estilo iPhone sin contrasena con fondo de Aether y transicion 240 Hz (Ctrl+Alt+L) + arreglo total en juegos pantalla completa (Rocket League sin cuadro negro ni raton bloqueado)."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

@@ -128,6 +128,9 @@ enum ControlAction {
 
     ApplyWallpaper(usize),
     ImportWallpaper,
+    ToggleIphoneLock,
+    CycleLockIdle,
+    TriggerLockNow,
 
     ToggleAutoUpdates,
     CheckUpdates,
@@ -1017,7 +1020,7 @@ impl SettingsWindow {
             ("Ctrl + Alt + S", tr(lang, "Abrir Ajustes (tabs 1-6)", "Open Settings (tabs 1-6)")),
             ("Ctrl + Alt + T", tr(lang, "Barra tareas Windows", "Toggle Windows Taskbar")),
             ("Ctrl + Alt + W", tr(lang, "Mostrar / Ocultar Widgets", "Toggle Desktop Widgets")),
-            ("Ctrl + Alt + I", tr(lang, "Expandir Isla Dinámica", "Toggle Dynamic Island")),
+            ("Ctrl + Alt + I", tr(lang, "Expandir Isla · L: Bloqueo iPhone", "Island · Ctrl+Alt+L: iPhone Lock")),
         ];
         let col_w = (w - 32.0) * 0.5;
         for (i, (key, desc)) in shortcuts.iter().enumerate() {
@@ -1766,12 +1769,46 @@ impl SettingsWindow {
             self.hits.push(HitItem { rect: r, action: ControlAction::ApplyWallpaper(i) });
         }
 
+        let [ar, ag, ab] = cfg.accent_rgb();
+        let by = c.bottom - 40.0;
         self.draw_button(
             gfx, d2d,
-            D2D_RECT_F { left: c.left, top: c.bottom - 40.0, right: c.left + 254.0, bottom: c.bottom },
-            tr(lang, "Importar fondo de pantalla propio...", "Import custom wallpaper..."),
+            D2D_RECT_F { left: c.left, top: by, right: c.left + 194.0, bottom: c.bottom },
+            tr(lang, "Importar fondo...", "Import wallpaper..."),
             rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.98),
             ControlAction::ImportWallpaper,
+        );
+        let lock_lbl = if cfg.iphone_lock_screen {
+            tr(lang, "🔒 Bloqueo iPhone: ON", "🔒 iPhone Lock: ON")
+        } else {
+            tr(lang, "🔒 Bloqueo iPhone: OFF", "🔒 iPhone Lock: OFF")
+        };
+        self.draw_button(
+            gfx, d2d,
+            D2D_RECT_F { left: c.left + 202.0, top: by, right: c.left + 382.0, bottom: c.bottom },
+            lock_lbl,
+            if cfg.iphone_lock_screen { rgba(48, 209, 88, 0.28) } else { rgba(255, 255, 255, 0.08) },
+            rgba(255, 255, 255, 0.96),
+            ControlAction::ToggleIphoneLock,
+        );
+        let idle_lbl = if cfg.lock_idle_minutes == 0 {
+            tr(lang, "Auto: Off", "Idle: Off").to_string()
+        } else {
+            format!("Auto: {}m", cfg.lock_idle_minutes)
+        };
+        self.draw_button(
+            gfx, d2d,
+            D2D_RECT_F { left: c.left + 390.0, top: by, right: c.left + 498.0, bottom: c.bottom },
+            &idle_lbl,
+            rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.92),
+            ControlAction::CycleLockIdle,
+        );
+        self.draw_button(
+            gfx, d2d,
+            D2D_RECT_F { left: c.left + 506.0, top: by, right: c.right, bottom: c.bottom },
+            tr(lang, "Probar (Ctrl+Alt+L)", "Preview (Ctrl+Alt+L)"),
+            rgba(ar, ag, ab, 0.88), rgba(255, 255, 255, 0.99),
+            ControlAction::TriggerLockNow,
         );
     }
 
@@ -2247,6 +2284,23 @@ impl SettingsWindow {
 
                         ControlAction::ApplyWallpaper(idx) => actions.push(AppAction::ApplyWallpaperPreset(idx)),
                         ControlAction::ImportWallpaper => actions.push(AppAction::ImportCustomWallpaper),
+                        ControlAction::ToggleIphoneLock => {
+                            cfg.iphone_lock_screen = !cfg.iphone_lock_screen;
+                            cfg.save();
+                        }
+                        ControlAction::CycleLockIdle => {
+                            cfg.lock_idle_minutes = match cfg.lock_idle_minutes {
+                                0 => 2,
+                                2 => 5,
+                                5 => 10,
+                                _ => 0,
+                            };
+                            cfg.save();
+                        }
+                        ControlAction::TriggerLockNow => {
+                            self.close();
+                            actions.push(AppAction::LockPc);
+                        }
 
                         ControlAction::ToggleAutoUpdates => {
                             cfg.auto_check_updates = !cfg.auto_check_updates;

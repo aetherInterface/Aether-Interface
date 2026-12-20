@@ -6,6 +6,7 @@ mod desktop_icons;
 mod dock;
 mod gfx;
 mod island;
+mod lock_screen;
 mod macos_cursor;
 mod media_audio;
 mod net_data;
@@ -56,16 +57,17 @@ use crate::desktop_icons::DesktopIconManager;
 use crate::dock::DockWindow;
 use crate::gfx::{open_file_dialog, save_file_dialog, wide, GfxContext};
 use crate::island::IslandWindow;
+use crate::lock_screen::LockScreenWindow;
 use crate::media_audio::{AudioCommand, MediaAudioService};
 use crate::net_data::{default_stocks, fetch_stock_quote, fetch_weather};
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
     copy_text_to_clipboard, empty_recycle_bin, enforce_taskbar_hidden_if_enabled,
-    get_primary_monitor_rect, hide_windows_taskbar, is_foreground_true_fullscreen, launch_path,
-    launch_snipping_tool, lock_workstation, open_recycle_bin, restore_all_windows_ui,
+    get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs, is_foreground_true_fullscreen,
+    launch_path, launch_snipping_tool, lock_workstation, open_recycle_bin, restore_all_windows_ui,
     restore_windows_taskbar, set_desktop_icons_visible, set_keep_awake, set_start_with_windows,
-    should_dock_auto_hide, snap_foreground_window,
+    should_dock_auto_hide, snap_foreground_window, unclip_cursor_if_stuck,
 };
 use crate::spotlight::SpotlightWindow;
 use crate::stack_popup::DownloadsStackPopup;
@@ -97,6 +99,7 @@ const HK_SNAP_LEFT: i32 = 8;
 const HK_SNAP_RIGHT: i32 = 9;
 const HK_SNAP_UP: i32 = 10;
 const HK_SNAP_DOWN: i32 = 11;
+const HK_LOCK_SCREEN: i32 = 12;
 
 struct RestoreGuard;
 impl Drop for RestoreGuard {
@@ -119,6 +122,7 @@ struct AppState {
     spotlight: SpotlightWindow,
     downloads_stack: DownloadsStackPopup,
     color_picker: ColorPickerLoupe,
+    lock_screen: LockScreenWindow,
     tray: TrayIcon,
     media_svc: MediaAudioService,
     timer: SharedTimer,
@@ -135,6 +139,7 @@ struct AppState {
     hot_corner_state: Option<(u8, Instant, bool)>,
     should_dodge_dock: bool,
     is_true_fullscreen: bool,
+    prev_true_fullscreen: bool,
     keep_awake: bool,
 
     benchmark_until: Option<Instant>,
@@ -256,6 +261,17 @@ pub fn dispatch_desktop_icon_message(
         }
         None
     })
+}
+
+pub fn dispatch_lock_screen_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                app.lock_screen
+                    .handle_message(msg, wparam, lparam, &app.media_svc);
+            }
+        }
+    });
 }
 
 pub fn dispatch_settings_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -675,7 +691,16 @@ fn process_actions_inner(app: &mut AppState) {
                 app.media_svc.send(AudioCommand::SetMasterVolume(v));
                 app.island.show_toast(format!("Volumen: {}%", pct.min(100)), app.cfg.accent_rgb());
             }
-            AppAction::LockPc => lock_workstation(),
+            AppAction::LockPc => {
+                if app.cfg.iphone_lock_screen {
+                    app.settings.close();
+                    app.spotlight.close();
+                    app.downloads_stack.close();
+                    app.lock_screen.lock(&app.gfx, &app.cfg);
+                } else {
+                    lock_workstation();
+                }
+            }
             AppAction::Screenshot => launch_snipping_tool(),
             AppAction::OpenTrash => open_recycle_bin(),
             AppAction::EmptyTrash => {
@@ -845,7 +870,13 @@ fn tick_frame(app: &mut AppState) -> bool {
 
     if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(65) {
         app.last_fast_win_check = now;
-        app.is_true_fullscreen = is_foreground_true_fullscreen(app.own_pid);
+        let next_fs = is_foreground_true_fullscreen(app.own_pid);
+        if app.prev_true_fullscreen && !next_fs {
+            // Leaving fullscreen game (e.g. pausing/alt-tabbing out of Rocket League) -> guarantee cursor is never trapped in a stale ClipCursor box!
+            unclip_cursor_if_stuck();
+        }
+        app.prev_true_fullscreen = next_fs;
+        app.is_true_fullscreen = next_fs;
         let zone_top = app.dock.dock_zone_top_px(&app.cfg);
         app.should_dodge_dock = should_dock_auto_hide(
             app.own_pid,
@@ -857,11 +888,25 @@ fn tick_frame(app: &mut AppState) -> bool {
 
     if now.duration_since(app.last_housekeeping) >= Duration::from_millis(900) {
         app.last_housekeeping = now;
-        enforce_taskbar_hidden_if_enabled(app.cfg.hide_taskbar);
-        app.dock.refresh_apps(&app.gfx, &app.cfg);
+        // Never touch Explorer taskbar or refresh Dock while a DX11/Vulkan game is true fullscreen!
+        if !app.is_true_fullscreen {
+            enforce_taskbar_hidden_if_enabled(app.cfg.hide_taskbar);
+            app.dock.refresh_apps(&app.gfx, &app.cfg);
+        }
         app.spotlight.poll_clipboard_history();
         if app.settings.visible {
             app.settings.dirty = true;
+        }
+        // Optional idle auto-lock into iPhone Lock Screen (NEVER triggers during fullscreen games or Keep-Awake!)
+        if app.cfg.iphone_lock_screen
+            && app.cfg.lock_idle_minutes > 0
+            && !app.is_true_fullscreen
+            && !app.keep_awake
+            && !app.lock_screen.is_open()
+            && app.benchmark_until.is_none()
+            && idle_time_secs() >= (app.cfg.lock_idle_minutes as u64) * 60
+        {
+            app.lock_screen.lock(&app.gfx, &app.cfg);
         }
     }
 
@@ -907,6 +952,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.cfg,
         app.should_dodge_dock,
         app.downloads_stack.visible,
+        app.is_true_fullscreen,
     );
     app.dock.render_if_dirty(&mut app.gfx, &app.cfg);
 
@@ -923,7 +969,8 @@ fn tick_frame(app: &mut AppState) -> bool {
 
     app.widgets
         .tick_and_render(&mut app.gfx, &app.cfg, &net_snap, &live_snap, &app.timer);
-    app.desktop_icons.tick_and_render(&mut app.gfx, &mut app.cfg);
+    app.desktop_icons
+        .tick_and_render(&mut app.gfx, &mut app.cfg, app.is_true_fullscreen);
     let upd_status = app
         .updater
         .lock()
@@ -933,6 +980,8 @@ fn tick_frame(app: &mut AppState) -> bool {
         .render_if_dirty(&mut app.gfx, &app.cfg, &live_snap, &upd_status);
     app.spotlight.render_if_dirty(&mut app.gfx, &app.cfg);
     app.downloads_stack.render_if_dirty(&mut app.gfx, &app.cfg);
+    app.lock_screen
+        .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, &net_snap, &app.timer);
 
     // Live 240Hz Color Picker Loupe (0 MB RAM when inactive)
     let mut picker_acts = Vec::new();
@@ -995,6 +1044,8 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.spotlight.is_animating()
         || app.downloads_stack.is_animating()
         || app.color_picker.is_animating()
+        || app.desktop_icons.is_animating()
+        || app.lock_screen.is_animating()
 }
 
 fn is_any_animating() -> bool {
@@ -1010,6 +1061,7 @@ fn is_any_animating() -> bool {
                         || a.downloads_stack.is_animating()
                         || a.color_picker.is_animating()
                         || a.desktop_icons.is_animating()
+                        || a.lock_screen.is_animating()
                 })
             })
             .unwrap_or(false)
@@ -1074,6 +1126,7 @@ unsafe extern "system" fn host_wnd_proc(
                             HK_SNAP_RIGHT => app.pending_actions.push(AppAction::SnapWindow(1)),
                             HK_SNAP_UP => app.pending_actions.push(AppAction::SnapWindow(2)),
                             HK_SNAP_DOWN => app.pending_actions.push(AppAction::SnapWindow(3)),
+                            HK_LOCK_SCREEN => app.pending_actions.push(AppAction::LockPc),
                             _ => {}
                         }
                         process_actions_inner(app);
@@ -1105,6 +1158,7 @@ unsafe extern "system" fn host_wnd_proc(
                             6 => app.island.toggle_expanded(),
                             7 => app.pending_actions.push(AppAction::ToggleKeepAwake),
                             8 => app.pending_actions.push(AppAction::QuitAndRestore),
+                            9 => app.pending_actions.push(AppAction::LockPc),
                             _ => app.pending_actions.push(AppAction::OpenSettings),
                         }
                         process_actions_inner(app);
@@ -1243,6 +1297,8 @@ fn main() {
             7
         } else if args.iter().any(|a| a == "--quit") {
             8
+        } else if args.iter().any(|a| a == "--lock") {
+            9
         } else {
             0
         };
@@ -1321,6 +1377,7 @@ fn main() {
         let _ = RegisterHotKey(host_hwnd, HK_SNAP_RIGHT, mods, VK_RIGHT.0 as u32);
         let _ = RegisterHotKey(host_hwnd, HK_SNAP_UP, mods, VK_UP.0 as u32);
         let _ = RegisterHotKey(host_hwnd, HK_SNAP_DOWN, mods, VK_DOWN.0 as u32);
+        let _ = RegisterHotKey(host_hwnd, HK_LOCK_SCREEN, mods, b'L' as u32);
     }
 
     let gfx = GfxContext::new().expect("Direct2D init failed");
@@ -1334,6 +1391,7 @@ fn main() {
     let spotlight = SpotlightWindow::new().expect("SpotlightWindow init failed");
     let downloads_stack = DownloadsStackPopup::new().expect("DownloadsStackPopup init failed");
     let color_picker = ColorPickerLoupe::new().expect("ColorPickerLoupe init failed");
+    let lock_screen = LockScreenWindow::new().expect("LockScreenWindow init failed");
     let tray = TrayIcon::new(host_hwnd);
     let media_svc = MediaAudioService::start();
 
@@ -1392,6 +1450,7 @@ fn main() {
         spotlight,
         downloads_stack,
         color_picker,
+        lock_screen,
         tray,
         media_svc,
         timer: SharedTimer::default(),
@@ -1407,6 +1466,7 @@ fn main() {
         hot_corner_state: None,
         should_dodge_dock: false,
         is_true_fullscreen: false,
+        prev_true_fullscreen: false,
         keep_awake: false,
         benchmark_until: if benchmark_mode {
             Some(now + Duration::from_secs(4))

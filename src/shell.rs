@@ -27,7 +27,8 @@ use windows::Win32::System::Registry::{
     KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -41,14 +42,14 @@ use windows::Win32::UI::Shell::{
     SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_TOP, SPIF_SENDCHANGE, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_THICKFRAME,
+    BringWindowToTop, ClipCursor, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
+    GetClipCursor, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_TOP,
+    SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::config::{AppConfig, RecoveryState};
@@ -1159,6 +1160,41 @@ pub fn delete_path_to_recycle_bin(path: &str) -> bool {
         ..Default::default()
     };
     unsafe { SHFileOperationW(&mut op) == 0 }
+}
+
+/// Frees a stale small mouse-clip box (`ClipCursor`) if a fullscreen game left the cursor trapped after pause/alt-tab.
+pub fn unclip_cursor_if_stuck() {
+    unsafe {
+        let mut clip = RECT::default();
+        if GetClipCursor(&mut clip).is_ok() {
+            let mon = get_primary_monitor_rect();
+            let cw = clip.right - clip.left;
+            let ch = clip.bottom - clip.top;
+            let mw = mon.right - mon.left;
+            let mh = mon.bottom - mon.top;
+            // Only unclip if trapped in a small sub-box (< 85% of screen) when NOT in a fullscreen game
+            if cw > 0 && ch > 0 && (cw < (mw * 85) / 100 || ch < (mh * 85) / 100) {
+                let _ = ClipCursor(None);
+            }
+        }
+    }
+}
+
+/// Returns how many seconds have elapsed since the last mouse or keyboard input (for optional iPhone Lock Screen auto-idle).
+pub fn idle_time_secs() -> u64 {
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut lii).as_bool() {
+            let now_ms = GetTickCount();
+            let delta_ms = now_ms.wrapping_sub(lii.dwTime);
+            (delta_ms / 1000) as u64
+        } else {
+            0
+        }
+    }
 }
 
 pub fn lock_workstation() {

@@ -322,7 +322,7 @@ impl IslandWindow {
                 y,
                 w_px,
                 h_px,
-                SWP_NOACTIVATE | if self.visible { SWP_SHOWWINDOW } else { Default::default() },
+                SWP_NOACTIVATE | if self.visible && !self.hidden_for_fs { SWP_SHOWWINDOW } else { Default::default() },
             );
         }
         self.dirty = true;
@@ -371,17 +371,9 @@ impl IslandWindow {
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.033);
         self.last_frame = now;
 
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-        }
-        let mon = get_primary_monitor_rect();
-        let near_top_center = pt.y <= mon.top + 8
-            && pt.x >= mon.left + (mon.right - mon.left) / 3
-            && pt.x <= mon.right - (mon.right - mon.left) / 3;
-
-        // Auto-hide during fullscreen games/videos unless cursor touches top-center
-        let want_fs_hide = is_true_fullscreen && !near_top_center && !self.expanded;
+        // Strictly SW_HIDE during true fullscreen games (Rocket League, VALORANT, etc.) — no mouse-hover popup flicker!
+        // User can still explicitly invoke with Ctrl+Alt+I if desired.
+        let want_fs_hide = is_true_fullscreen && !self.expanded;
         if want_fs_hide != self.hidden_for_fs {
             self.hidden_for_fs = want_fs_hide;
             unsafe {
@@ -396,7 +388,15 @@ impl IslandWindow {
         }
         if self.hidden_for_fs {
             self.animating = false;
+            self.vol_hud_until = None;
+            self.hovered = false;
+            self.mouse_local = None;
             return;
+        }
+
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
         }
 
         let lt = unsafe { GetLocalTime() };

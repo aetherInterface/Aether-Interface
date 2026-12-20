@@ -94,6 +94,7 @@ impl TrayIcon {
             let m_spot = wide(tr(lang, "Buscador Spotlight  (Alt+Space)", "Spotlight Search  (Alt+Space)"));
             let m_clip = wide(tr(lang, "Historial portapapeles  (Ctrl+Alt+V)", "Clipboard History  (Ctrl+Alt+V)"));
             let m_pick = wide(tr(lang, "Cuentagotas de color  (Ctrl+Alt+C)", "Screen Color Picker  (Ctrl+Alt+C)"));
+            let m_lock = wide(tr(lang, "Pantalla de bloqueo iPhone  (Ctrl+Alt+L)", "iPhone Lock Screen  (Ctrl+Alt+L)"));
             let m_awake = wide(tr(lang, "Mantener PC despierto (Café)", "Keep PC Awake (Caffeine)"));
             let m_tb = wide(tr(lang, "Ocultar barra de Windows  (Ctrl+Alt+T)", "Hide Windows Taskbar  (Ctrl+Alt+T)"));
             let m_wd = wide(tr(lang, "Mostrar Widgets iPhone  (Ctrl+Alt+W)", "Show iPhone Widgets  (Ctrl+Alt+W)"));
@@ -106,6 +107,7 @@ impl TrayIcon {
             let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(m_spot.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(m_clip.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(m_pick.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, 12, PCWSTR(m_lock.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING | if keep_awake { MF_CHECKED } else { MF_UNCHECKED }, 10, PCWSTR(m_awake.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING | if cfg.hide_taskbar { MF_CHECKED } else { MF_UNCHECKED }, 3, PCWSTR(m_tb.as_ptr()));
@@ -136,6 +138,7 @@ impl TrayIcon {
                 2 => actions.push(AppAction::OpenSpotlight),
                 7 => actions.push(AppAction::OpenSpotlightClipboard),
                 8 => actions.push(AppAction::StartColorPicker),
+                12 => actions.push(AppAction::LockPc),
                 10 => actions.push(AppAction::ToggleKeepAwake),
                 3 => actions.push(AppAction::ToggleTaskbar),
                 4 => actions.push(AppAction::ToggleWidgets),

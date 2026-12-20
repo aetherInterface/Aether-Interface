@@ -1,4 +1,4 @@
-# 🚀 Aether Interface Pro (v1.0.3)
+# 🚀 Aether Interface Pro (v1.0.4)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~15 MB` de RAM, `~0%` CPU en reposo, `~0.30 ms/frame`).
 
@@ -34,6 +34,7 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 | `Ctrl + Alt + T` | Mostrar / ocultar barra de tareas de Windows |
 | `Ctrl + Alt + W` | Mostrar / ocultar widgets de escritorio |
 | `Ctrl + Alt + I` | Expandir / contraer Isla Dinámica |
+| `Ctrl + Alt + L` | Pantalla de bloqueo estilo iPhone (sin contraseña, con fondo de Aether) |
 
 ## 🛠️ Compilar desde código fuente
 - **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-<versión>-x64.msi`, `.sha256` y `dist\version.json`).

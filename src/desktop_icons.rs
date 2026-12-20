@@ -422,8 +422,8 @@ impl DesktopIconManager {
         }
     }
 
-    pub fn tick_and_render(&mut self, gfx: &mut GfxContext, cfg: &mut AppConfig) {
-        if cfg.hide_desktop_icons || !cfg.macos_desktop_icons {
+    pub fn tick_and_render(&mut self, gfx: &mut GfxContext, cfg: &mut AppConfig, is_true_fullscreen: bool) {
+        if cfg.hide_desktop_icons || !cfg.macos_desktop_icons || is_true_fullscreen {
             if self.marquee_active {
                 self.hide_marquee();
             }
