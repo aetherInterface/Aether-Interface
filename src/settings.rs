@@ -79,6 +79,8 @@ enum ControlAction {
     Tab(SettingsTab),
     SetLang(Language),
     ToggleHideTaskbar,
+    ToggleMacStartMenu,
+    ToggleCustomDesktopMenu,
     ToggleMacDesktopIcons,
     ToggleMacosCursor,
     ToggleHideDesktopIcons,
@@ -94,6 +96,7 @@ enum ControlAction {
     QuitAndRestore,
 
     ToggleShowDock,
+    ToggleTrayCapsule,
     ToggleDodgeWindows,
     ToggleAlwaysAutoHide,
     ToggleSyncPins,
@@ -859,19 +862,19 @@ impl SettingsWindow {
         action: ControlAction,
         divider_above: bool,
     ) -> f32 {
-        let h = 41.0;
+        let h = 35.5;
         if divider_above {
             self.draw_row_divider(d2d, x + 32.0, y, w - 32.0);
         }
         let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
         if self.is_hovered(row) {
             if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.04)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 12.0, radiusY: 12.0 }, &hb); }
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 11.0, radiusY: 11.0 }, &hb); }
             }
         }
         // Crisp mini squircle color icon badge
         let [br, bg_, bb] = badge.0;
-        let ib = D2D_RECT_F { left: x + 14.0, top: y + 9.5, right: x + 36.0, bottom: y + 31.5 };
+        let ib = D2D_RECT_F { left: x + 14.0, top: y + 6.75, right: x + 36.0, bottom: y + 28.75 };
         if let Some(bgb) = linear_gradient_brush(
             d2d,
             D2D_POINT_2F { x: ib.left, y: ib.top },
@@ -900,7 +903,7 @@ impl SettingsWindow {
 
         if !tag_right.is_empty() {
             if is_keycap {
-                let kr = D2D_RECT_F { left: x + w - 156.0, top: y + 10.0, right: x + w - 70.0, bottom: y + 31.0 };
+                let kr = D2D_RECT_F { left: x + w - 156.0, top: y + 7.5, right: x + w - 70.0, bottom: y + 28.0 };
                 self.draw_keycap(gfx, d2d, kr, tag_right);
             } else {
                 draw_text_right(
@@ -933,7 +936,7 @@ impl SettingsWindow {
         action: ControlAction,
         divider_above: bool,
     ) -> f32 {
-        let h = if sub.is_empty() { 40.0 } else { 52.0 };
+        let h = if sub.is_empty() { 36.0 } else { 52.0 };
         if divider_above {
             self.draw_row_divider(d2d, x, y, w);
         }
@@ -1053,6 +1056,12 @@ impl SettingsWindow {
                     unsafe { d2d.FillRoundedRectangle(&srr, &hb); }
                 }
             }
+            let acc_lum = 0.299 * ar as f32 + 0.587 * ag as f32 + 0.114 * ab as f32;
+            let active_fg = if acc_lum > 172.0 {
+                rgba(14, 16, 24, 0.96)
+            } else {
+                rgba(255, 255, 255, 0.99)
+            };
             draw_text_center(
                 gfx,
                 d2d,
@@ -1060,7 +1069,7 @@ impl SettingsWindow {
                 sr,
                 12.0,
                 if *active { weight_semibold() } else { weight_medium() },
-                if *active { rgba(255, 255, 255, 0.99) } else { rgba(255, 255, 255, 0.66) },
+                if *active { active_fg } else { rgba(255, 255, 255, 0.66) },
             );
             self.hits.push(HitItem { rect: sr, action: act.clone() });
         }
@@ -1293,8 +1302,9 @@ impl SettingsWindow {
             tr(lang, "Integración nativa con Windows, apariencia global y accesos directos", "Native Windows shell integration, global theme and system shortcuts"),
         );
 
-        // Group 1: Windows Shell Integration + macOS Icons + Zero-CPU macOS Cursor + Hot Corners (6 icon-badged rows x 41px = 246px)
-        self.draw_group_box(d2d, c.left, y, w, 246.0);
+        // Group 1: Windows Shell Integration + Launchpad + Liquid Glass Menus + macOS Icons + Cursor + Hot Corners (8 rows x 35.5px = 284px)
+        y -= 4.0;
+        self.draw_group_box(d2d, c.left, y, w, 284.0);
         let mut gy = y;
         gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
@@ -1303,6 +1313,22 @@ impl SettingsWindow {
             "Ctrl + Alt + T",
             true,
             cfg.hide_taskbar, ControlAction::ToggleHideTaskbar, false,
+        );
+        gy = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, gy, w,
+            ([94, 152, 255], "❖"),
+            tr(lang, "Menú Inicio macOS Launchpad", "macOS Launchpad Start Menu"),
+            tr(lang, "Tecla Win", "Win Key"),
+            true,
+            cfg.macos_start_menu, ControlAction::ToggleMacStartMenu, true,
+        );
+        gy = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, gy, w,
+            ([210, 118, 255], "☰"),
+            tr(lang, "Clic derecho macOS Liquid Glass", "macOS Liquid Glass Context Menu"),
+            tr(lang, "Shift+Clic: Windows", "Shift+Click: Windows"),
+            false,
+            cfg.custom_desktop_menu, ControlAction::ToggleCustomDesktopMenu, true,
         );
         gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
@@ -1344,16 +1370,16 @@ impl SettingsWindow {
             false,
             cfg.hot_corners_enabled, ControlAction::ToggleHotCorners, true,
         );
-        y += 256.0;
+        y += 292.0;
 
-        // Group 2: Language Segmented Control + Specular Global Accent Orbs (94px)
+        // Group 2: Language Segmented Control + Specular Global Accent Orbs (86px)
         let [ar, ag, ab] = cfg.accent_rgb();
-        self.draw_group_box(d2d, c.left, y, w, 94.0);
+        self.draw_group_box(d2d, c.left, y, w, 86.0);
         draw_text_left(
             gfx,
             d2d,
             tr(lang, "Idioma de la interfaz", "Interface Language"),
-            D2D_RECT_F { left: c.left + 16.0, top: y, right: c.left + 260.0, bottom: y + 46.0 },
+            D2D_RECT_F { left: c.left + 16.0, top: y, right: c.left + 260.0, bottom: y + 42.0 },
             13.0,
             weight_medium(),
             rgba(255, 255, 255, 0.92),
@@ -1361,29 +1387,29 @@ impl SettingsWindow {
         self.draw_segmented_control(
             gfx,
             d2d,
-            D2D_RECT_F { left: c.right - 196.0, top: y + 8.0, right: c.right - 14.0, bottom: y + 38.0 },
+            D2D_RECT_F { left: c.right - 196.0, top: y + 6.0, right: c.right - 14.0, bottom: y + 36.0 },
             &[
                 ("Español", lang == Language::Es, ControlAction::SetLang(Language::Es)),
                 ("English", lang == Language::En, ControlAction::SetLang(Language::En)),
             ],
             [ar, ag, ab],
         );
-        self.draw_row_divider(d2d, c.left, y + 46.0, w);
-        let ay = y + 46.0;
+        self.draw_row_divider(d2d, c.left, y + 42.0, w);
+        let ay = y + 42.0;
         draw_text_left(
             gfx,
             d2d,
             tr(lang, "Color de acento global", "System Accent Color"),
-            D2D_RECT_F { left: c.left + 16.0, top: ay, right: c.left + 210.0, bottom: ay + 48.0 },
+            D2D_RECT_F { left: c.left + 16.0, top: ay, right: c.left + 210.0, bottom: ay + 44.0 },
             13.0,
             weight_medium(),
             rgba(255, 255, 255, 0.92),
         );
         let themes = AccentTheme::all();
-        let sw_r = 11.8f32;
+        let sw_r = 11.4f32;
         for (i, &th) in themes.iter().enumerate() {
             let cx = c.right - 26.0 - (themes.len() - 1 - i) as f32 * 36.0;
-            let cy = ay + 24.0;
+            let cy = ay + 22.0;
             let [tr_, tg_, tb_] = th.rgb(cfg.wallpaper_accent_rgb);
             let sr = D2D_RECT_F { left: cx - 15.0, top: cy - 15.0, right: cx + 15.0, bottom: cy + 15.0 };
             let active_th = cfg.accent_theme == th;
@@ -1399,7 +1425,6 @@ impl SettingsWindow {
             ) {
                 unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r, radiusY: sw_r }, &sb); }
             }
-            // Specular glass highlight dot inside each accent orb
             if let Some(sp) = solid_brush(d2d, rgba(255, 255, 255, 0.32)) {
                 unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 3.6, y: cy - 4.0 }, radiusX: 3.0, radiusY: 1.9 }, &sp); }
             }
@@ -1413,19 +1438,19 @@ impl SettingsWindow {
             }
             self.hits.push(HitItem { rect: sr, action: ControlAction::SetAccentTheme(th) });
         }
-        y += 104.0;
+        y += 94.0;
 
-        // Group 3: Global Shortcuts Reference Card (Tactile Magic Keyboard Keycaps · 142px)
-        self.draw_group_box(d2d, c.left, y, w, 142.0);
+        // Group 3: Global Shortcuts Reference Card (Tactile Magic Keyboard Keycaps · 132px)
+        self.draw_group_box(d2d, c.left, y, w, 132.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "ATAJOS GLOBALES DE TECLADO", "GLOBAL KEYBOARD SHORTCUTS"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 9.0, right: c.right - 16.0, bottom: y + 25.0 },
-            9.8, weight_bold(), rgba(255, 255, 255, 0.42),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 7.0, right: c.right - 16.0, bottom: y + 22.0 },
+            9.6, weight_bold(), rgba(255, 255, 255, 0.42),
         );
         let shortcuts = [
             ("Alt + Space", tr(lang, "Spotlight / Archivos / Calc", "Spotlight / Files / Calc")),
-            ("Ctrl + Alt + V", tr(lang, "Historial del Portapapeles", "Clipboard History")),
+            ("Ctrl+Alt+Space", tr(lang, "Asistente por voz «Oye Siri»", "«Hey Siri» Voice Assistant")),
             ("Ctrl + Alt + C", tr(lang, "Cuentagotas de Color", "Color Picker Loupe")),
             ("Ctrl+Alt+←→↑↓", tr(lang, "Encajar ventanas (Tiling)", "Snap / Tile Window")),
             ("Ctrl + Alt + S", tr(lang, "Ajustes (tabs 1–6)", "Settings (tabs 1–6)")),
@@ -1436,13 +1461,13 @@ impl SettingsWindow {
         let col_w = (w - 32.0) * 0.5;
         for (i, (key, desc)) in shortcuts.iter().enumerate() {
             let sx = c.left + 16.0 + (i % 2) as f32 * col_w;
-            let sy = y + 29.0 + (i / 2) as f32 * 27.5;
-            let kr = D2D_RECT_F { left: sx, top: sy, right: sx + 106.0, bottom: sy + 21.5 };
+            let sy = y + 25.0 + (i / 2) as f32 * 25.5;
+            let kr = D2D_RECT_F { left: sx, top: sy, right: sx + 106.0, bottom: sy + 20.5 };
             self.draw_keycap(gfx, d2d, kr, key);
             draw_text_left(
                 gfx, d2d, desc,
-                D2D_RECT_F { left: kr.right + 10.0, top: sy, right: sx + col_w - 6.0, bottom: sy + 21.5 },
-                11.0, weight_normal(), rgba(255, 255, 255, 0.68),
+                D2D_RECT_F { left: kr.right + 10.0, top: sy, right: sx + col_w - 6.0, bottom: sy + 20.5 },
+                10.8, weight_normal(), rgba(255, 255, 255, 0.68),
             );
         }
 
@@ -1521,18 +1546,19 @@ impl SettingsWindow {
             tr(lang, "Auto-ocultado inteligente, tamaño, magnificación a 240 FPS y temas de iconos", "Smart window dodging, 240 FPS magnification and icon tint themes"),
         );
 
-        // Group 1: Behavior toggles (8 compact rows * 40px = 320px)
-        self.draw_group_box(d2d, c.left, y, w, 320.0);
+        // Group 1: Behavior toggles (9 compact rows * 36px = 324px)
+        self.draw_group_box(d2d, c.left, y, w, 324.0);
         let mut gy = y;
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Mostrar Fluid Dock inferior", "Show Bottom Fluid Dock"), "", cfg.show_dock, ControlAction::ToggleShowDock, false);
+        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Cápsula inferior derecha (Reloj, procesos ^ y sonido)", "Bottom-right Status Capsule (Clock, ^ background apps & audio)"), "", cfg.show_tray_capsule, ControlAction::ToggleTrayCapsule, true);
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Ocultar al maximizar o solapar ventanas (no tapa texto)", "Auto-dodge maximized & overlapping windows"), "", cfg.dock_dodge_windows, ControlAction::ToggleDodgeWindows, true);
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Ocultar siempre (aparece al tocar borde inferior)", "Always auto-hide (reveal on bottom edge)"), "", cfg.dock_always_auto_hide, ControlAction::ToggleAlwaysAutoHide, true);
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Sincronizar apps fijadas de Windows", "Sync Windows Taskbar pinned apps"), "", cfg.dock_sync_taskbar_pins, ControlAction::ToggleSyncPins, true);
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Botón Spotlight (Alt+Space) en el Dock", "Show Spotlight Launcher button in Dock"), "", cfg.dock_show_spotlight, ControlAction::ToggleDockSpotlight, true);
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Stack flotante de Descargas macOS en el Dock", "Show macOS Downloads Stack popup in Dock"), "", cfg.dock_show_downloads, ControlAction::ToggleDockDownloads, true);
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Papelera macOS en vivo en el Dock", "Show live macOS Trash bin in Dock"), "", cfg.dock_show_trash, ControlAction::ToggleDockTrash, true);
-        let _ = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Iconos estilo macOS (Finder, Notas, Terminal, Calc)", "macOS-style icons (Finder, Notes, Terminal, Calc)"), "", cfg.macos_app_icons, ControlAction::ToggleMacAppIcons, true);
-        y += 330.0;
+        let _ = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Iconos estilo macOS / iOS para TODAS las apps instaladas", "Universal macOS / iOS icons for ALL installed apps"), "", cfg.macos_app_icons, ControlAction::ToggleMacAppIcons, true);
+        y += 334.0;
 
         // Group 2: Size & Magnification Sliders (92px)
         self.draw_group_box(d2d, c.left, y, w, 92.0);
@@ -2514,6 +2540,32 @@ impl SettingsWindow {
                             actions.push(AppAction::RefreshNetData);
                         }
                         ControlAction::ToggleHideTaskbar => actions.push(AppAction::ToggleTaskbar),
+                        ControlAction::ToggleMacStartMenu => {
+                            cfg.macos_start_menu = !cfg.macos_start_menu;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.macos_start_menu {
+                                    tr(cfg.language, "Launchpad macOS (Tecla Win) activado", "macOS Launchpad (Win Key) enabled").into()
+                                } else {
+                                    tr(cfg.language, "Menú Inicio de Windows restaurado", "Native Windows Start Menu restored").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
+                        ControlAction::ToggleCustomDesktopMenu => {
+                            cfg.custom_desktop_menu = !cfg.custom_desktop_menu;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.custom_desktop_menu {
+                                    tr(cfg.language, "Clic derecho macOS Liquid Glass activado", "macOS Liquid Glass context menu ON").into()
+                                } else {
+                                    tr(cfg.language, "Clic derecho nativo de Windows restaurado", "Native Windows right-click restored").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
                         ControlAction::ToggleMacDesktopIcons => actions.push(AppAction::ToggleMacDesktopIcons),
                         ControlAction::ToggleMacosCursor => actions.push(AppAction::ToggleMacosCursor),
                         ControlAction::ToggleHideDesktopIcons => actions.push(AppAction::ToggleDesktopIcons),
@@ -2562,6 +2614,11 @@ impl SettingsWindow {
                         ControlAction::QuitAndRestore => actions.push(AppAction::QuitAndRestore),
 
                         ControlAction::ToggleShowDock => actions.push(AppAction::ToggleDock),
+                        ControlAction::ToggleTrayCapsule => {
+                            cfg.show_tray_capsule = !cfg.show_tray_capsule;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                        }
                         ControlAction::ToggleDodgeWindows => {
                             cfg.dock_dodge_windows = !cfg.dock_dodge_windows;
                             cfg.save();

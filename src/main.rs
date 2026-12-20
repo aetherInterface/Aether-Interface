@@ -2,10 +2,13 @@
 
 mod color_picker;
 mod config;
+mod context_menu;
 mod desktop_icons;
 mod dock;
 mod gfx;
+mod hooks;
 mod island;
+mod launchpad;
 mod lock_screen;
 mod macos_cursor;
 mod media_audio;
@@ -17,6 +20,7 @@ mod siri;
 mod spotlight;
 mod stack_popup;
 mod tray;
+mod tray_capsule;
 mod updater;
 mod wallpapers;
 mod widgets;
@@ -58,10 +62,13 @@ use crate::config::{
     default_widget_placements, tr, AppConfig, CustomPin, Language, ReminderItem, WidgetKind,
     WidgetSize,
 };
+use crate::context_menu::{show_glass_context_menu, GlassMenuItem};
 use crate::desktop_icons::DesktopIconManager;
 use crate::dock::DockWindow;
 use crate::gfx::{open_file_dialog, save_file_dialog, wide, GfxContext};
+use crate::hooks::{ShellHooks, WM_DESKTOP_GLASS_MENU, WM_TOGGLE_LAUNCHPAD};
 use crate::island::IslandWindow;
+use crate::launchpad::LaunchpadWindow;
 use crate::lock_screen::{format_iphone_date, LockScreenWindow};
 use crate::media_audio::{format_net_speed, AudioCommand, MediaAudioService};
 use crate::net_data::{default_stocks, fetch_stock_quote, fetch_weather, url_encode_simple};
@@ -82,6 +89,7 @@ use crate::siri::{
 use crate::spotlight::SpotlightWindow;
 use crate::stack_popup::DownloadsStackPopup;
 use crate::tray::{TrayIcon, WM_TRAY_ICON};
+use crate::tray_capsule::TrayCapsuleWindow;
 use crate::updater::{
     spawn_download_and_install, spawn_update_check, SharedUpdateState, UpdateStatus,
     CURRENT_VERSION,
@@ -131,11 +139,14 @@ struct AppState {
     desktop_icons: DesktopIconManager,
     settings: SettingsWindow,
     spotlight: SpotlightWindow,
+    launchpad: LaunchpadWindow,
+    tray_capsule: TrayCapsuleWindow,
     downloads_stack: DownloadsStackPopup,
     color_picker: ColorPickerLoupe,
     lock_screen: LockScreenWindow,
     siri: SiriService,
     tray: TrayIcon,
+    _hooks: Option<ShellHooks>,
     media_svc: MediaAudioService,
     timer: SharedTimer,
     net: Arc<Mutex<SharedNetState>>,
@@ -174,7 +185,7 @@ pub fn dispatch_dock_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
                     WM_LBUTTONUP => app.dock.handle_left_up(&mut actions),
                     WM_MBUTTONDOWN => app.dock.handle_middle_down(),
                     WM_MOUSEWHEEL => app.dock.handle_wheel(wparam),
-                    WM_RBUTTONUP => app.dock.handle_right_up(&app.gfx, &mut app.cfg, &mut actions),
+                    WM_RBUTTONUP => app.dock.handle_right_up(&mut app.gfx, &mut app.cfg, &mut actions),
                     WM_DROPFILES => app.dock.handle_drop_files(wparam, &app.gfx, &mut app.cfg, &mut actions),
                     _ => {}
                 }
@@ -199,7 +210,7 @@ pub fn dispatch_island_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                     WM_MOUSEMOVE => app.island.handle_mouse_move(lparam, &app.media_svc),
                     WM_LBUTTONUP => app.island.handle_left_up(),
                     WM_MBUTTONDOWN => app.island.handle_middle_down(&app.media_svc),
-                    WM_RBUTTONUP => app.island.handle_right_up(&app.cfg, &mut actions),
+                    WM_RBUTTONUP => app.island.handle_right_up(&mut app.gfx, &app.cfg, &mut actions),
                     WM_MOUSEWHEEL => {
                         let live = app
                             .media_svc
@@ -230,6 +241,7 @@ pub fn dispatch_widget_message(
             if let Some(app) = opt.as_deref_mut() {
                 let mut actions = Vec::new();
                 let res = app.widgets.handle_message(
+                    &mut app.gfx,
                     hwnd,
                     msg,
                     wparam,
@@ -259,6 +271,7 @@ pub fn dispatch_desktop_icon_message(
             if let Some(app) = opt.as_deref_mut() {
                 let mut actions = Vec::new();
                 let res = app.desktop_icons.handle_message(
+                    &mut app.gfx,
                     hwnd,
                     msg,
                     wparam,
@@ -319,6 +332,59 @@ pub fn dispatch_stack_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(app) = opt.as_deref_mut() {
                 app.downloads_stack.handle_message(msg, wparam, lparam);
+            }
+        }
+    });
+}
+
+pub fn dispatch_launchpad_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                let mut actions = Vec::new();
+                app.launchpad
+                    .handle_message(&mut app.gfx, msg, wparam, lparam, &app.cfg, &mut actions);
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
+            }
+        }
+    });
+}
+
+pub fn dispatch_tray_capsule_message(is_popover: bool, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                let mut actions = Vec::new();
+                if is_popover {
+                    app.tray_capsule.handle_popover_message(
+                        msg,
+                        wparam,
+                        lparam,
+                        app.own_pid,
+                        &mut actions,
+                    );
+                } else {
+                    let live = app
+                        .media_svc
+                        .state
+                        .lock()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    app.tray_capsule.handle_capsule_message(
+                        &mut app.gfx,
+                        msg,
+                        wparam,
+                        lparam,
+                        &app.cfg,
+                        &live,
+                        &app.media_svc,
+                        app.own_pid,
+                        &mut actions,
+                    );
+                }
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
             }
         }
     });
@@ -577,6 +643,12 @@ fn process_actions_inner(app: &mut AppState) {
                 app.dock.refresh_apps(&app.gfx, &app.cfg);
                 app.widgets.mark_all_dirty();
                 app.settings.dirty = true;
+                app.tray_capsule.sync_config(&app.cfg);
+                ShellHooks::update_flags(
+                    app.cfg.macos_start_menu,
+                    app.cfg.custom_desktop_menu,
+                    app.is_true_fullscreen,
+                );
                 app.siri
                     .sync_config(app.cfg.siri_enabled, app.cfg.siri_voice_reply, app.cfg.language);
             }
@@ -591,6 +663,7 @@ fn process_actions_inner(app: &mut AppState) {
                     app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
                     app.widgets.mark_all_dirty();
                     app.island.mark_dirty();
+                    app.tray_capsule.mark_dirty();
                     app.island.show_toast(
                         tr(app.cfg.language, "Fondo 4K aplicado", "4K Wallpaper applied").into(),
                         accent,
@@ -709,6 +782,8 @@ fn process_actions_inner(app: &mut AppState) {
                 if app.cfg.iphone_lock_screen {
                     app.settings.close();
                     app.spotlight.close();
+                    app.launchpad.close();
+                    app.tray_capsule.close_popover();
                     app.downloads_stack.close();
                     app.lock_screen.lock(&app.gfx, &app.cfg);
                 } else {
@@ -778,6 +853,8 @@ fn process_actions_inner(app: &mut AppState) {
                             app.dock.refresh_apps(&app.gfx, &app.cfg);
                             app.island.reposition(&app.cfg);
                             app.island.mark_dirty();
+                            app.tray_capsule.sync_config(&app.cfg);
+                            app.tray_capsule.mark_dirty();
                             app.settings.dirty = true;
                             app.island.show_toast(
                                 tr(app.cfg.language, "Ajustes importados", "Settings imported").into(),
@@ -904,6 +981,11 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
         app.prev_true_fullscreen = next_fs;
         app.is_true_fullscreen = next_fs;
+        ShellHooks::update_flags(
+            app.cfg.macos_start_menu,
+            app.cfg.custom_desktop_menu,
+            app.is_true_fullscreen,
+        );
         let zone_top = app.dock.dock_zone_top_px(&app.cfg);
         app.should_dodge_dock = should_dock_auto_hide(
             app.own_pid,
@@ -1022,6 +1104,14 @@ fn tick_frame(app: &mut AppState) -> bool {
     app.settings
         .render_if_dirty(&mut app.gfx, &app.cfg, &live_snap, &upd_status);
     app.spotlight.render_if_dirty(&mut app.gfx, &app.cfg);
+    app.launchpad.render_if_dirty(&mut app.gfx, &app.cfg);
+    app.tray_capsule.tick_and_render(
+        &mut app.gfx,
+        &app.cfg,
+        &live_snap,
+        app.is_true_fullscreen,
+        app.own_pid,
+    );
     app.downloads_stack.render_if_dirty(&mut app.gfx, &app.cfg);
     app.lock_screen
         .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, &net_snap, &app.timer);
@@ -1085,6 +1175,8 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.island.is_animating()
         || app.settings.is_animating()
         || app.spotlight.is_animating()
+        || app.launchpad.is_animating()
+        || app.tray_capsule.is_animating()
         || app.downloads_stack.is_animating()
         || app.color_picker.is_animating()
         || app.desktop_icons.is_animating()
@@ -1101,6 +1193,8 @@ fn is_any_animating() -> bool {
                         || a.island.is_animating()
                         || a.settings.is_animating()
                         || a.spotlight.is_animating()
+                        || a.launchpad.is_animating()
+                        || a.tray_capsule.is_animating()
                         || a.downloads_stack.is_animating()
                         || a.color_picker.is_animating()
                         || a.desktop_icons.is_animating()
@@ -1134,6 +1228,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.desktop_icons.reanchor_all();
                     app.dock.sync_layout(&app.cfg);
                     app.island.reposition(&app.cfg);
+                    app.tray_capsule.sync_config(&app.cfg);
                 }
             }
         });
@@ -1203,6 +1298,8 @@ unsafe extern "system" fn host_wnd_proc(
                             7 => app.pending_actions.push(AppAction::ToggleKeepAwake),
                             8 => app.pending_actions.push(AppAction::QuitAndRestore),
                             9 => app.pending_actions.push(AppAction::LockPc),
+                            10 => app.launchpad.toggle(),
+                            11 => app.tray_capsule.toggle_popover(app.own_pid),
                             _ => app.pending_actions.push(AppAction::OpenSettings),
                         }
                         process_actions_inner(app);
@@ -1265,12 +1362,36 @@ unsafe extern "system" fn host_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_TOGGLE_LAUNCHPAD => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        app.spotlight.close();
+                        app.tray_capsule.close_popover();
+                        app.launchpad.toggle();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DESKTOP_GLASS_MENU => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                        let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                        show_desktop_glass_context_menu(app, POINT { x, y });
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TRAY_ICON => {
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
                         let mut actions = Vec::new();
-                        app.tray.handle_callback(lparam, &app.cfg, app.keep_awake, &mut actions);
+                        app.tray.handle_callback(&mut app.gfx, lparam, &app.cfg, app.keep_awake, &mut actions);
                         app.pending_actions.extend(actions);
                         process_actions_inner(app);
                     }
@@ -1287,6 +1408,7 @@ unsafe extern "system" fn host_wnd_proc(
                         }
                         app.dock.sync_layout(&app.cfg);
                         app.island.reposition(&app.cfg);
+                        app.tray_capsule.sync_config(&app.cfg);
                         app.widgets.clamp_all_to_monitor(&mut app.cfg);
                         app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
                     }
@@ -1343,6 +1465,10 @@ fn main() {
             8
         } else if args.iter().any(|a| a == "--lock") {
             9
+        } else if args.iter().any(|a| a == "--launchpad") {
+            10
+        } else if args.iter().any(|a| a == "--tray-popover") {
+            11
         } else {
             0
         };
@@ -1434,11 +1560,22 @@ fn main() {
     desktop_icons.sync_with_config(&gfx, &mut cfg);
     let settings = SettingsWindow::new(&gfx, &cfg).expect("SettingsWindow init failed");
     let spotlight = SpotlightWindow::new().expect("SpotlightWindow init failed");
+    let mut launchpad = LaunchpadWindow::new().expect("LaunchpadWindow init failed");
+    let tray_capsule = TrayCapsuleWindow::new(&cfg).expect("TrayCapsuleWindow init failed");
     let downloads_stack = DownloadsStackPopup::new().expect("DownloadsStackPopup init failed");
     let color_picker = ColorPickerLoupe::new().expect("ColorPickerLoupe init failed");
     let lock_screen = LockScreenWindow::new().expect("LockScreenWindow init failed");
-    let siri = SiriService::new(cfg.siri_enabled && !benchmark_mode, cfg.siri_voice_reply, cfg.language);
+    let mut siri = SiriService::new(cfg.siri_enabled && !benchmark_mode, cfg.siri_voice_reply, cfg.language);
+    if !benchmark_mode {
+        let installed_names = launchpad.installed_app_names();
+        siri.set_installed_apps(&installed_names);
+    }
     let tray = TrayIcon::new(host_hwnd);
+    let hooks = if benchmark_mode {
+        None
+    } else {
+        Some(ShellHooks::install(host_hwnd, cfg.macos_start_menu, cfg.custom_desktop_menu))
+    };
     let media_svc = MediaAudioService::start();
 
     if cfg.hide_taskbar {
@@ -1494,11 +1631,14 @@ fn main() {
         desktop_icons,
         settings,
         spotlight,
+        launchpad,
+        tray_capsule,
         downloads_stack,
         color_picker,
         lock_screen,
         siri,
         tray,
+        _hooks: hooks,
         media_svc,
         timer: SharedTimer::default(),
         net,
@@ -2296,4 +2436,109 @@ fn execute_siri_command(app: &mut AppState, raw_text: &str) {
     if !app.pending_actions.is_empty() {
         process_actions_inner(app);
     }
+}
+
+/// Custom Apple macOS Sequoia Liquid Glass right-click menu for the Windows Desktop!
+/// (Hold Shift + Right-Click anytime if you want the native Windows 11 desktop menu.)
+fn show_desktop_glass_context_menu(app: &mut AppState, pt: POINT) {
+    let lang = app.cfg.language;
+    let items = vec![
+        GlassMenuItem::item(1, tr(lang, "Nueva carpeta", "New Folder")),
+        GlassMenuItem::item(2, tr(lang, "Nuevo documento de texto", "New Text Document")),
+        GlassMenuItem::separator(),
+        GlassMenuItem::item(3, tr(lang, "Ordenar iconos (macOS)", "Clean Up Icons (macOS)")),
+        GlassMenuItem::item(4, tr(lang, "Actualizar escritorio", "Refresh Desktop")),
+        GlassMenuItem::checked(
+            5,
+            tr(lang, "Mostrar iconos del escritorio", "Show Desktop Icons"),
+            !app.cfg.hide_desktop_icons,
+        ),
+        GlassMenuItem::checked(
+            6,
+            tr(lang, "Mostrar Widgets iPhone", "Show iPhone Widgets"),
+            app.cfg.show_widgets,
+        )
+        .with_shortcut("Ctrl+Alt+W"),
+        GlassMenuItem::separator(),
+        GlassMenuItem::item(7, tr(lang, "Cambiar fondo 4K UHD...", "Change 4K UHD Wallpaper...")),
+        GlassMenuItem::item(8, tr(lang, "Configuración de pantalla", "Display Settings")),
+        GlassMenuItem::item(9, tr(lang, "Abrir en Terminal", "Open in Terminal")),
+        GlassMenuItem::separator(),
+        GlassMenuItem::item(10, tr(lang, "✦ Activar «Oye Siri»", "✦ Activate «Hey Siri»"))
+            .with_shortcut("Ctrl+Alt+Space"),
+        GlassMenuItem::item(11, tr(lang, "Abrir Launchpad (Aplicaciones)", "Open Launchpad (Apps)"))
+            .with_shortcut("Win"),
+        GlassMenuItem::item(12, tr(lang, "Ajustes de Aether...", "Aether Settings..."))
+            .with_shortcut("Ctrl+Alt+S"),
+    ];
+
+    let Some(cmd) = show_glass_context_menu(&mut app.gfx, pt, app.cfg.accent_rgb(), &items) else {
+        return;
+    };
+    let desktop_dir = std::env::var_os("USERPROFILE")
+        .map(std::path::PathBuf::from)
+        .map(|p| p.join("Desktop"));
+
+    match cmd {
+        1 => {
+            if let Some(dir) = desktop_dir {
+                let base = tr(lang, "Nueva carpeta", "New Folder");
+                let mut target = dir.join(base);
+                let mut n = 2u32;
+                while target.exists() && n < 200 {
+                    target = dir.join(format!("{} ({})", base, n));
+                    n += 1;
+                }
+                if std::fs::create_dir_all(&target).is_ok() {
+                    app.pending_actions.push(AppAction::SyncDesktopIcons);
+                    app.island.show_toast(
+                        tr(lang, "Nueva carpeta creada", "New folder created").into(),
+                        [48, 209, 88],
+                    );
+                }
+            }
+        }
+        2 => {
+            if let Some(dir) = desktop_dir {
+                let base = tr(lang, "Nuevo documento", "New Document");
+                let mut target = dir.join(format!("{}.txt", base));
+                let mut n = 2u32;
+                while target.exists() && n < 200 {
+                    target = dir.join(format!("{} ({}).txt", base, n));
+                    n += 1;
+                }
+                if std::fs::write(&target, "").is_ok() {
+                    app.pending_actions.push(AppAction::SyncDesktopIcons);
+                    app.island.show_toast(
+                        tr(lang, "Nuevo documento creado", "New text file created").into(),
+                        [56, 189, 248],
+                    );
+                }
+            }
+        }
+        3 => app.pending_actions.push(AppAction::ArrangeDesktopIcons),
+        4 => {
+            app.pending_actions.push(AppAction::SyncDesktopIcons);
+            app.island.show_toast(
+                tr(lang, "Escritorio actualizado", "Desktop refreshed").into(),
+                app.cfg.accent_rgb(),
+            );
+        }
+        5 => app.pending_actions.push(AppAction::ToggleDesktopIcons),
+        6 => app.pending_actions.push(AppAction::ToggleWidgets),
+        7 => app.pending_actions.push(AppAction::OpenSettingsTab(4)),
+        8 => launch_path("ms-settings:display", ""),
+        9 => {
+            if let Some(dir) = desktop_dir {
+                launch_path("wt.exe", &format!("-d \"{}\"", dir.display()));
+            } else {
+                launch_path("wt.exe", "");
+            }
+        }
+        10 => app.pending_actions.push(AppAction::TriggerSiri),
+        11 => app.launchpad.open(),
+        12 => app.pending_actions.push(AppAction::OpenSettings),
+        _ => {}
+    }
+    process_actions_inner(app);
 }

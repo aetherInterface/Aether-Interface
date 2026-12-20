@@ -17,18 +17,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, LoadCursorW, RegisterClassExW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
-    WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT, HWND_BOTTOM, IDC_ARROW,
-    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    ULW_ALPHA, WINDOWPOS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW, GetCursorPos,
+    GetForegroundWindow, LoadCursorW, RegisterClassExW, SetWindowPos, ShowWindow,
+    UpdateLayeredWindow, WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT, HWND_BOTTOM,
+    IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+    SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOWPOS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, IconTint};
+use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     build_macos_folder_icon, build_macos_trash_icon, draw_fallback_app_icon, draw_fast_bitmap,
     draw_soft_shadow, draw_text_aligned, extract_app_icon_with_index, rgba, solid_brush,
@@ -577,6 +576,7 @@ impl DesktopIconManager {
 
     pub fn handle_message(
         &mut self,
+        gfx: &mut GfxContext,
         hwnd: HWND,
         msg: u32,
         _wparam: WPARAM,
@@ -756,7 +756,7 @@ impl DesktopIconManager {
                 return Some(LRESULT(0));
             }
             WM_RBUTTONUP => {
-                self.show_context_menu(hwnd, &id, cfg, actions);
+                self.show_context_menu(gfx, hwnd, &id, cfg, actions);
                 return Some(LRESULT(0));
             }
             _ => {}
@@ -766,6 +766,7 @@ impl DesktopIconManager {
 
     fn show_context_menu(
         &mut self,
+        gfx: &mut GfxContext,
         hwnd: HWND,
         id: &str,
         cfg: &mut AppConfig,
@@ -775,72 +776,50 @@ impl DesktopIconManager {
             return;
         };
         let lang = cfg.language;
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let m_open = wide(tr(lang, "Abrir", "Open"));
-            let m_reveal = wide(tr(lang, "Mostrar ubicación del archivo", "Reveal in Explorer"));
-            let m_pin = wide(tr(lang, "Anclar al Fluid Dock", "Pin to Fluid Dock"));
-            let m_arrange = wide(tr(lang, "Ordenar iconos (estilo macOS)", "Auto-Arrange Icons (macOS)"));
-            let m_empty = wide(tr(lang, "Vaciar Papelera de reciclaje", "Empty Recycle Bin"));
-            let m_del = wide(tr(lang, "Enviar a la Papelera", "Move to Recycle Bin"));
+        let mut items = vec![GlassMenuItem::item(1, tr(lang, "Abrir", "Open"))];
+        if !info.is_trash {
+            items.push(GlassMenuItem::item(2, tr(lang, "Mostrar ubicación del archivo", "Reveal in Explorer")));
+            items.push(GlassMenuItem::item(3, tr(lang, "Anclar al Fluid Dock", "Pin to Fluid Dock")));
+        } else {
+            items.push(GlassMenuItem::item(5, tr(lang, "Vaciar Papelera de reciclaje", "Empty Recycle Bin")).destructive());
+        }
+        items.push(GlassMenuItem::separator());
+        items.push(GlassMenuItem::item(4, tr(lang, "Ordenar iconos (estilo macOS)", "Auto-Arrange Icons (macOS)")));
+        if info.is_user_deletable && !info.is_trash {
+            items.push(GlassMenuItem::separator());
+            items.push(GlassMenuItem::item(6, tr(lang, "Enviar a la Papelera", "Move to Recycle Bin")).destructive());
+        }
 
-            let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(m_open.as_ptr()));
-            if !info.is_trash {
-                let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(m_reveal.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, 3, PCWSTR(m_pin.as_ptr()));
-            } else {
-                let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(m_empty.as_ptr()));
-            }
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(m_arrange.as_ptr()));
-            if info.is_user_deletable && !info.is_trash {
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, 6, PCWSTR(m_del.as_ptr()));
-            }
-
-            let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-            anchor_widget_above_desktop(hwnd);
-
-            match cmd.0 {
-                1 => {
-                    self.clear_selection();
-                    if info.is_trash {
-                        actions.push(AppAction::OpenTrash);
-                    } else {
-                        launch_path(&info.launch_path, &info.launch_args);
-                    }
+        let cmd = show_glass_context_menu(gfx, cursor_screen_point(), cfg.accent_rgb(), &items);
+        anchor_widget_above_desktop(hwnd);
+        let Some(cmd) = cmd else {
+            return;
+        };
+        match cmd {
+            1 => {
+                self.clear_selection();
+                if info.is_trash {
+                    actions.push(AppAction::OpenTrash);
+                } else {
+                    launch_path(&info.launch_path, &info.launch_args);
                 }
-                2 => open_file_location(&info.file_path),
-                3 => {
-                    actions.push(AppAction::PinDesktopAppToDock {
-                        name: info.label.clone(),
-                        target_path: info.launch_path.clone(),
-                        args: info.launch_args.clone(),
-                    });
-                }
-                4 => actions.push(AppAction::ArrangeDesktopIcons),
-                5 => actions.push(AppAction::EmptyTrash),
-                6 => {
-                    if delete_path_to_recycle_bin(&info.file_path) {
-                        actions.push(AppAction::SyncDesktopIcons);
-                    }
-                }
-                _ => {}
             }
+            2 => open_file_location(&info.file_path),
+            3 => {
+                actions.push(AppAction::PinDesktopAppToDock {
+                    name: info.label.clone(),
+                    target_path: info.launch_path.clone(),
+                    args: info.launch_args.clone(),
+                });
+            }
+            4 => actions.push(AppAction::ArrangeDesktopIcons),
+            5 => actions.push(AppAction::EmptyTrash),
+            6 => {
+                if delete_path_to_recycle_bin(&info.file_path) {
+                    actions.push(AppAction::SyncDesktopIcons);
+                }
+            }
+            _ => {}
         }
     }
 }

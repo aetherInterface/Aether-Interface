@@ -14,16 +14,15 @@ use windows::Win32::UI::Shell::{
     FOF_NOCONFIRMATION, FOF_SILENT, FO_DELETE, HDROP, SHFILEOPSTRUCTW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, CustomPin, DockMaterial, IconTint};
+use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_polygon_filled,
     draw_soft_glow_ellipse, draw_soft_shadow, draw_text_center, extract_app_icon_bitmap,
@@ -1599,287 +1598,204 @@ impl DockWindow {
         ));
     }
 
-    /// Shows a clean native context menu when right-clicking an app icon or the dock background.
-    pub fn handle_right_up(&mut self, gfx: &GfxContext, cfg: &mut AppConfig, actions: &mut Vec<AppAction>) {
+    /// Shows a sleek Apple macOS Sequoia Liquid Glass context menu on right-click.
+    pub fn handle_right_up(&mut self, gfx: &mut GfxContext, cfg: &mut AppConfig, actions: &mut Vec<AppAction>) {
         let lang = cfg.language;
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
+        let pt = cursor_screen_point();
+        let accent = cfg.accent_rgb();
 
-            if let Some(idx) = self.hovered_idx {
-                let entry = self.slots[idx].entry.clone();
-                let mut win_items: Vec<(usize, isize)> = Vec::new();
-                if entry.hwnds.len() >= 2 {
-                    for (wi, &hw) in entry.hwnds.iter().take(8).enumerate() {
-                        let title = get_window_title_short(hw);
-                        if !title.is_empty() {
-                            let label = wide(&format!("  {}", title));
-                            let _ = AppendMenuW(menu, MF_STRING, 500 + wi, PCWSTR(label.as_ptr()));
-                            win_items.push((500 + wi, hw));
-                        }
-                    }
-                    if !win_items.is_empty() {
-                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        if let Some(idx) = self.hovered_idx {
+            let entry = self.slots[idx].entry.clone();
+            let mut items: Vec<GlassMenuItem> = Vec::new();
+            let mut win_items: Vec<(u32, isize)> = Vec::new();
+            if entry.hwnds.len() >= 2 {
+                for (wi, &hw) in entry.hwnds.iter().take(8).enumerate() {
+                    let title = get_window_title_short(hw);
+                    if !title.is_empty() {
+                        let id = 500 + wi as u32;
+                        items.push(GlassMenuItem::item(id, title));
+                        win_items.push((id, hw));
                     }
                 }
-                let open_lbl = wide(tr(lang, "Abrir / Enfocar", "Open / Focus"));
-                let new_lbl = wide(tr(lang, "Nueva ventana", "New window"));
-                let pin_lbl = wide(if entry.is_pinned {
+                if !win_items.is_empty() {
+                    items.push(GlassMenuItem::separator());
+                }
+            }
+            items.push(GlassMenuItem::item(101, tr(lang, "Abrir / Enfocar", "Open / Focus")));
+            if entry.is_running {
+                items.push(GlassMenuItem::item(105, tr(lang, "Nueva ventana", "New window")));
+            }
+            items.push(GlassMenuItem::item(
+                102,
+                if entry.is_pinned {
                     tr(lang, "Desanclar del Dock", "Unpin from Dock")
                 } else {
                     tr(lang, "Anclar al Dock", "Pin to Dock")
-                });
-                let loc_lbl = wide(tr(lang, "Abrir ubicación del archivo", "Open file location"));
-                let close_lbl = wide(if entry.hwnds.len() >= 2 {
-                    tr(lang, "Cerrar todas las ventanas", "Close all windows")
-                } else {
-                    tr(lang, "Cerrar ventana", "Close window")
-                });
-
-                let _ = AppendMenuW(menu, MF_STRING, 101, PCWSTR(open_lbl.as_ptr()));
-                if entry.is_running {
-                    let _ = AppendMenuW(menu, MF_STRING, 105, PCWSTR(new_lbl.as_ptr()));
-                }
-                let _ = AppendMenuW(menu, MF_STRING, 102, PCWSTR(pin_lbl.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, 103, PCWSTR(loc_lbl.as_ptr()));
-                if entry.is_running {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let _ = AppendMenuW(menu, MF_STRING, 104, PCWSTR(close_lbl.as_ptr()));
-                }
-
-                let _ = SetForegroundWindow(self.hwnd);
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-                    pt.x,
-                    pt.y,
-                    0,
-                    self.hwnd,
-                    None,
+                },
+            ));
+            items.push(GlassMenuItem::item(103, tr(lang, "Abrir ubicación del archivo", "Open file location")));
+            if entry.is_running {
+                items.push(GlassMenuItem::separator());
+                items.push(
+                    GlassMenuItem::item(
+                        104,
+                        if entry.hwnds.len() >= 2 {
+                            tr(lang, "Cerrar todas las ventanas", "Close all windows")
+                        } else {
+                            tr(lang, "Cerrar ventana", "Close window")
+                        },
+                    )
+                    .destructive(),
                 );
-                let _ = DestroyMenu(menu);
+            }
 
-                let cmd_id = cmd.0 as usize;
-                if let Some(&(_, target_hw)) = win_items.iter().find(|&&(id, _)| id == cmd_id) {
-                    focus_window_hwnd(target_hw);
-                } else {
-                    match cmd.0 {
-                        101 => {
-                            if activate_or_launch_app(&entry) {
-                                if let Some(slot) = self.slots.get_mut(idx) {
-                                    slot.bounce_phase = Some(0.0);
-                                    self.animating = true;
-                                    self.dirty = true;
-                                }
-                            }
-                        }
-                        105 => {
-                            launch_path(&entry.target_path, &entry.args);
+            let Some(cmd) = show_glass_context_menu(gfx, pt, accent, &items) else {
+                return;
+            };
+            if let Some(&(_, target_hw)) = win_items.iter().find(|&&(id, _)| id == cmd) {
+                focus_window_hwnd(target_hw);
+            } else {
+                match cmd {
+                    101 => {
+                        if activate_or_launch_app(&entry) {
                             if let Some(slot) = self.slots.get_mut(idx) {
                                 slot.bounce_phase = Some(0.0);
                                 self.animating = true;
                                 self.dirty = true;
                             }
                         }
-                        102 => {
-                            if entry.is_pinned {
-                                cfg.custom_pins
-                                    .retain(|p| !p.target_path.eq_ignore_ascii_case(&entry.target_path));
-                                if !cfg.hidden_pin_paths.iter().any(|p| p.eq_ignore_ascii_case(&entry.id)) {
-                                    cfg.hidden_pin_paths.push(entry.id.clone());
-                                }
-                            } else {
-                                cfg.hidden_pin_paths.retain(|p| !p.eq_ignore_ascii_case(&entry.id));
-                                cfg.custom_pins.push(CustomPin {
-                                    name: entry.name.clone(),
-                                    target_path: entry.target_path.clone(),
-                                    args: entry.args.clone(),
-                                });
-                            }
-                            cfg.save();
-                            self.refresh_apps(gfx, cfg);
+                    }
+                    105 => {
+                        launch_path(&entry.target_path, &entry.args);
+                        if let Some(slot) = self.slots.get_mut(idx) {
+                            slot.bounce_phase = Some(0.0);
+                            self.animating = true;
+                            self.dirty = true;
                         }
-                        103 => open_file_location(&entry.target_path),
-                        104 => close_app_windows(&entry),
-                        _ => {}
                     }
-                }
-            } else if self.hovered_downloads {
-                let m_stack = wide(tr(lang, "Abrir Stack de carpetas", "Open Folder Stack"));
-                let m_dl = wide(tr(lang, "Abrir Descargas", "Open Downloads"));
-                let m_desk = wide(tr(lang, "Abrir Escritorio", "Open Desktop"));
-                let m_docs = wide(tr(lang, "Abrir Documentos", "Open Documents"));
-                let _ = AppendMenuW(menu, MF_STRING, 310, PCWSTR(m_stack.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, 311, PCWSTR(m_dl.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, 312, PCWSTR(m_desk.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, 313, PCWSTR(m_docs.as_ptr()));
-                let _ = SetForegroundWindow(self.hwnd);
-                let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, self.hwnd, None);
-                let _ = DestroyMenu(menu);
-                match cmd.0 {
-                    310 => {
-                        let screen_cx = self.win_x + (self.downloads_cx * self.dpi_scale).round() as i32;
-                        actions.push(AppAction::ToggleDownloadsStack(screen_cx));
+                    102 => {
+                        if entry.is_pinned {
+                            cfg.custom_pins
+                                .retain(|p| !p.target_path.eq_ignore_ascii_case(&entry.target_path));
+                            if !cfg.hidden_pin_paths.iter().any(|p| p.eq_ignore_ascii_case(&entry.id)) {
+                                cfg.hidden_pin_paths.push(entry.id.clone());
+                            }
+                        } else {
+                            cfg.hidden_pin_paths.retain(|p| !p.eq_ignore_ascii_case(&entry.id));
+                            cfg.custom_pins.push(CustomPin {
+                                name: entry.name.clone(),
+                                target_path: entry.target_path.clone(),
+                                args: entry.args.clone(),
+                            });
+                        }
+                        cfg.save();
+                        self.refresh_apps(gfx, cfg);
                     }
-                    311 => launch_path(&user_folder_path("Downloads").to_string_lossy(), ""),
-                    312 => launch_path(&user_folder_path("Desktop").to_string_lossy(), ""),
-                    313 => launch_path(&user_folder_path("Documents").to_string_lossy(), ""),
+                    103 => open_file_location(&entry.target_path),
+                    104 => close_app_windows(&entry),
                     _ => {}
                 }
-            } else if self.hovered_trash {
-                let open_t = wide(tr(lang, "Abrir Papelera", "Open Trash"));
-                let empty_t = wide(tr(lang, "Vaciar Papelera", "Empty Trash"));
-                let _ = AppendMenuW(menu, MF_STRING, 301, PCWSTR(open_t.as_ptr()));
-                if self.trash_items > 0 {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                    let _ = AppendMenuW(menu, MF_STRING, 302, PCWSTR(empty_t.as_ptr()));
+            }
+        } else if self.hovered_downloads {
+            let items = vec![
+                GlassMenuItem::item(310, tr(lang, "Abrir Stack de carpetas", "Open Folder Stack")),
+                GlassMenuItem::separator(),
+                GlassMenuItem::item(311, tr(lang, "Abrir Descargas", "Open Downloads")),
+                GlassMenuItem::item(312, tr(lang, "Abrir Escritorio", "Open Desktop")),
+                GlassMenuItem::item(313, tr(lang, "Abrir Documentos", "Open Documents")),
+            ];
+            let Some(cmd) = show_glass_context_menu(gfx, pt, accent, &items) else {
+                return;
+            };
+            match cmd {
+                310 => {
+                    let screen_cx = self.win_x + (self.downloads_cx * self.dpi_scale).round() as i32;
+                    actions.push(AppAction::ToggleDownloadsStack(screen_cx));
                 }
-                let _ = SetForegroundWindow(self.hwnd);
-                let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, self.hwnd, None);
-                let _ = DestroyMenu(menu);
-                match cmd.0 {
-                    301 => actions.push(AppAction::OpenTrash),
-                    302 => actions.push(AppAction::EmptyTrash),
-                    _ => {}
+                311 => launch_path(&user_folder_path("Downloads").to_string_lossy(), ""),
+                312 => launch_path(&user_folder_path("Desktop").to_string_lossy(), ""),
+                313 => launch_path(&user_folder_path("Documents").to_string_lossy(), ""),
+                _ => {}
+            }
+        } else if self.hovered_trash {
+            let mut items = vec![GlassMenuItem::item(301, tr(lang, "Abrir Papelera", "Open Trash"))];
+            if self.trash_items > 0 {
+                items.push(GlassMenuItem::separator());
+                items.push(GlassMenuItem::item(302, tr(lang, "Vaciar Papelera", "Empty Trash")).destructive());
+            }
+            let Some(cmd) = show_glass_context_menu(gfx, pt, accent, &items) else {
+                return;
+            };
+            match cmd {
+                301 => actions.push(AppAction::OpenTrash),
+                302 => actions.push(AppAction::EmptyTrash),
+                _ => {}
+            }
+        } else {
+            let items = vec![
+                GlassMenuItem::item(200, tr(lang, "Buscar con Spotlight", "Search with Spotlight")).with_shortcut("Alt+Space"),
+                GlassMenuItem::item(201, tr(lang, "Ajustes de Aether...", "Aether Settings...")).with_shortcut("Ctrl+Alt+S"),
+                GlassMenuItem::separator(),
+                GlassMenuItem::checked(202, tr(lang, "Ocultar barra de Windows", "Hide Windows Taskbar"), cfg.hide_taskbar).with_shortcut("Ctrl+Alt+T"),
+                GlassMenuItem::checked(203, tr(lang, "Ocultar iconos del escritorio", "Hide Desktop Icons"), cfg.hide_desktop_icons),
+                GlassMenuItem::checked(204, tr(lang, "Mostrar Widgets iPhone", "Show iPhone Widgets"), cfg.show_widgets).with_shortcut("Ctrl+Alt+W"),
+                GlassMenuItem::checked(205, tr(lang, "Mostrar Isla Dinámica", "Show Dynamic Island"), cfg.show_island),
+                GlassMenuItem::separator(),
+                GlassMenuItem::item(206, tr(lang, "Iniciar temporizador (25 min)", "Start 25 min timer")),
+                GlassMenuItem::separator(),
+                GlassMenuItem::checked(210, "Material: Liquid Glass", cfg.dock_material == DockMaterial::LiquidGlass),
+                GlassMenuItem::checked(211, "Material: Obsidian OLED", cfg.dock_material == DockMaterial::Obsidian),
+                GlassMenuItem::checked(212, "Material: Frost Light", cfg.dock_material == DockMaterial::FrostLight),
+                GlassMenuItem::separator(),
+                GlassMenuItem::checked(220, tr(lang, "Tamaño: Compacto (40 px)", "Size: Compact (40 px)"), cfg.dock_icon_size <= 44.0),
+                GlassMenuItem::checked(221, tr(lang, "Tamaño: Normal (52 px)", "Size: Normal (52 px)"), cfg.dock_icon_size > 44.0 && cfg.dock_icon_size <= 56.0),
+                GlassMenuItem::checked(222, tr(lang, "Tamaño: Grande (62 px)", "Size: Large (62 px)"), cfg.dock_icon_size > 56.0),
+                GlassMenuItem::separator(),
+                GlassMenuItem::item(207, tr(lang, "Salir y restaurar Windows", "Quit & Restore Windows")).destructive(),
+            ];
+            let Some(cmd) = show_glass_context_menu(gfx, pt, accent, &items) else {
+                return;
+            };
+            match cmd {
+                200 => actions.push(AppAction::OpenSpotlight),
+                201 => actions.push(AppAction::OpenSettings),
+                202 => actions.push(AppAction::ToggleTaskbar),
+                203 => actions.push(AppAction::ToggleDesktopIcons),
+                204 => actions.push(AppAction::ToggleWidgets),
+                205 => actions.push(AppAction::ToggleIsland),
+                206 => actions.push(AppAction::StartQuickTimer(25)),
+                210 => {
+                    cfg.dock_material = DockMaterial::LiquidGlass;
+                    cfg.save();
+                    actions.push(AppAction::ApplyConfigChanges);
                 }
-            } else {
-                // Dock background menu
-                let spot_lbl = wide(tr(lang, "Buscar con Spotlight  (Alt+Space)", "Search with Spotlight  (Alt+Space)"));
-                let settings_lbl = wide(tr(lang, "Ajustes...", "Settings..."));
-                let hide_tb_lbl = wide(tr(
-                    lang,
-                    "Ocultar barra de tareas de Windows  (Ctrl+Alt+T)",
-                    "Hide Windows Taskbar  (Ctrl+Alt+T)",
-                ));
-                let hide_icons_lbl = wide(tr(
-                    lang,
-                    "Ocultar iconos del escritorio",
-                    "Hide Desktop Icons",
-                ));
-                let widgets_lbl = wide(tr(
-                    lang,
-                    "Mostrar Widgets  (Ctrl+Alt+W)",
-                    "Show Widgets  (Ctrl+Alt+W)",
-                ));
-                let island_lbl = wide(tr(
-                    lang,
-                    "Mostrar Isla Dinámica",
-                    "Show Dynamic Island",
-                ));
-                let timer_lbl = wide(tr(
-                    lang,
-                    "Iniciar temporizador (25 min)",
-                    "Start 25 min timer",
-                ));
-                let quit_lbl = wide(tr(
-                    lang,
-                    "Salir y restaurar Windows",
-                    "Quit & Restore Windows",
-                ));
-
-                let _ = AppendMenuW(menu, MF_STRING, 200, PCWSTR(spot_lbl.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, 201, PCWSTR(settings_lbl.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if cfg.hide_taskbar { MF_CHECKED } else { MF_UNCHECKED },
-                    202,
-                    PCWSTR(hide_tb_lbl.as_ptr()),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if cfg.hide_desktop_icons { MF_CHECKED } else { MF_UNCHECKED },
-                    203,
-                    PCWSTR(hide_icons_lbl.as_ptr()),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if cfg.show_widgets { MF_CHECKED } else { MF_UNCHECKED },
-                    204,
-                    PCWSTR(widgets_lbl.as_ptr()),
-                );
-                let _ = AppendMenuW(
-                    menu,
-                    MF_STRING | if cfg.show_island { MF_CHECKED } else { MF_UNCHECKED },
-                    205,
-                    PCWSTR(island_lbl.as_ptr()),
-                );
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, 206, PCWSTR(timer_lbl.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let m_glass = wide("Material: Liquid Glass");
-                let m_obs = wide("Material: Obsidian OLED");
-                let m_light = wide("Material: Frost Light");
-                let _ = AppendMenuW(menu, MF_STRING | if cfg.dock_material == DockMaterial::LiquidGlass { MF_CHECKED } else { MF_UNCHECKED }, 210, PCWSTR(m_glass.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING | if cfg.dock_material == DockMaterial::Obsidian { MF_CHECKED } else { MF_UNCHECKED }, 211, PCWSTR(m_obs.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING | if cfg.dock_material == DockMaterial::FrostLight { MF_CHECKED } else { MF_UNCHECKED }, 212, PCWSTR(m_light.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let sz_sm = wide(tr(lang, "Tamaño: Compacto (40 px)", "Size: Compact (40 px)"));
-                let sz_md = wide(tr(lang, "Tamaño: Normal (52 px)", "Size: Normal (52 px)"));
-                let sz_lg = wide(tr(lang, "Tamaño: Grande (62 px)", "Size: Large (62 px)"));
-                let _ = AppendMenuW(menu, MF_STRING | if cfg.dock_icon_size <= 44.0 { MF_CHECKED } else { MF_UNCHECKED }, 220, PCWSTR(sz_sm.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING | if cfg.dock_icon_size > 44.0 && cfg.dock_icon_size <= 56.0 { MF_CHECKED } else { MF_UNCHECKED }, 221, PCWSTR(sz_md.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING | if cfg.dock_icon_size > 56.0 { MF_CHECKED } else { MF_UNCHECKED }, 222, PCWSTR(sz_lg.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, 207, PCWSTR(quit_lbl.as_ptr()));
-
-                let _ = SetForegroundWindow(self.hwnd);
-                let cmd = TrackPopupMenu(
-                    menu,
-                    TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-                    pt.x,
-                    pt.y,
-                    0,
-                    self.hwnd,
-                    None,
-                );
-                let _ = DestroyMenu(menu);
-
-                match cmd.0 {
-                    200 => actions.push(AppAction::OpenSpotlight),
-                    201 => actions.push(AppAction::OpenSettings),
-                    202 => actions.push(AppAction::ToggleTaskbar),
-                    203 => actions.push(AppAction::ToggleDesktopIcons),
-                    204 => actions.push(AppAction::ToggleWidgets),
-                    205 => actions.push(AppAction::ToggleIsland),
-                    206 => actions.push(AppAction::StartQuickTimer(25)),
-                    210 => {
-                        cfg.dock_material = DockMaterial::LiquidGlass;
-                        cfg.save();
-                        actions.push(AppAction::ApplyConfigChanges);
-                    }
-                    211 => {
-                        cfg.dock_material = DockMaterial::Obsidian;
-                        cfg.save();
-                        actions.push(AppAction::ApplyConfigChanges);
-                    }
-                    212 => {
-                        cfg.dock_material = DockMaterial::FrostLight;
-                        cfg.save();
-                        actions.push(AppAction::ApplyConfigChanges);
-                    }
-                    220 => {
-                        cfg.dock_icon_size = 40.0;
-                        cfg.save();
-                        actions.push(AppAction::ApplyConfigChanges);
-                    }
-                    221 => {
-                        cfg.dock_icon_size = 52.0;
-                        cfg.save();
-                        actions.push(AppAction::ApplyConfigChanges);
-                    }
-                    222 => {
-                        cfg.dock_icon_size = 62.0;
-                        cfg.save();
-                        actions.push(AppAction::ApplyConfigChanges);
-                    }
-                    207 => actions.push(AppAction::QuitAndRestore),
-                    _ => {}
+                211 => {
+                    cfg.dock_material = DockMaterial::Obsidian;
+                    cfg.save();
+                    actions.push(AppAction::ApplyConfigChanges);
                 }
+                212 => {
+                    cfg.dock_material = DockMaterial::FrostLight;
+                    cfg.save();
+                    actions.push(AppAction::ApplyConfigChanges);
+                }
+                220 => {
+                    cfg.dock_icon_size = 40.0;
+                    cfg.save();
+                    actions.push(AppAction::ApplyConfigChanges);
+                }
+                221 => {
+                    cfg.dock_icon_size = 52.0;
+                    cfg.save();
+                    actions.push(AppAction::ApplyConfigChanges);
+                }
+                222 => {
+                    cfg.dock_icon_size = 62.0;
+                    cfg.save();
+                    actions.push(AppAction::ApplyConfigChanges);
+                }
+                207 => actions.push(AppAction::QuitAndRestore),
+                _ => {}
             }
         }
     }

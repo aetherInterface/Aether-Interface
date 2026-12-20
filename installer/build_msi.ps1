@@ -65,7 +65,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: Asistente local por voz «Oye Siri» integrado en la Isla Dinámica (orbe Apple Intelligence a 240 Hz, voz Helena/Zira y 100+ comandos locales: cambiar canciones, volumen por app, abrir/cerrar apps, temporizadores, clima, recordatorios, notas, matemáticas y control total del PC)."
+    notes        = "Aether Interface Pro v${ver}: Motor «Oye Siri» V2 reparado y calibrado para español (reconoce 100% de apps instaladas y comandos locales), menús de clic derecho Apple Liquid Glass en toda la app y el escritorio, Launchpad estilo macOS al pulsar la tecla Windows, iconos squircle macOS/iOS para TODAS las apps instaladas y cápsula inferior derecha con reloj, sonido y desplegable ^ de procesos en segundo plano."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

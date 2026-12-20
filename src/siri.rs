@@ -223,6 +223,23 @@ impl SiriService {
         self.ui.reply_until = None;
     }
 
+    /// Feeds dynamically discovered installed apps on this PC into the offline CFG voice grammar!
+    pub fn set_installed_apps(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let joined: String = names
+            .iter()
+            .take(80)
+            .map(|n| n.replace('|', " ").replace('\n', " ").trim().to_string())
+            .filter(|n| n.len() >= 2 && n.len() <= 28)
+            .collect::<Vec<_>>()
+            .join("|");
+        if !joined.is_empty() {
+            self.send_raw(&format!("APPS:{}", joined));
+        }
+    }
+
     pub fn speak_and_show(&mut self, transcript: &str, reply: &str, accent: [u8; 3], speak: bool) {
         if !transcript.is_empty() {
             self.ui.transcript = transcript.to_string();

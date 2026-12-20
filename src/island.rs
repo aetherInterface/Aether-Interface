@@ -11,16 +11,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, ReleaseCapture, SetCapture, VK_LBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, GetCursorPos,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, IconTint};
+use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     bitmap_and_accent_from_bytes, draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim,
     draw_polygon_filled, draw_progress_ring, draw_soft_glow_ellipse, draw_soft_shadow,
@@ -2815,62 +2814,37 @@ impl IslandWindow {
         self.dirty = true;
     }
 
-    pub fn handle_right_up(&mut self, cfg: &AppConfig, actions: &mut Vec<AppAction>) {
+    pub fn handle_right_up(&mut self, gfx: &mut GfxContext, cfg: &AppConfig, actions: &mut Vec<AppAction>) {
         let lang = cfg.language;
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let Ok(menu) = CreatePopupMenu() else {
-                self.expanded = !self.expanded;
-                self.dirty = true;
-                self.animating = true;
-                return;
-            };
-            let m_siri = wide(tr(lang, "✦ Activar «Oye Siri» (Ctrl+Alt+Space)", "✦ Activate «Hey Siri» (Ctrl+Alt+Space)"));
-            let m_media = wide(tr(lang, "Música (SMTC)", "Media (SMTC)"));
-            let m_mixer = wide(tr(lang, "Mixer de Audio (WASAPI)", "Audio Mixer (WASAPI)"));
-            let m_timer = wide(tr(lang, "Temporizador", "Timer"));
-            let m_weather = wide(tr(lang, "Clima en vivo", "Live Weather"));
-            let m_sys = wide(tr(lang, "Centro de Control", "Control Center"));
-            let m_toggle = wide(if self.expanded {
-                tr(lang, "Contraer Isla", "Collapse Island")
-            } else {
-                tr(lang, "Expandir Isla", "Expand Island")
-            });
-            let m_pick = wide(tr(lang, "Cuentagotas de color (Ctrl+Alt+C)", "Screen Color Picker (Ctrl+Alt+C)"));
-            let m_awake = wide(tr(lang, "Mantener PC despierto (Café)", "Keep PC Awake (Caffeine)"));
-            let m_cfg = wide(tr(lang, "Ajustes de Aether...", "Aether Settings..."));
-
-            let _ = AppendMenuW(menu, MF_STRING, 14, PCWSTR(m_siri.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::Media { MF_CHECKED } else { MF_UNCHECKED }, 1, PCWSTR(m_media.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::Mixer { MF_CHECKED } else { MF_UNCHECKED }, 2, PCWSTR(m_mixer.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::Timer { MF_CHECKED } else { MF_UNCHECKED }, 3, PCWSTR(m_timer.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::Weather { MF_CHECKED } else { MF_UNCHECKED }, 4, PCWSTR(m_weather.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if self.expanded && self.active_tab == IslandTab::System { MF_CHECKED } else { MF_UNCHECKED }, 5, PCWSTR(m_sys.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 10, PCWSTR(m_toggle.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if self.keep_awake { MF_CHECKED } else { MF_UNCHECKED }, 13, PCWSTR(m_awake.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 12, PCWSTR(m_pick.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 11, PCWSTR(m_cfg.as_ptr()));
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, self.hwnd, None);
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 {
-                1 => { if self.active_tab != IslandTab::Media { self.tab_fade = 0.0; } self.active_tab = IslandTab::Media; self.expanded = true; self.outside_since = None; }
-                2 => { if self.active_tab != IslandTab::Mixer { self.tab_fade = 0.0; } self.active_tab = IslandTab::Mixer; self.expanded = true; self.outside_since = None; }
-                3 => { if self.active_tab != IslandTab::Timer { self.tab_fade = 0.0; } self.active_tab = IslandTab::Timer; self.expanded = true; self.outside_since = None; }
-                4 => { if self.active_tab != IslandTab::Weather { self.tab_fade = 0.0; } self.active_tab = IslandTab::Weather; self.expanded = true; self.outside_since = None; }
-                5 => { if self.active_tab != IslandTab::System { self.tab_fade = 0.0; } self.active_tab = IslandTab::System; self.expanded = true; self.outside_since = None; }
-                10 => { self.expanded = !self.expanded; self.outside_since = None; }
-                11 => { self.expanded = false; actions.push(AppAction::OpenSettings); }
-                12 => { self.expanded = false; actions.push(AppAction::StartColorPicker); }
-                13 => { actions.push(AppAction::ToggleKeepAwake); }
-                14 => { self.expanded = false; actions.push(AppAction::TriggerSiri); }
-                _ => return,
-            }
+        let items = vec![
+            GlassMenuItem::item(14, tr(lang, "✦ Activar «Oye Siri»", "✦ Activate «Hey Siri»")).with_shortcut("Ctrl+Alt+Space"),
+            GlassMenuItem::separator(),
+            GlassMenuItem::checked(1, tr(lang, "Música (SMTC)", "Media (SMTC)"), self.expanded && self.active_tab == IslandTab::Media),
+            GlassMenuItem::checked(2, tr(lang, "Mixer de Audio (WASAPI)", "Audio Mixer (WASAPI)"), self.expanded && self.active_tab == IslandTab::Mixer),
+            GlassMenuItem::checked(3, tr(lang, "Temporizador", "Timer"), self.expanded && self.active_tab == IslandTab::Timer),
+            GlassMenuItem::checked(4, tr(lang, "Clima en vivo", "Live Weather"), self.expanded && self.active_tab == IslandTab::Weather),
+            GlassMenuItem::checked(5, tr(lang, "Centro de Control", "Control Center"), self.expanded && self.active_tab == IslandTab::System),
+            GlassMenuItem::separator(),
+            GlassMenuItem::item(10, if self.expanded { tr(lang, "Contraer Isla", "Collapse Island") } else { tr(lang, "Expandir Isla", "Expand Island") }).with_shortcut("Ctrl+Alt+I"),
+            GlassMenuItem::checked(13, tr(lang, "Mantener PC despierto (Café)", "Keep PC Awake (Caffeine)"), self.keep_awake),
+            GlassMenuItem::item(12, tr(lang, "Cuentagotas de color", "Screen Color Picker")).with_shortcut("Ctrl+Alt+C"),
+            GlassMenuItem::item(11, tr(lang, "Ajustes de Aether...", "Aether Settings...")).with_shortcut("Ctrl+Alt+S"),
+        ];
+        let Some(cmd) = show_glass_context_menu(gfx, cursor_screen_point(), cfg.accent_rgb(), &items) else {
+            return;
+        };
+        match cmd {
+            1 => { if self.active_tab != IslandTab::Media { self.tab_fade = 0.0; } self.active_tab = IslandTab::Media; self.expanded = true; self.outside_since = None; }
+            2 => { if self.active_tab != IslandTab::Mixer { self.tab_fade = 0.0; } self.active_tab = IslandTab::Mixer; self.expanded = true; self.outside_since = None; }
+            3 => { if self.active_tab != IslandTab::Timer { self.tab_fade = 0.0; } self.active_tab = IslandTab::Timer; self.expanded = true; self.outside_since = None; }
+            4 => { if self.active_tab != IslandTab::Weather { self.tab_fade = 0.0; } self.active_tab = IslandTab::Weather; self.expanded = true; self.outside_since = None; }
+            5 => { if self.active_tab != IslandTab::System { self.tab_fade = 0.0; } self.active_tab = IslandTab::System; self.expanded = true; self.outside_since = None; }
+            10 => { self.expanded = !self.expanded; self.outside_since = None; }
+            11 => { self.expanded = false; actions.push(AppAction::OpenSettings); }
+            12 => { self.expanded = false; actions.push(AppAction::StartColorPicker); }
+            13 => { actions.push(AppAction::ToggleKeepAwake); }
+            14 => { self.expanded = false; actions.push(AppAction::TriggerSiri); }
+            _ => return,
         }
         self.dirty = true;
         self.animating = true;

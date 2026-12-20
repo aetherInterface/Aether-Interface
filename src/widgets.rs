@@ -10,17 +10,16 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, HWND_BOTTOM, HWND_NOTOPMOST, IDC_ARROW, MA_NOACTIVATE,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WINDOWPOS, WM_CHAR, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_BOTTOM,
+    HWND_NOTOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_CHAR, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, Language, ReminderItem, WidgetKind, WidgetSize, WidgetStyle};
+use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     bitmap_and_accent_from_bytes, bitmap_from_file, draw_cover_squircle_bitmap, draw_glass_card,
     draw_polygon_filled, draw_progress_ring, draw_soft_glow_ellipse, draw_soft_shadow,
@@ -550,8 +549,10 @@ impl WidgetManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_message(
         &mut self,
+        gfx: &mut GfxContext,
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -1001,7 +1002,7 @@ impl WidgetManager {
                 }
             }
             WM_RBUTTONUP => {
-                self.show_widget_context_menu(hwnd, kind, cfg, actions);
+                self.show_widget_context_menu(gfx, kind, cfg, actions);
                 return Some(LRESULT(0));
             }
             WM_MOUSEWHEEL => {
@@ -1081,79 +1082,61 @@ impl WidgetManager {
         None
     }
 
-    /// iPhone-style right-click menu: instant S / M / L resize + Glass/Dark/Light theme + Configure/Remove!
+    /// Authentic Apple Liquid Glass right-click menu: S / M / L resize + Glass/Dark/Light theme + Configure/Remove!
     fn show_widget_context_menu(
         &mut self,
-        hwnd: HWND,
+        gfx: &mut GfxContext,
         kind: WidgetKind,
         cfg: &mut AppConfig,
         actions: &mut Vec<AppAction>,
     ) {
         let lang = cfg.language;
         let cur_sz = cfg.widget_placement(kind).size;
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let sz_s = wide(tr(lang, "Tamaño: Pequeño (1×1)", "Size: Small (1×1)"));
-            let sz_m = wide(tr(lang, "Tamaño: Mediano (2×1)", "Size: Medium (2×1)"));
-            let sz_l = wide(tr(lang, "Tamaño: Grande (2×2)", "Size: Large (2×2)"));
-            let s_glass = wide("Estilo: Glass (iOS)");
-            let s_dark = wide(tr(lang, "Estilo: Oscuro", "Style: Dark"));
-            let s_light = wide(tr(lang, "Estilo: Claro", "Style: Light"));
-            let s_cfg = wide(tr(lang, "Configurar Widgets...", "Configure Widgets..."));
-            let s_hide = wide(tr(lang, "Quitar este widget", "Remove this widget"));
-            let s_unit = wide(if cfg.use_fahrenheit {
-                tr(lang, "Cambiar a Celsius (°C)", "Switch to Celsius (°C)")
-            } else {
-                tr(lang, "Cambiar a Fahrenheit (°F)", "Switch to Fahrenheit (°F)")
-            });
-            let s_copy_note = wide(tr(lang, "Copiar nota al portapapeles", "Copy note to clipboard"));
-            let s_clear_note = wide(tr(lang, "Limpiar nota", "Clear note"));
-            let s_pick_photo = wide(tr(lang, "Cambiar foto...", "Change photo..."));
-            let s_clear_rem = wide(tr(lang, "Limpiar completados", "Clear completed"));
+        let mut items = vec![
+            GlassMenuItem::checked(10, tr(lang, "Tamaño: Pequeño (1×1)", "Size: Small (1×1)"), cur_sz == WidgetSize::Small),
+            GlassMenuItem::checked(11, tr(lang, "Tamaño: Mediano (2×1)", "Size: Medium (2×1)"), cur_sz == WidgetSize::Medium),
+            GlassMenuItem::checked(12, tr(lang, "Tamaño: Grande (2×2)", "Size: Large (2×2)"), cur_sz == WidgetSize::Large),
+            GlassMenuItem::separator(),
+        ];
+        if kind == WidgetKind::Weather {
+            items.push(GlassMenuItem::item(
+                15,
+                if cfg.use_fahrenheit {
+                    tr(lang, "Cambiar a Celsius (°C)", "Switch to Celsius (°C)")
+                } else {
+                    tr(lang, "Cambiar a Fahrenheit (°F)", "Switch to Fahrenheit (°F)")
+                },
+            ));
+            items.push(GlassMenuItem::separator());
+        } else if kind == WidgetKind::Notes {
+            items.push(GlassMenuItem::item(16, tr(lang, "Copiar nota al portapapeles", "Copy note to clipboard")));
+            items.push(GlassMenuItem::item(17, tr(lang, "Limpiar nota", "Clear note")).destructive());
+            items.push(GlassMenuItem::separator());
+        } else if kind == WidgetKind::Photos {
+            items.push(GlassMenuItem::item(18, tr(lang, "Cambiar foto...", "Change photo...")));
+            items.push(GlassMenuItem::separator());
+        } else if kind == WidgetKind::Reminders {
+            items.push(GlassMenuItem::item(19, tr(lang, "Limpiar completados", "Clear completed")));
+            items.push(GlassMenuItem::separator());
+        }
+        items.extend([
+            GlassMenuItem::checked(1, "Estilo: Glass (iOS)", cfg.widget_style == WidgetStyle::Glass),
+            GlassMenuItem::checked(2, tr(lang, "Estilo: Oscuro", "Style: Dark"), cfg.widget_style == WidgetStyle::Dark),
+            GlassMenuItem::checked(3, tr(lang, "Estilo: Claro", "Style: Light"), cfg.widget_style == WidgetStyle::Light),
+            GlassMenuItem::separator(),
+            GlassMenuItem::checked(20, tr(lang, "Opacidad: 100% (Nítido)", "Opacity: 100% (Crisp)"), cfg.widget_opacity >= 0.94),
+            GlassMenuItem::checked(21, tr(lang, "Opacidad: 85% (Cristal)", "Opacity: 85% (Glass)"), cfg.widget_opacity >= 0.78 && cfg.widget_opacity < 0.94),
+            GlassMenuItem::checked(22, tr(lang, "Opacidad: 70% (Sutil)", "Opacity: 70% (Subtle)"), cfg.widget_opacity < 0.78),
+            GlassMenuItem::separator(),
+            GlassMenuItem::checked(23, tr(lang, "Bloquear posición de widgets", "Lock widget positions"), cfg.widgets_locked),
+            GlassMenuItem::item(4, tr(lang, "Configurar Widgets...", "Configure Widgets...")),
+            GlassMenuItem::item(5, tr(lang, "Quitar este widget", "Remove this widget")).destructive(),
+        ]);
 
-            let _ = AppendMenuW(menu, MF_STRING | if cur_sz == WidgetSize::Small { MF_CHECKED } else { MF_UNCHECKED }, 10, PCWSTR(sz_s.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cur_sz == WidgetSize::Medium { MF_CHECKED } else { MF_UNCHECKED }, 11, PCWSTR(sz_m.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cur_sz == WidgetSize::Large { MF_CHECKED } else { MF_UNCHECKED }, 12, PCWSTR(sz_l.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            if kind == WidgetKind::Weather {
-                let _ = AppendMenuW(menu, MF_STRING, 15, PCWSTR(s_unit.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            } else if kind == WidgetKind::Notes {
-                let _ = AppendMenuW(menu, MF_STRING, 16, PCWSTR(s_copy_note.as_ptr()));
-                let _ = AppendMenuW(menu, MF_STRING, 17, PCWSTR(s_clear_note.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            } else if kind == WidgetKind::Photos {
-                let _ = AppendMenuW(menu, MF_STRING, 18, PCWSTR(s_pick_photo.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            } else if kind == WidgetKind::Reminders {
-                let _ = AppendMenuW(menu, MF_STRING, 19, PCWSTR(s_clear_rem.as_ptr()));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            }
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.widget_style == WidgetStyle::Glass { MF_CHECKED } else { MF_UNCHECKED }, 1, PCWSTR(s_glass.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.widget_style == WidgetStyle::Dark { MF_CHECKED } else { MF_UNCHECKED }, 2, PCWSTR(s_dark.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.widget_style == WidgetStyle::Light { MF_CHECKED } else { MF_UNCHECKED }, 3, PCWSTR(s_light.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let op_100 = wide(tr(lang, "Opacidad: 100% (Nítido)", "Opacity: 100% (Crisp)"));
-            let op_85 = wide(tr(lang, "Opacidad: 85% (Cristal)", "Opacity: 85% (Glass)"));
-            let op_70 = wide(tr(lang, "Opacidad: 70% (Sutil)", "Opacity: 70% (Subtle)"));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.widget_opacity >= 0.94 { MF_CHECKED } else { MF_UNCHECKED }, 20, PCWSTR(op_100.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.widget_opacity >= 0.78 && cfg.widget_opacity < 0.94 { MF_CHECKED } else { MF_UNCHECKED }, 21, PCWSTR(op_85.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.widget_opacity < 0.78 { MF_CHECKED } else { MF_UNCHECKED }, 22, PCWSTR(op_70.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let s_lock = wide(tr(lang, "Bloquear posición de widgets", "Lock widget positions"));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.widgets_locked { MF_CHECKED } else { MF_UNCHECKED }, 23, PCWSTR(s_lock.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 4, PCWSTR(s_cfg.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 5, PCWSTR(s_hide.as_ptr()));
-
-            let _ = SetForegroundWindow(hwnd);
-            let cmd = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD, pt.x, pt.y, 0, hwnd, None);
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 {
+        let Some(cmd) = show_glass_context_menu(gfx, cursor_screen_point(), cfg.accent_rgb(), &items) else {
+            return;
+        };
+        match cmd {
                 10 => {
                     cfg.widget_placement_mut(kind).size = WidgetSize::Small;
                     cfg.save();
@@ -1247,7 +1230,6 @@ impl WidgetManager {
                 }
                 _ => {}
             }
-        }
     }
 
     fn snap_position(

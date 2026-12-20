@@ -1887,8 +1887,15 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
     let mut dst = vec![0u8; (sz * sz * 4) as usize];
     let inv = 1.0 / (sz as f32);
 
-    if corner_ratio >= 0.72 {
-        // Already full-bleed square icon: resample crisp + subtle Apple top sheen & squircle bevel!
+    // Helper: signed superellipse distance (0 at squircle edge, >0 inside) for authentic curved Apple glass rim!
+    let squircle_inward = |u: f32, v: f32| -> f32 {
+        let nx = ((u - 0.5) * 2.0).abs();
+        let ny = ((v - 0.5) * 2.0).abs();
+        1.0 - (nx.powf(4.6) + ny.powf(4.6)).powf(1.0 / 4.6)
+    };
+
+    if corner_ratio >= 0.78 {
+        // Already full-bleed square icon: transform into crisp iOS 18 / macOS Sequoia glass squircle with curved rim!
         for y in 0..sz {
             let v = (y as f32 + 0.5) * inv;
             for x in 0..sz {
@@ -1898,11 +1905,20 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
                 let mut g = p[1];
                 let mut r = p[2];
                 let a = (p[3] / 255.0).clamp(0.0, 1.0);
-                if v < 0.36 && a > 0.5 {
-                    let sheen = (1.0 - v / 0.36) * 14.0 * a;
+                // Top curved Apple glossy glass sheen
+                if v < 0.42 && a > 0.4 {
+                    let sheen = (1.0 - v / 0.42).powi(2) * 22.0 * a;
                     r = (r + sheen).min(255.0);
                     g = (g + sheen).min(255.0);
                     b = (b + sheen).min(255.0);
+                }
+                // Curved 2px specular squircle inner bevel rim
+                let d_in = squircle_inward(u, v);
+                if d_in > 0.0 && d_in < 0.045 && a > 0.4 {
+                    let rim_k = (1.0 - d_in / 0.045) * if v < 0.52 { 44.0 } else { 18.0 } * a;
+                    r = (r + rim_k).min(255.0);
+                    g = (g + rim_k).min(255.0);
+                    b = (b + rim_k).min(255.0);
                 }
                 let i = ((y * sz + x) * 4) as usize;
                 dst[i] = b.clamp(0.0, 255.0) as u8;
@@ -1914,7 +1930,7 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
         return (sz, sz, dst);
     }
 
-    // 2. Analyze logo luminance & dominant vibrant color to choose ideal macOS Sequoia plate tone!
+    // 2. Analyze logo luminance & dominant vibrant color for EVERY installed app!
     let mut lum_sum = 0.0f64;
     let mut count = 0.0f64;
     let mut dom_r = 0.0f64;
@@ -1933,7 +1949,7 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
             let max_c = r.max(g).max(b);
             let min_c = r.min(g).min(b);
             let sat = (max_c - min_c) * a;
-            if sat > 0.12 {
+            if sat > 0.10 {
                 dom_r += r * sat;
                 dom_g += g * sat;
                 dom_b += b * sat;
@@ -1942,72 +1958,74 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
         }
     }
     let avg_lum = if count > 1.0 { (lum_sum / count) as f32 } else { 0.5 };
-    let (dr, dg, db) = if sat_w > 0.5 {
+    let (dr, dg, db) = if sat_w > 0.4 {
         ((dom_r / sat_w) as f32 * 255.0, (dom_g / sat_w) as f32 * 255.0, (dom_b / sat_w) as f32 * 255.0)
     } else {
-        (88.0, 128.0, 224.0)
+        (74.0, 144.0, 255.0)
     };
-    let use_light_plate = avg_lum < 0.26;
+    let use_light_plate = avg_lum < 0.24;
 
-    // 3. Render sleek macOS Sequoia Squircle Tile + soft logo shadow + centered 70% crisp logo!
-    let pad = 0.15f32;
+    // 3. Render uniform authentic iOS 18 / macOS Sequoia Glass Squircle Tile + 3D shadow + centered 70% logo!
+    let pad = 0.145f32;
     let span = 1.0 - pad * 2.0;
     for y in 0..sz {
         let v = (y as f32 + 0.5) * inv;
         for x in 0..sz {
             let u = (x as f32 + 0.5) * inv;
             let (mut br, mut bg, mut bb) = if use_light_plate {
-                // Authentic macOS Sequoia Frosted Pearl-White squircle plate for dark/black logos!
+                // Authentic macOS Sequoia Pearl-Frost squircle plate for dark/black logos (GitHub, Steam dark, Epic, etc.)
                 let t = v;
                 (
-                    248.0 * (1.0 - t) + 220.0 * t,
-                    250.0 * (1.0 - t) + 226.0 * t,
+                    250.0 * (1.0 - t) + 218.0 * t,
+                    252.0 * (1.0 - t) + 224.0 * t,
                     255.0 * (1.0 - t) + 236.0 * t,
                 )
             } else {
-                // Authentic macOS Sequoia Deep Brand-Tinted Obsidian-Glass squircle plate!
+                // Authentic iOS 18 Dark-Glass + Brand-Aura squircle plate (Spotify, Discord, Brave, Chrome, Valorant, etc.)
                 let t = v;
-                let top_r = (36.0 + dr * 0.22).min(96.0);
-                let top_g = (38.0 + dg * 0.22).min(98.0);
-                let top_b = (48.0 + db * 0.22).min(114.0);
-                let bot_r = (16.0 + dr * 0.10).min(48.0);
-                let bot_g = (18.0 + dg * 0.10).min(50.0);
-                let bot_b = (24.0 + db * 0.10).min(60.0);
+                let top_r = (32.0 + dr * 0.34).min(132.0);
+                let top_g = (34.0 + dg * 0.34).min(134.0);
+                let top_b = (46.0 + db * 0.34).min(148.0);
+                let bot_r = (14.0 + dr * 0.14).min(64.0);
+                let bot_g = (16.0 + dg * 0.14).min(66.0);
+                let bot_b = (22.0 + db * 0.14).min(78.0);
+                let rad_glow = (-((u - 0.5).powi(2) + (v - 0.28).powi(2)) / 0.24).exp();
                 (
-                    top_r * (1.0 - t) + bot_r * t,
-                    top_g * (1.0 - t) + bot_g * t,
-                    top_b * (1.0 - t) + bot_b * t,
+                    (top_r * (1.0 - t) + bot_r * t + dr * 0.16 * rad_glow).min(255.0),
+                    (top_g * (1.0 - t) + bot_g * t + dg * 0.16 * rad_glow).min(255.0),
+                    (top_b * (1.0 - t) + bot_b * t + db * 0.16 * rad_glow).min(255.0),
                 )
             };
 
-            // Subtle upper specular glass catch-light
-            if v < 0.42 {
-                let sheen = (1.0 - v / 0.42) * if use_light_plate { 10.0 } else { 18.0 };
+            // Upper optical glass dome sheen
+            if v < 0.46 {
+                let sheen = (1.0 - v / 0.46).powi(2) * if use_light_plate { 12.0 } else { 24.0 };
                 br = (br + sheen).min(255.0);
                 bg = (bg + sheen).min(255.0);
                 bb = (bb + sheen).min(255.0);
             }
 
-            // Inner 1.5px luminous glass rim bevel
-            if u < 0.025 || u > 0.975 || v < 0.025 || v > 0.975 {
-                let rim = if v < 0.5 { 24.0 } else { 10.0 };
+            // Curved superellipse 2px Liquid Glass specular rim bevel
+            let d_in = squircle_inward(u, v);
+            if d_in > 0.0 && d_in < 0.048 {
+                let rim = (1.0 - d_in / 0.048) * if v < 0.50 { 48.0 } else { 18.0 };
                 br = (br + rim).min(255.0);
                 bg = (bg + rim).min(255.0);
                 bb = (bb + rim).min(255.0);
             }
 
-            // Soft contact shadow directly underneath the centered app logo
+            // Soft 3D contact shadow directly underneath centered app glyph
             let su_sh = (u - pad) / span;
-            let sv_sh = (v - 0.022 - pad) / span;
+            let sv_sh = (v - 0.026 - pad) / span;
             if (0.0..=1.0).contains(&su_sh) && (0.0..=1.0).contains(&sv_sh) {
                 let sh = sample_pbgra_bilinear(src, w, h, su_sh, sv_sh);
-                let sa = (sh[3] / 255.0) * if use_light_plate { 0.18 } else { 0.36 };
+                let sa = (sh[3] / 255.0) * if use_light_plate { 0.20 } else { 0.42 };
                 br *= 1.0 - sa;
                 bg *= 1.0 - sa;
                 bb *= 1.0 - sa;
             }
 
-            // Composite crisp centered app logo (premultiplied over opaque tile)
+            // Composite crisp centered app emblem
             let su = (u - pad) / span;
             let sv = (v - pad) / span;
             if (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv) {

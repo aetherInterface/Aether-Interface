@@ -1,5 +1,4 @@
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HBITMAP, HDC,
@@ -8,13 +7,13 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_RBUTTONUP,
+    CreateIconIndirect, DestroyIcon, HICON, ICONINFO, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+    WM_RBUTTONUP,
 };
 
 use crate::config::{tr, AppConfig};
+use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
+use crate::gfx::GfxContext;
 use crate::gfx::wide;
 use crate::shared::AppAction;
 
@@ -68,85 +67,73 @@ impl TrayIcon {
         self.installed = unsafe { Shell_NotifyIconW(NIM_ADD, &nid).as_bool() };
     }
 
-    pub fn handle_callback(&self, lparam: LPARAM, cfg: &AppConfig, keep_awake: bool, actions: &mut Vec<AppAction>) {
+    pub fn handle_callback(
+        &self,
+        gfx: &mut GfxContext,
+        lparam: LPARAM,
+        cfg: &AppConfig,
+        keep_awake: bool,
+        actions: &mut Vec<AppAction>,
+    ) {
         let evt = (lparam.0 & 0xFFFF) as u32;
         match evt {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
                 actions.push(AppAction::OpenSettings);
             }
             WM_RBUTTONUP => {
-                self.show_context_menu(cfg, keep_awake, actions);
+                self.show_context_menu(gfx, cfg, keep_awake, actions);
             }
             _ => {}
         }
     }
 
-    fn show_context_menu(&self, cfg: &AppConfig, keep_awake: bool, actions: &mut Vec<AppAction>) {
+    fn show_context_menu(
+        &self,
+        gfx: &mut GfxContext,
+        cfg: &AppConfig,
+        keep_awake: bool,
+        actions: &mut Vec<AppAction>,
+    ) {
         let lang = cfg.language;
-        let mut pt = POINT::default();
-        unsafe {
-            let _ = GetCursorPos(&mut pt);
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let m_set = wide(tr(lang, "Ajustes de Aether...  (Ctrl+Alt+S)", "Aether Settings...  (Ctrl+Alt+S)"));
-            let m_upd = wide(tr(lang, "Buscar actualizaciones...", "Check for Updates..."));
-            let m_spot = wide(tr(lang, "Buscador Spotlight  (Alt+Space)", "Spotlight Search  (Alt+Space)"));
-            let m_clip = wide(tr(lang, "Historial portapapeles  (Ctrl+Alt+V)", "Clipboard History  (Ctrl+Alt+V)"));
-            let m_pick = wide(tr(lang, "Cuentagotas de color  (Ctrl+Alt+C)", "Screen Color Picker  (Ctrl+Alt+C)"));
-            let m_lock = wide(tr(lang, "Pantalla de bloqueo iPhone  (Ctrl+Alt+L)", "iPhone Lock Screen  (Ctrl+Alt+L)"));
-            let m_awake = wide(tr(lang, "Mantener PC despierto (Café)", "Keep PC Awake (Caffeine)"));
-            let m_tb = wide(tr(lang, "Ocultar barra de Windows  (Ctrl+Alt+T)", "Hide Windows Taskbar  (Ctrl+Alt+T)"));
-            let m_wd = wide(tr(lang, "Mostrar Widgets iPhone  (Ctrl+Alt+W)", "Show iPhone Widgets  (Ctrl+Alt+W)"));
-            let m_is = wide(tr(lang, "Mostrar Isla Dinámica", "Show Dynamic Island"));
-            let m_dk = wide(tr(lang, "Mostrar Fluid Dock", "Show Fluid Dock"));
-            let m_quit = wide(tr(lang, "Salir y restaurar Windows", "Quit & Restore Windows"));
+        let items = vec![
+            GlassMenuItem::item(1, tr(lang, "Ajustes de Aether...", "Aether Settings...")).with_shortcut("Ctrl+Alt+S"),
+            GlassMenuItem::item(11, tr(lang, "Buscar actualizaciones...", "Check for Updates...")),
+            GlassMenuItem::item(13, tr(lang, "✦ Activar «Oye Siri»", "✦ Activate «Hey Siri»")).with_shortcut("Ctrl+Alt+Space"),
+            GlassMenuItem::item(2, tr(lang, "Buscador Spotlight", "Spotlight Search")).with_shortcut("Alt+Space"),
+            GlassMenuItem::item(7, tr(lang, "Historial portapapeles", "Clipboard History")).with_shortcut("Ctrl+Alt+V"),
+            GlassMenuItem::item(8, tr(lang, "Cuentagotas de color", "Screen Color Picker")).with_shortcut("Ctrl+Alt+C"),
+            GlassMenuItem::item(12, tr(lang, "Bloqueo iPhone", "iPhone Lock Screen")).with_shortcut("Ctrl+Alt+L"),
+            GlassMenuItem::checked(10, tr(lang, "Mantener PC despierto (Café)", "Keep PC Awake (Caffeine)"), keep_awake),
+            GlassMenuItem::separator(),
+            GlassMenuItem::checked(3, tr(lang, "Ocultar barra de Windows", "Hide Windows Taskbar"), cfg.hide_taskbar).with_shortcut("Ctrl+Alt+T"),
+            GlassMenuItem::checked(4, tr(lang, "Mostrar Widgets iPhone", "Show iPhone Widgets"), cfg.show_widgets).with_shortcut("Ctrl+Alt+W"),
+            GlassMenuItem::checked(5, tr(lang, "Mostrar Isla Dinámica", "Show Dynamic Island"), cfg.show_island),
+            GlassMenuItem::checked(6, tr(lang, "Mostrar Fluid Dock", "Show Fluid Dock"), cfg.show_dock),
+            GlassMenuItem::separator(),
+            GlassMenuItem::item(9, tr(lang, "Salir y restaurar Windows", "Quit & Restore Windows")).destructive(),
+        ];
 
-            let _ = AppendMenuW(menu, MF_STRING, 1, PCWSTR(m_set.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 11, PCWSTR(m_upd.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 2, PCWSTR(m_spot.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 7, PCWSTR(m_clip.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 8, PCWSTR(m_pick.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING, 12, PCWSTR(m_lock.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if keep_awake { MF_CHECKED } else { MF_UNCHECKED }, 10, PCWSTR(m_awake.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.hide_taskbar { MF_CHECKED } else { MF_UNCHECKED }, 3, PCWSTR(m_tb.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.show_widgets { MF_CHECKED } else { MF_UNCHECKED }, 4, PCWSTR(m_wd.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.show_island { MF_CHECKED } else { MF_UNCHECKED }, 5, PCWSTR(m_is.as_ptr()));
-            let _ = AppendMenuW(menu, MF_STRING | if cfg.show_dock { MF_CHECKED } else { MF_UNCHECKED }, 6, PCWSTR(m_dk.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, 9, PCWSTR(m_quit.as_ptr()));
-
-            let _ = SetForegroundWindow(self.hwnd);
-            let cmd = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
-                pt.x,
-                pt.y,
-                0,
-                self.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-
-            match cmd.0 {
-                1 => actions.push(AppAction::OpenSettings),
-                11 => {
-                    actions.push(AppAction::OpenSettingsTab(5));
-                    actions.push(AppAction::CheckForUpdates { silent: false });
-                }
-                2 => actions.push(AppAction::OpenSpotlight),
-                7 => actions.push(AppAction::OpenSpotlightClipboard),
-                8 => actions.push(AppAction::StartColorPicker),
-                12 => actions.push(AppAction::LockPc),
-                10 => actions.push(AppAction::ToggleKeepAwake),
-                3 => actions.push(AppAction::ToggleTaskbar),
-                4 => actions.push(AppAction::ToggleWidgets),
-                5 => actions.push(AppAction::ToggleIsland),
-                6 => actions.push(AppAction::ToggleDock),
-                9 => actions.push(AppAction::QuitAndRestore),
-                _ => {}
+        let Some(cmd) = show_glass_context_menu(gfx, cursor_screen_point(), cfg.accent_rgb(), &items) else {
+            return;
+        };
+        match cmd {
+            1 => actions.push(AppAction::OpenSettings),
+            11 => {
+                actions.push(AppAction::OpenSettingsTab(5));
+                actions.push(AppAction::CheckForUpdates { silent: false });
             }
+            13 => actions.push(AppAction::TriggerSiri),
+            2 => actions.push(AppAction::OpenSpotlight),
+            7 => actions.push(AppAction::OpenSpotlightClipboard),
+            8 => actions.push(AppAction::StartColorPicker),
+            12 => actions.push(AppAction::LockPc),
+            10 => actions.push(AppAction::ToggleKeepAwake),
+            3 => actions.push(AppAction::ToggleTaskbar),
+            4 => actions.push(AppAction::ToggleWidgets),
+            5 => actions.push(AppAction::ToggleIsland),
+            6 => actions.push(AppAction::ToggleDock),
+            9 => actions.push(AppAction::QuitAndRestore),
+            _ => {}
         }
     }
 }

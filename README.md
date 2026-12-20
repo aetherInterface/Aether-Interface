@@ -1,16 +1,16 @@
-# 🚀 Aether Interface Pro (v1.0.6)
+# 🚀 Aether Interface Pro (v1.0.7)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~15 MB` de RAM, `~0%` CPU en reposo, `~0.30 ms/frame`).
 
-## ✨ Novedades v1.0.6
-- **🎙️ «Oye Siri» por voz 100% local (sin internet ni API):** di **«Oye Siri»** (o pulsa `Ctrl + Alt + Space`) para desplegar el **orbe multicolor Apple Intelligence a 240 Hz** en la Isla Dinámica, con respuesta hablada en español (*Voz Helena / Zira*) y **más de 100 comandos locales**:
-  - **Música y canciones:** *«cambia la canción a…»*, *«pon la canción… en YouTube/Spotify»*, *«pausa»*, *«siguiente canción»*, *«qué está sonando»*.
-  - **Volumen maestro y por aplicación:** *«baja el volumen de Spotify»*, *«pon Discord al 30%»*, *«silencia Chrome»*, *«silencia el micrófono»*, *«cambia a auriculares / altavoces»*.
-  - **Apps y sistema:** *«abre/cierra cualquier app instalada»*, *«pon un temporizador de 10 minutos»*, *«recuérdame…»*, *«anota…»*, *«qué tiempo hace»*, *«bloquea el PC»*, *«cambia el fondo a aurora»*, *«haz una captura»*, *«cuánto es 25 por 14»*, *«tira una moneda / dado»*, *«cuenta un chiste»* y mucho más.
-- **8 Fondos nativos 4K UHD (`3840×2160`)**, **Ajustes Apple Studio**, **Widgets iPhone en todas las pantallas** y **Bloqueo iPhone multi-monitor a 240 Hz**.
+## ✨ Novedades v1.0.7
+- **🎙️ «Oye Siri» V2 reparado y calibrado en español:** detección fonética real en `es-ES` (*«Oye Siri» / «Hola Siri» / «Hey Siri»*), umbrales calibrados, gramática dinámica con **todas las apps instaladas en tu PC** y sin colisiones con el dictado libre.
+- **❖ Menú Inicio macOS Launchpad (tecla Windows):** pulsa la tecla `Win` para abrir tu Launchpad Liquid Glass con búsqueda instantánea, categorías (*Todas · Juegos · Sistema*), iconos squircle macOS/iOS y menú de energía (manteniendo intactos todos los atajos `Win+D`, `Win+E`, `Win+R`, `Win+Shift+S`, etc.).
+- **☰ Menús de clic derecho Apple Liquid Glass en TODA la interfaz y en el Escritorio:** reemplaza los menús blancos de Windows en Widgets, Dock, Isla Dinámica, Iconos, Bandeja y Escritorio vacío (`Shift + Clic derecho` abre el menú clásico de Windows cuando quieras).
+- **⌃ Cápsula inferior derecha (Reloj, Fecha, Sonido, Red, Siri y Procesos en segundo plano `^`):** pestaña flotante estilo Windows 11 / macOS Liquid Glass con flecha `^` para inspeccionar, enfocar o cerrar apps y procesos en segundo plano en vivo.
+- **🎨 Iconos macOS / iOS 18 universales para TODAS las apps:** cada aplicación que instales (juegos, apps de terceros y accesos directos) se adapta automáticamente al estilo squircle con brillo especular Liquid Glass.
 
 ## 📦 Instalación rápida
-1. Descarga **`AetherInterface-1.0.6-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+1. Descarga **`AetherInterface-1.0.7-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
 2. Ábrelo y sigue el asistente (no requiere permisos de administrador; si ya tenías una versión anterior, se actualiza automáticamente conservando tus ajustes).
 3. Para recibir futuras actualizaciones automáticamente, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones**.
 
