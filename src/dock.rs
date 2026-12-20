@@ -276,19 +276,23 @@ impl DockWindow {
 
     /// Synchronizes pinned + running apps while preserving current animation states smoothly.
     pub fn refresh_apps(&mut self, gfx: &GfxContext, cfg: &AppConfig) {
-        if self.cached_tint != cfg.icon_tint
-            || self.cached_accent != cfg.wallpaper_accent_rgb
+        let tint_changed = self.cached_tint != cfg.icon_tint
             || self.cached_macos_icons != cfg.macos_app_icons
-        {
+            || (cfg.icon_tint != IconTint::Original && self.cached_accent != cfg.wallpaper_accent_rgb);
+        if tint_changed {
             self.icon_cache.clear();
             self.cached_tint = cfg.icon_tint;
             self.cached_accent = cfg.wallpaper_accent_rgb;
             self.cached_macos_icons = cfg.macos_app_icons;
+        } else {
+            self.cached_accent = cfg.wallpaper_accent_rgb;
         }
 
         let entries = collect_dock_apps(cfg);
-        // Skip redrawing if the exact same apps & running/active states are already displayed!
-        let changed = entries.len() != self.slots.len()
+        let missing_icons = entries.iter().any(|e| !self.icon_cache.contains_key(&e.id));
+        // Skip redrawing ONLY if the exact same apps, states AND cached icon bitmaps are all present!
+        let changed = missing_icons
+            || entries.len() != self.slots.len()
             || entries.iter().zip(self.slots.iter()).any(|(a, b)| {
                 a.id != b.entry.id
                     || a.is_pinned != b.entry.is_pinned

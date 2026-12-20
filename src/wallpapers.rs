@@ -17,6 +17,10 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+    REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_SETDESKWALLPAPER,
 };
@@ -317,23 +321,42 @@ pub fn load_wallpaper_thumb_bitmap(
     }
 }
 
-/// Applies a Nano Banana 3 studio wallpaper (or generates a procedural 4K silk-wave fallback) on a background thread (0 UI lag!).
+/// Applies a Nano Banana 3 4K studio wallpaper (or generates a procedural 4K silk-wave fallback) on a background thread (0 UI lag!).
 pub fn apply_preset_wallpaper_async(index: usize) -> Option<[u8; 3]> {
     let preset = *WALLPAPER_PRESETS.get(index)?;
     if let Some(asset_name) = preset.asset_file {
         if let Some(src) = resolve_bundled_wallpaper_path(asset_name) {
-            let src_str = src.to_string_lossy().to_string();
+            // Cache lossless 4K PNG copy in AppData so Windows NEVER applies 85% JPEG re-compression blur!
+            let stem = Path::new(asset_name)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| format!("nb_{}", index));
+            let png_cache = wallpapers_dir().join(format!("{}_4k_lossless.png", stem));
             std::thread::spawn(move || {
-                apply_wallpaper_file(&src_str);
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                }
+                let final_path = if png_cache.exists() {
+                    png_cache
+                } else if transcode_to_lossless_png(&src, &png_cache).is_ok() && png_cache.exists() {
+                    png_cache
+                } else {
+                    src
+                };
+                apply_wallpaper_file(&final_path.to_string_lossy());
+                unsafe {
+                    CoUninitialize();
+                }
             });
             return Some(preset.accent_rgb);
         }
     }
 
-    let mon = get_primary_monitor_rect();
-    let target_w = ((mon.right - mon.left).max(1920) as u32).min(3840);
-    let target_h = ((mon.bottom - mon.top).max(1080) as u32).min(2160);
-    let path = wallpapers_dir().join(format!("aether_silk_v3_{}_{}x{}.png", index, target_w, target_h));
+    let _mon = get_primary_monitor_rect();
+    // Always generate true razor-sharp 4K UHD (3840x2160) lossless PNG!
+    let target_w = 3840u32;
+    let target_h = 2160u32;
+    let path = wallpapers_dir().join(format!("aether_silk_v4_{}_{}x{}.png", index, target_w, target_h));
 
     if path.exists() {
         apply_wallpaper_file(&path.to_string_lossy());
@@ -353,10 +376,96 @@ pub fn apply_preset_wallpaper_async(index: usize) -> Option<[u8; 3]> {
     Some(preset.accent_rgb)
 }
 
+/// Decodes a high-res JPEG wallpaper via WIC and writes an uncompressed/lossless PNG so Windows applies razor-sharp 4K pixels.
+fn transcode_to_lossless_png(src: &Path, dst: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let wsrc = wide(&src.to_string_lossy());
+        let dec = wic.CreateDecoderFromFilename(
+            PCWSTR(wsrc.as_ptr()),
+            None,
+            GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,
+        )?;
+        let frame_in = dec.GetFrame(0)?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame_in.GetSize(&mut w, &mut h)?;
+        let conv = wic.CreateFormatConverter()?;
+        conv.Initialize(
+            &frame_in,
+            &GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,
+            None,
+            0.0,
+            WICBitmapPaletteTypeMedianCut,
+        )?;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
+
+        let stream = wic.CreateStream()?;
+        let wdst = wide(&dst.to_string_lossy());
+        stream.InitializeFromFilename(PCWSTR(wdst.as_ptr()), GENERIC_WRITE.0)?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let mut frame_out = None;
+        let mut props = None;
+        encoder.CreateNewFrame(&mut frame_out, &mut props)?;
+        let frame_out = frame_out.unwrap();
+        frame_out.Initialize(props.as_ref())?;
+        frame_out.SetSize(w, h)?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame_out.SetPixelFormat(&mut fmt)?;
+        frame_out.WritePixels(h, w * 4, &bgra)?;
+        frame_out.Commit()?;
+        encoder.Commit()?;
+    }
+    Ok(())
+}
+
+/// Forces Windows 10/11 desktop wallpaper engine to Fill mode with 100% quality (disables blurry 85% JPEG compression!).
+fn configure_windows_4k_wallpaper_quality() {
+    unsafe {
+        let sub = wide(r"Control Panel\Desktop");
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let q: u32 = 100;
+            let k_q = wide("JPEGImportQuality");
+            let _ = RegSetValueExW(hkey, PCWSTR(k_q.as_ptr()), 0, REG_DWORD, Some(&q.to_le_bytes()));
+
+            let k_style = wide("WallpaperStyle");
+            let v_style = wide("10"); // Fill (aspect-preserving 4K crop)
+            let style_bytes = std::slice::from_raw_parts(v_style.as_ptr() as *const u8, v_style.len() * 2);
+            let _ = RegSetValueExW(hkey, PCWSTR(k_style.as_ptr()), 0, REG_SZ, Some(style_bytes));
+
+            let k_tile = wide("TileWallpaper");
+            let v_tile = wide("0");
+            let tile_bytes = std::slice::from_raw_parts(v_tile.as_ptr() as *const u8, v_tile.len() * 2);
+            let _ = RegSetValueExW(hkey, PCWSTR(k_tile.as_ptr()), 0, REG_SZ, Some(tile_bytes));
+
+            let _ = RegCloseKey(hkey);
+        }
+    }
+}
+
 pub fn apply_wallpaper_file(path: &str) -> bool {
     if path.is_empty() || !Path::new(path).exists() {
         return false;
     }
+    configure_windows_4k_wallpaper_quality();
     let wpath = wide(path);
     unsafe {
         SystemParametersInfoW(

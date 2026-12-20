@@ -556,8 +556,8 @@ fn process_actions_inner(app: &mut AppState) {
                     app.cfg.custom_wallpaper_path.clear();
                     app.cfg.wallpaper_accent_rgb = accent;
                     app.cfg.save();
-                    app.dock.clear_icon_cache();
                     app.dock.refresh_apps(&app.gfx, &app.cfg);
+                    app.dock.sync_layout(&app.cfg);
                     app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
                     app.widgets.mark_all_dirty();
                     app.island.mark_dirty();

@@ -1,4 +1,4 @@
-# 🚀 Aether Interface Pro (v1.0.2)
+# 🚀 Aether Interface Pro (v1.0.3)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~15 MB` de RAM, `~0%` CPU en reposo, `~0.30 ms/frame`).
 
