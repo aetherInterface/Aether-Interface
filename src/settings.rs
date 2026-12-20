@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::time::Instant;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -18,15 +19,16 @@ use crate::config::{
     WidgetKind, WidgetSize, WidgetStyle,
 };
 use crate::gfx::{
-    draw_soft_glow_ellipse, draw_soft_shadow, draw_text_aligned, draw_text_center, draw_text_left,
-    draw_text_right, linear_gradient_brush, open_file_dialog, rgba, solid_brush, weight_bold,
-    weight_medium, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+    draw_cover_squircle_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse, draw_soft_shadow,
+    draw_text_aligned, draw_text_center, draw_text_left, draw_text_right, linear_gradient_brush,
+    open_file_dialog, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
+    weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::media_audio::LiveSystemState;
 use crate::shared::AppAction;
 use crate::shell::{get_dpi_scale, get_primary_monitor_rect, launch_path, read_clipboard_text};
 use crate::updater::{UpdateStatus, CURRENT_VERSION, DEFAULT_UPDATE_FEED_URL};
-use crate::wallpapers::WALLPAPER_PRESETS;
+use crate::wallpapers::{load_wallpaper_thumb_bitmap, WALLPAPER_PRESETS};
 
 const SETTINGS_CLASS: &str = "AetherSettingsWnd";
 const WIN_W_DIP: f32 = 924.0;
@@ -78,6 +80,7 @@ enum ControlAction {
     SetLang(Language),
     ToggleHideTaskbar,
     ToggleMacDesktopIcons,
+    ToggleMacosCursor,
     ToggleHideDesktopIcons,
     ToggleStartWithWindows,
     ToggleHotCorners,
@@ -163,6 +166,7 @@ pub struct SettingsWindow {
     update_url_buf: String,
 
     hits: Vec<HitItem>,
+    wallpaper_thumbs: HashMap<usize, ID2D1Bitmap>,
     pub dirty: bool,
     fade_alpha: f32,
     sidebar_pill_idx: f32,
@@ -232,6 +236,7 @@ impl SettingsWindow {
                 reminder_buf: String::new(),
                 update_url_buf: cfg.update_feed_url.clone(),
                 hits: Vec::new(),
+                wallpaper_thumbs: HashMap::new(),
                 dirty: true,
                 fade_alpha: 1.0,
                 sidebar_pill_idx: 0.0,
@@ -271,6 +276,7 @@ impl SettingsWindow {
         self.visible = false;
         self.focused_field = None;
         self.mouse_local = None;
+        self.wallpaper_thumbs.clear(); // Free wallpaper gallery thumbnails -> 0 MB while closed!
         self.surface = None; // 0 MB while closed!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -358,14 +364,12 @@ impl SettingsWindow {
         ) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
-        // Subtle accent-synced ambient glow in top-right studio header
+        // Subtle accent-synced ambient glow in top-right studio header + Liquid Glass 3-stop rim
         let [ar, ag, ab] = cfg.accent_rgb();
-        draw_soft_glow_ellipse(&d2d, card.right - 120.0, card.top + 48.0, 190.0, 96.0, ar, ag, ab, 0.14);
-        if let Some(bd) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
-            unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
-        }
+        draw_soft_glow_ellipse(&d2d, card.right - 120.0, card.top + 48.0, 190.0, 96.0, ar, ag, ab, 0.16);
+        draw_liquid_glass_rim(&d2d, card, 22.0, 0.34, 0.12, 0.20, 1.05);
         // Subtle top glass rim highlight
-        if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.18)) {
+        if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.26)) {
             unsafe {
                 d2d.DrawLine(
                     D2D_POINT_2F { x: card.left + 26.0, y: card.top + 1.0 },
@@ -658,7 +662,7 @@ impl SettingsWindow {
         content.top + 64.0
     }
 
-    /// Elevated Apple Sequoia Settings section card container
+    /// Elevated Apple Sequoia Liquid Glass Settings section card container
     fn draw_group_box(
         &self,
         d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
@@ -669,12 +673,16 @@ impl SettingsWindow {
     ) {
         let r = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
         let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 14.0, radiusY: 14.0 };
-        if let Some(bg) = solid_brush(d2d, rgba(255, 255, 255, 0.042)) {
+        if let Some(bg) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x, y },
+            D2D_POINT_2F { x, y: y + h },
+            rgba(255, 255, 255, 0.056),
+            rgba(255, 255, 255, 0.032),
+        ) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
-        if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.075)) {
-            unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
-        }
+        draw_liquid_glass_rim(d2d, r, 14.0, 0.18, 0.07, 0.10, 1.0);
     }
 
     fn draw_row_divider(
@@ -760,6 +768,11 @@ impl SettingsWindow {
             unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw, radiusX: 12.0, radiusY: 12.0 }, &tb); }
         }
         let knob_x = if checked { sw.right - 12.0 } else { sw.left + 12.0 };
+        if let Some(sh) = solid_brush(d2d, rgba(0, 0, 0, 0.28)) {
+            unsafe {
+                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy + 1.2 }, radiusX: 9.8, radiusY: 9.8 }, &sh);
+            }
+        }
         if let Some(kb) = solid_brush(d2d, rgba(255, 255, 255, 0.99)) {
             unsafe {
                 d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy }, radiusX: 9.5, radiusY: 9.5 }, &kb);
@@ -886,8 +899,8 @@ impl SettingsWindow {
             tr(lang, "Controla la ocultación de Windows, idioma y atajos rápidos", "Control Windows UI hiding, language and global hotkeys"),
         );
 
-        // Group 1: Windows Shell Integration + macOS Desktop Icons + Hot Corners (5 compact rows = 200px)
-        self.draw_group_box(d2d, c.left, y, w, 200.0);
+        // Group 1: Windows Shell Integration + macOS Icons + Zero-CPU macOS Cursor + Hot Corners (6 rows x 40px = 240px)
+        self.draw_group_box(d2d, c.left, y, w, 240.0);
         let mut gy = y;
         gy = self.draw_toggle_in_group(
             gfx, d2d, c.left, gy, w,
@@ -897,9 +910,15 @@ impl SettingsWindow {
         );
         gy = self.draw_toggle_in_group(
             gfx, d2d, c.left, gy, w,
-            tr(lang, "Iconos de escritorio estilo macOS (sin flechas, evitan widgets)", "macOS Desktop Icons (squircle style, never overlap widgets)"),
+            tr(lang, "Iconos de escritorio estilo macOS (selección y arrastre, evitan widgets)", "macOS Desktop Icons (marquee drag selection, avoid widgets)"),
             "",
             cfg.macos_desktop_icons, ControlAction::ToggleMacDesktopIcons, true,
+        );
+        gy = self.draw_toggle_in_group(
+            gfx, d2d, c.left, gy, w,
+            tr(lang, "Cursor estilo macOS Sequoia (nativo hardware · 0% CPU)", "macOS Sequoia Cursor (native hardware · 0% CPU)"),
+            "",
+            cfg.macos_cursor, ControlAction::ToggleMacosCursor, true,
         );
         gy = self.draw_toggle_in_group(
             gfx, d2d, c.left, gy, w,
@@ -919,7 +938,7 @@ impl SettingsWindow {
             "",
             cfg.hot_corners_enabled, ControlAction::ToggleHotCorners, true,
         );
-        y += 212.0;
+        y += 248.0;
 
         // Group 2: Language + Global System Accent Theme in one compact 2-row card (96px)
         let [ar, ag, ab] = cfg.accent_rgb();
@@ -980,10 +999,10 @@ impl SettingsWindow {
             }
             self.hits.push(HitItem { rect: sr, action: ControlAction::SetAccentTheme(th) });
         }
-        y += 108.0;
+        y += 104.0;
 
-        // Group 3: Global Shortcuts Reference Card (8 shortcuts in crisp 4x2 grid = 152px)
-        self.draw_group_box(d2d, c.left, y, w, 154.0);
+        // Group 3: Global Shortcuts Reference Card (8 shortcuts in crisp 4x2 grid = 148px)
+        self.draw_group_box(d2d, c.left, y, w, 148.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "ATAJOS GLOBALES DE TECLADO", "GLOBAL KEYBOARD SHORTCUTS"),
@@ -995,7 +1014,7 @@ impl SettingsWindow {
             ("Ctrl + Alt + V", tr(lang, "Historial del Portapapeles", "Clipboard History")),
             ("Ctrl + Alt + C", tr(lang, "Cuentagotas de Color (Lupa)", "Screen Color Picker Loupe")),
             ("Ctrl+Alt+←→↑↓", tr(lang, "Encajar ventanas (Tiling)", "Snap / Tile Active Window")),
-            ("Ctrl + Alt + S", tr(lang, "Abrir Ajustes (tabs 1-5)", "Open Settings (tabs 1-5)")),
+            ("Ctrl + Alt + S", tr(lang, "Abrir Ajustes (tabs 1-6)", "Open Settings (tabs 1-6)")),
             ("Ctrl + Alt + T", tr(lang, "Barra tareas Windows", "Toggle Windows Taskbar")),
             ("Ctrl + Alt + W", tr(lang, "Mostrar / Ocultar Widgets", "Toggle Desktop Widgets")),
             ("Ctrl + Alt + I", tr(lang, "Expandir Isla Dinámica", "Toggle Dynamic Island")),
@@ -1610,9 +1629,20 @@ impl SettingsWindow {
         let w = c.right - c.left;
         let y0 = self.draw_header(
             gfx, d2d, c,
-            tr(lang, "Fondos de Pantalla 4K", "Curated 4K Wallpapers"),
-            tr(lang, "Haz clic en cualquier diseño para generarlo en alta resolución y aplicarlo en 1 clic", "Click any preset to generate and apply to your desktop in one click"),
+            tr(lang, "Fondos de Pantalla · Nano Banana 3", "4K Wallpapers · Nano Banana 3"),
+            tr(lang, "8 diseños exclusivos Nano Banana 3 + 8 sedas 4K · clic para aplicar al instante", "8 exclusive Nano Banana 3 artworks + 8 procedural 4K silks · 1-click apply"),
         );
+
+        // Lazily decode compact 240x135 thumbnails ONLY while this tab is open (freed automatically on close!)
+        for (i, preset) in WALLPAPER_PRESETS.iter().enumerate() {
+            if let Some(asset_file) = preset.asset_file {
+                if !self.wallpaper_thumbs.contains_key(&i) {
+                    if let Some(bmp) = load_wallpaper_thumb_bitmap(gfx, d2d, asset_file) {
+                        self.wallpaper_thumbs.insert(i, bmp);
+                    }
+                }
+            }
+        }
 
         let cols = 4;
         let gap = 12.0;
@@ -1632,56 +1662,66 @@ impl SettingsWindow {
             let active = cfg.active_wallpaper_preset == i && cfg.custom_wallpaper_path.is_empty();
             let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 14.0, radiusY: 14.0 };
 
-            let c0 = rgba(
-                (preset.base[0] + preset.glow1.0[0] * 0.72).min(255.0) as u8,
-                (preset.base[1] + preset.glow1.0[1] * 0.72).min(255.0) as u8,
-                (preset.base[2] + preset.glow1.0[2] * 0.72).min(255.0) as u8,
-                1.0,
-            );
-            let c1 = rgba(
-                (preset.base[0] + preset.glow2.0[0] * 0.62).min(255.0) as u8,
-                (preset.base[1] + preset.glow2.0[1] * 0.62).min(255.0) as u8,
-                (preset.base[2] + preset.glow2.0[2] * 0.62).min(255.0) as u8,
-                1.0,
-            );
-            if let Some(bg) = linear_gradient_brush(
-                d2d,
-                D2D_POINT_2F { x: r.right, y: r.top },
-                D2D_POINT_2F { x: r.left, y: r.bottom },
-                c0,
-                c1,
-            ) {
-                unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
-            }
-            // Miniature silk-wave caustic glow preview inside every wallpaper card!
-            draw_soft_glow_ellipse(
-                d2d,
-                r.left + card_w * 0.52,
-                r.top + card_h * 0.52,
-                card_w * 0.42,
-                card_h * 0.22,
-                preset.ribbon_rgb[0].min(255.0) as u8,
-                preset.ribbon_rgb[1].min(255.0) as u8,
-                preset.ribbon_rgb[2].min(255.0) as u8,
-                0.38,
-            );
-            if let Some(rb) = solid_brush(
-                d2d,
-                rgba(
+            if let Some(bmp) = self.wallpaper_thumbs.get(&i) {
+                // Real Nano Banana 3 artwork live preview thumbnail!
+                draw_cover_squircle_bitmap(gfx, d2d, bmp, r, 14.0, 1.0);
+                // Sleek frosted "✦ NB3" badge in top-left corner
+                let badge_r = D2D_RECT_F { left: r.left + 7.0, top: r.top + 7.0, right: r.left + 53.0, bottom: r.top + 23.0 };
+                if let Some(bb) = solid_brush(d2d, rgba(8, 10, 16, 0.72)) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 7.0, radiusY: 7.0 }, &bb); }
+                }
+                draw_text_center(gfx, d2d, "✦ NB3", badge_r, 8.8, weight_bold(), rgba(255, 255, 255, 0.92));
+            } else {
+                let c0 = rgba(
+                    (preset.base[0] + preset.glow1.0[0] * 0.72).min(255.0) as u8,
+                    (preset.base[1] + preset.glow1.0[1] * 0.72).min(255.0) as u8,
+                    (preset.base[2] + preset.glow1.0[2] * 0.72).min(255.0) as u8,
+                    1.0,
+                );
+                let c1 = rgba(
+                    (preset.base[0] + preset.glow2.0[0] * 0.62).min(255.0) as u8,
+                    (preset.base[1] + preset.glow2.0[1] * 0.62).min(255.0) as u8,
+                    (preset.base[2] + preset.glow2.0[2] * 0.62).min(255.0) as u8,
+                    1.0,
+                );
+                if let Some(bg) = linear_gradient_brush(
+                    d2d,
+                    D2D_POINT_2F { x: r.right, y: r.top },
+                    D2D_POINT_2F { x: r.left, y: r.bottom },
+                    c0,
+                    c1,
+                ) {
+                    unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
+                }
+                draw_soft_glow_ellipse(
+                    d2d,
+                    r.left + card_w * 0.52,
+                    r.top + card_h * 0.52,
+                    card_w * 0.42,
+                    card_h * 0.22,
                     preset.ribbon_rgb[0].min(255.0) as u8,
                     preset.ribbon_rgb[1].min(255.0) as u8,
                     preset.ribbon_rgb[2].min(255.0) as u8,
-                    0.46,
-                ),
-            ) {
-                unsafe {
-                    d2d.DrawLine(
-                        D2D_POINT_2F { x: r.left + 12.0, y: r.bottom - 26.0 },
-                        D2D_POINT_2F { x: r.right - 12.0, y: r.top + 30.0 },
-                        &rb,
-                        2.0,
-                        &gfx.round_stroke,
-                    );
+                    0.38,
+                );
+                if let Some(rb) = solid_brush(
+                    d2d,
+                    rgba(
+                        preset.ribbon_rgb[0].min(255.0) as u8,
+                        preset.ribbon_rgb[1].min(255.0) as u8,
+                        preset.ribbon_rgb[2].min(255.0) as u8,
+                        0.46,
+                    ),
+                ) {
+                    unsafe {
+                        d2d.DrawLine(
+                            D2D_POINT_2F { x: r.left + 12.0, y: r.bottom - 26.0 },
+                            D2D_POINT_2F { x: r.right - 12.0, y: r.top + 30.0 },
+                            &rb,
+                            2.0,
+                            &gfx.round_stroke,
+                        );
+                    }
                 }
             }
 
@@ -1999,6 +2039,7 @@ impl SettingsWindow {
                         }
                         ControlAction::ToggleHideTaskbar => actions.push(AppAction::ToggleTaskbar),
                         ControlAction::ToggleMacDesktopIcons => actions.push(AppAction::ToggleMacDesktopIcons),
+                        ControlAction::ToggleMacosCursor => actions.push(AppAction::ToggleMacosCursor),
                         ControlAction::ToggleHideDesktopIcons => actions.push(AppAction::ToggleDesktopIcons),
                         ControlAction::ToggleStartWithWindows => {
                             cfg.start_with_windows = !cfg.start_with_windows;

@@ -53,7 +53,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: Mixer de todas las apps abiertas con scroll y selector instantaneo de salidas (altavoces) y entradas (microfono) desde la Isla Dinamica."
+    notes        = "Aether Interface Pro v${ver}: Cursor nativo macOS (0% CPU), 8 fondos Nano Banana 3, caja de seleccion arrastrando en escritorio, deseleccion automatica y acabado Liquid Glass mejorado en toda la interfaz."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

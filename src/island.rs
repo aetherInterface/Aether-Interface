@@ -22,9 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{tr, AppConfig, IconTint};
 use crate::gfx::{
-    bitmap_and_accent_from_bytes, draw_fallback_app_icon, draw_fast_bitmap, draw_polygon_filled,
-    draw_progress_ring, draw_soft_glow_ellipse, draw_soft_shadow, draw_sparkline,
-    draw_squircle_bitmap, draw_text_center, draw_text_left, draw_text_right,
+    bitmap_and_accent_from_bytes, draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim,
+    draw_polygon_filled, draw_progress_ring, draw_soft_glow_ellipse, draw_soft_shadow,
+    draw_sparkline, draw_squircle_bitmap, draw_text_center, draw_text_left, draw_text_right,
     extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
     weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
@@ -737,20 +737,33 @@ impl IslandWindow {
                 }
             }
         }
-        let border_alpha = if self.hovered || self.expanded { 0.24 } else { 0.14 };
-        if let Some(bd) = solid_brush(&d2d, rgba(255, 255, 255, border_alpha)) {
-            let brr = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: rect.left + 0.5,
-                    top: rect.top + 0.5,
-                    right: rect.right - 0.5,
-                    bottom: rect.bottom - 0.5,
-                },
-                radiusX: radius,
-                radiusY: radius,
-            };
-            unsafe { d2d.DrawRoundedRectangle(&brr, &bd, 1.0, None); }
+        // Subtle curved top optical crystal sheen along OLED pill dome
+        let dome_r = D2D_RECT_F {
+            left: rect.left + 1.5,
+            top: rect.top + 1.0,
+            right: rect.right - 1.5,
+            bottom: rect.top + (rect.bottom - rect.top).min(38.0) * 0.55,
+        };
+        if let Some(sh) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: dome_r.left, y: dome_r.top },
+            D2D_POINT_2F { x: dome_r.left, y: dome_r.bottom },
+            rgba(255, 255, 255, if self.expanded { 0.08 } else { 0.11 }),
+            rgba(255, 255, 255, 0.0),
+        ) {
+            unsafe {
+                d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: dome_r, radiusX: (radius - 1.0).max(4.0), radiusY: (radius - 1.0).max(4.0) },
+                    &sh,
+                );
+            }
         }
+        let (rt, rm, rb) = if self.hovered || self.expanded {
+            (0.36, 0.16, 0.22)
+        } else {
+            (0.24, 0.10, 0.15)
+        };
+        draw_liquid_glass_rim(&d2d, rect, radius, rt, rm, rb, 1.05);
 
         let now = Instant::now();
         let vol_hud = self.vol_hud_until.map(|t| now < t).unwrap_or(false);
@@ -2026,6 +2039,12 @@ impl IslandWindow {
         for sess in live.audio_sessions.iter().skip(start).take(MIXER_MAX_VISIBLE) {
             if y + row_h > body.bottom + 4.0 {
                 break;
+            }
+            let row_bg_r = D2D_RECT_F { left: body.left - 4.0, top: y, right: body.right + 4.0, bottom: y + row_h };
+            if self.is_rect_hovered(row_bg_r) {
+                if let Some(rb) = solid_brush(d2d, rgba(255, 255, 255, 0.06)) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_bg_r, radiusX: 8.0, radiusY: 8.0 }, &rb); }
+                }
             }
             let icon_r = D2D_RECT_F { left: body.left, top: y + 3.5, right: body.left + 22.0, bottom: y + 25.5 };
             if let Some(bmp) = self.app_icon_cache.get(&sess.exe_path) {

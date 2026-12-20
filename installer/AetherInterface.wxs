@@ -35,7 +35,9 @@
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="LocalAppDataFolder">
         <Directory Id="LocalProgramsFolder" Name="Programs">
-          <Directory Id="INSTALLFOLDER" Name="Aether Interface Pro" />
+          <Directory Id="INSTALLFOLDER" Name="Aether Interface Pro">
+            <Directory Id="WALLPAPERSFOLDER" Name="wallpapers" />
+          </Directory>
         </Directory>
       </Directory>
       <Directory Id="ProgramMenuFolder">
@@ -53,6 +55,22 @@
         <File Id="ReadmeMd" Source="README.md" Name="README.md" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
         <RemoveFolder Id="RemoveLocalProgramsFolder" Directory="LocalProgramsFolder" On="uninstall" />
+      </Component>
+    </DirectoryRef>
+
+    <!-- Bundled Nano Banana 3 Studio Wallpapers (0 MB runtime RAM, crisp high-res JPEG) -->
+    <DirectoryRef Id="WALLPAPERSFOLDER">
+      <Component Id="NanoBananaWallpapers" Guid="5C2E9A11-4F8B-4A6D-9B73-2E0C4D8A1104" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\AetherInterface\Install" Name="WallpapersNB3" Type="integer" Value="1" KeyPath="yes" />
+        <File Id="WpNb01" Source="assets\wallpapers\nb_01_obsidian_cobalt.jpg" Name="nb_01_obsidian_cobalt.jpg" />
+        <File Id="WpNb02" Source="assets\wallpapers\nb_02_vision_sapphire.jpg" Name="nb_02_vision_sapphire.jpg" />
+        <File Id="WpNb03" Source="assets\wallpapers\nb_03_obsidian_amethyst.jpg" Name="nb_03_obsidian_amethyst.jpg" />
+        <File Id="WpNb04" Source="assets\wallpapers\nb_04_solar_titanium.jpg" Name="nb_04_solar_titanium.jpg" />
+        <File Id="WpNb05" Source="assets\wallpapers\nb_05_sequoia_emerald.jpg" Name="nb_05_sequoia_emerald.jpg" />
+        <File Id="WpNb06" Source="assets\wallpapers\nb_06_twilight_sakura.jpg" Name="nb_06_twilight_sakura.jpg" />
+        <File Id="WpNb07" Source="assets\wallpapers\nb_07_crimson_ember.jpg" Name="nb_07_crimson_ember.jpg" />
+        <File Id="WpNb08" Source="assets\wallpapers\nb_08_arctic_titanium.jpg" Name="nb_08_arctic_titanium.jpg" />
+        <RemoveFolder Id="RemoveWallpapersFolder" On="uninstall" />
       </Component>
     </DirectoryRef>
 
@@ -95,6 +113,7 @@
 
     <Feature Id="ProductFeature" Title="Aether Interface Pro" Level="1">
       <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="NanoBananaWallpapers" />
       <ComponentRef Id="StartMenuShortcuts" />
       <ComponentRef Id="DesktopShortcut" />
     </Feature>

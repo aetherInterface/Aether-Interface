@@ -1,6 +1,6 @@
 [package]
 name = "aether-interface"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 description = "Ultra-lightweight native Windows 10/11 desktop shell with Fluid Dock, Dynamic Island, and Desktop Widgets"
 

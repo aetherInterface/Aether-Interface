@@ -3,20 +3,29 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT_CENTER;
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TrackPopupMenu, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_BOTTOM, IDC_ARROW, MA_NOACTIVATE,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, TrackPopupMenu, UpdateLayeredWindow,
+    WindowFromPoint, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, GA_ROOT, HWND_BOTTOM, IDC_ARROW,
+    MA_NOACTIVATE, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    ULW_ALPHA, WINDOWPOS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_RBUTTONUP, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, IconTint};
@@ -33,6 +42,7 @@ use crate::shell::{
 };
 
 const DESKTOP_ICON_CLASS: &str = "AetherDesktopIconWnd";
+const MARQUEE_CLASS: &str = "AetherDesktopMarqueeWnd";
 const ICON_WIN_W_DIP: f32 = 90.0;
 const ICON_WIN_H_DIP: f32 = 106.0;
 const WIDGET_SHADOW_PAD_DIP: f32 = 12.0;
@@ -76,10 +86,22 @@ struct SingleDesktopIcon {
 
 pub struct DesktopIconManager {
     class_registered: bool,
+    marquee_class_registered: bool,
+    marquee_hwnd: Option<HWND>,
+    marquee_start: Option<POINT>,
+    marquee_active: bool,
+    marquee_last_rect: [i32; 4],
+    marquee_base_sel: HashSet<String>,
+    prev_lbutton_down: bool,
+    prev_esc_down: bool,
+    prev_del_down: bool,
+    last_fg_hwnd: isize,
+    last_cursor_xy: (i32, i32),
     icons: HashMap<String, SingleDesktopIcon>,
     order: Vec<String>,
     hwnd_to_id: HashMap<isize, String>,
-    selected_id: Option<String>,
+    selected_ids: HashSet<String>,
+    group_drag_origins: HashMap<String, (i32, i32)>,
     last_scan: Instant,
     last_trash_has_items: bool,
     last_tint: IconTint,
@@ -91,10 +113,22 @@ impl DesktopIconManager {
     pub fn new() -> Self {
         Self {
             class_registered: false,
+            marquee_class_registered: false,
+            marquee_hwnd: None,
+            marquee_start: None,
+            marquee_active: false,
+            marquee_last_rect: [0; 4],
+            marquee_base_sel: HashSet::new(),
+            prev_lbutton_down: false,
+            prev_esc_down: false,
+            prev_del_down: false,
+            last_fg_hwnd: 0,
+            last_cursor_xy: (i32::MIN, i32::MIN),
             icons: HashMap::new(),
             order: Vec::new(),
             hwnd_to_id: HashMap::new(),
-            selected_id: None,
+            selected_ids: HashSet::new(),
+            group_drag_origins: HashMap::new(),
             last_scan: Instant::now() - Duration::from_secs(10),
             last_trash_has_items: false,
             last_tint: IconTint::Original,
@@ -103,8 +137,88 @@ impl DesktopIconManager {
         }
     }
 
+    pub fn is_animating(&self) -> bool {
+        self.marquee_active || self.icons.values().any(|ic| ic.dragging)
+    }
+
     pub fn active_count(&self) -> usize {
         self.icons.len()
+    }
+
+    pub fn clear_selection(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let prev: Vec<String> = self.selected_ids.drain().collect();
+        for id in prev {
+            if let Some(ic) = self.icons.get_mut(&id) {
+                ic.dirty = true;
+            }
+        }
+    }
+
+    fn set_selected_set(&mut self, next: HashSet<String>) {
+        if next == self.selected_ids {
+            return;
+        }
+        for id in self.selected_ids.symmetric_difference(&next) {
+            if let Some(ic) = self.icons.get_mut(id) {
+                ic.dirty = true;
+            }
+        }
+        self.selected_ids = next;
+    }
+
+    fn hide_marquee(&mut self) {
+        self.marquee_start = None;
+        self.marquee_active = false;
+        self.marquee_last_rect = [0; 4];
+        self.marquee_base_sel.clear();
+        if let Some(h) = self.marquee_hwnd {
+            unsafe {
+                let _ = ShowWindow(h, SW_HIDE);
+            }
+        }
+    }
+
+    fn ensure_marquee_window(&mut self) -> Option<HWND> {
+        if let Some(h) = self.marquee_hwnd {
+            return Some(h);
+        }
+        unsafe {
+            let hinst = GetModuleHandleW(None).ok()?;
+            let cls = wide(MARQUEE_CLASS);
+            if !self.marquee_class_registered {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_HREDRAW | CS_VREDRAW,
+                    lpfnWndProc: Some(marquee_wnd_proc),
+                    hInstance: hinst.into(),
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    lpszClassName: PCWSTR(cls.as_ptr()),
+                    ..Default::default()
+                };
+                RegisterClassExW(&wc);
+                self.marquee_class_registered = true;
+            }
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(cls.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                16,
+                16,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .ok()?;
+            self.marquee_hwnd = Some(hwnd);
+            Some(hwnd)
+        }
     }
 
     fn ensure_class(&mut self) {
@@ -130,6 +244,12 @@ impl DesktopIconManager {
     }
 
     pub fn destroy_all(&mut self) {
+        self.hide_marquee();
+        if let Some(mh) = self.marquee_hwnd.take() {
+            unsafe {
+                let _ = DestroyWindow(mh);
+            }
+        }
         for (_, ic) in self.icons.drain() {
             unsafe {
                 let _ = DestroyWindow(ic.hwnd);
@@ -137,7 +257,8 @@ impl DesktopIconManager {
         }
         self.order.clear();
         self.hwnd_to_id.clear();
-        self.selected_id = None;
+        self.selected_ids.clear();
+        self.group_drag_origins.clear();
     }
 
     pub fn reanchor_all(&self) {
@@ -303,39 +424,153 @@ impl DesktopIconManager {
 
     pub fn tick_and_render(&mut self, gfx: &mut GfxContext, cfg: &mut AppConfig) {
         if cfg.hide_desktop_icons || !cfg.macos_desktop_icons {
+            if self.marquee_active {
+                self.hide_marquee();
+            }
             return;
         }
         let now = Instant::now();
         let any_dragging = self.icons.values().any(|ic| ic.dragging);
-        if !any_dragging && now.duration_since(self.last_scan) >= Duration::from_secs(3) {
+        if !any_dragging && !self.marquee_active && now.duration_since(self.last_scan) >= Duration::from_secs(3) {
             self.sync_with_config(gfx, cfg);
         }
 
-        // Lightweight hover check so macOS hover frosted backdrop lights up crisply!
         let mut cursor = POINT::default();
-        unsafe {
+        let (lbtn_down, ctrl_down, esc_down, del_down, fg_hwnd) = unsafe {
             let _ = GetCursorPos(&mut cursor);
+            (
+                (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_DELETE.0 as i32) as u16 & 0x8000) != 0,
+                GetForegroundWindow(),
+            )
+        };
+
+        // 1. Auto-deselect when switching focus to any normal app window or pressing Escape!
+        let fg_raw = fg_hwnd.0 as isize;
+        if fg_raw != self.last_fg_hwnd {
+            self.last_fg_hwnd = fg_raw;
+            if !any_dragging && !self.marquee_active && !self.selected_ids.is_empty() && !is_desktop_hwnd(fg_hwnd) {
+                self.clear_selection();
+            }
         }
-        for ic in self.icons.values_mut() {
-            let inside = !ic.dragging
-                && cursor.x >= ic.x_px
-                && cursor.x <= ic.x_px + ic.w_px
-                && cursor.y >= ic.y_px
-                && cursor.y <= ic.y_px + ic.h_px;
-            if inside != ic.hovered {
-                ic.hovered = inside;
-                ic.dirty = true;
+        if esc_down && !self.prev_esc_down && !self.selected_ids.is_empty() {
+            self.clear_selection();
+        }
+        self.prev_esc_down = esc_down;
+
+        // 2. Delete key moves selected desktop shortcuts/folders to Recycle Bin
+        if del_down && !self.prev_del_down && !self.selected_ids.is_empty() && is_desktop_hwnd(fg_hwnd) {
+            let targets: Vec<String> = self
+                .selected_ids
+                .iter()
+                .filter_map(|id| self.icons.get(id))
+                .filter(|ic| ic.info.is_user_deletable && !ic.info.is_trash)
+                .map(|ic| ic.info.file_path.clone())
+                .collect();
+            if !targets.is_empty() {
+                for p in targets {
+                    let _ = delete_path_to_recycle_bin(&p);
+                }
+                self.clear_selection();
+                self.sync_with_config(gfx, cfg);
+            }
+        }
+        self.prev_del_down = del_down;
+
+        // 3. Global Left-Click & Rubber-Band Marquee Selection on Empty Desktop!
+        let just_pressed = lbtn_down && !self.prev_lbutton_down;
+        if just_pressed && !any_dragging {
+            let hit = unsafe { WindowFromPoint(cursor) };
+            let is_our_icon = self.hwnd_to_id.contains_key(&(hit.0 as isize));
+            if !is_our_icon {
+                if is_desktop_hwnd(hit) {
+                    if !ctrl_down {
+                        self.clear_selection();
+                    }
+                    self.marquee_start = Some(cursor);
+                    self.marquee_base_sel = if ctrl_down {
+                        self.selected_ids.clone()
+                    } else {
+                        HashSet::new()
+                    };
+                } else {
+                    // Clicked an app, widget, dock, or island -> immediately clear desktop selection!
+                    self.clear_selection();
+                    self.hide_marquee();
+                }
             }
         }
 
-        let sel_id = self.selected_id.clone();
+        if lbtn_down {
+            if let Some(start) = self.marquee_start {
+                let left = start.x.min(cursor.x);
+                let top = start.y.min(cursor.y);
+                let right = start.x.max(cursor.x);
+                let bottom = start.y.max(cursor.y);
+                if (right - left) >= 5 || (bottom - top) >= 5 {
+                    self.marquee_active = true;
+                    let mr = [left, top, right, bottom];
+                    if mr != self.marquee_last_rect {
+                        self.marquee_last_rect = mr;
+                        if let Some(mh) = self.ensure_marquee_window() {
+                            render_marquee_overlay(mh, mr, cfg.accent_rgb());
+                        }
+                        let mut next_sel = self.marquee_base_sel.clone();
+                        for (id, ic) in &self.icons {
+                            let ir = [ic.x_px + 6, ic.y_px + 4, ic.x_px + ic.w_px - 6, ic.y_px + ic.h_px - 4];
+                            if rects_overlap(mr, ir) {
+                                next_sel.insert(id.clone());
+                            }
+                        }
+                        self.set_selected_set(next_sel);
+                    }
+                }
+            }
+        } else if self.marquee_start.is_some() || self.marquee_active {
+            self.hide_marquee();
+        }
+        self.prev_lbutton_down = lbtn_down;
+
+        // 4. Lightweight hover highlight (runs ONLY when mouse actually moves -> 0.00 ms when idle!)
+        let cur_xy = (cursor.x, cursor.y);
+        if cur_xy != self.last_cursor_xy || self.marquee_active {
+            self.last_cursor_xy = cur_xy;
+            // Quick AABB pre-filter before calling Win32 WindowFromPoint (avoids tree-walk when cursor isn't near any icon!)
+            let near_any = self.icons.values().any(|ic| {
+                cursor.x >= ic.x_px
+                    && cursor.x <= ic.x_px + ic.w_px
+                    && cursor.y >= ic.y_px
+                    && cursor.y <= ic.y_px + ic.h_px
+            });
+            let hit_raw = if near_any && !self.marquee_active {
+                unsafe { WindowFromPoint(cursor).0 as isize }
+            } else {
+                0
+            };
+            for ic in self.icons.values_mut() {
+                let inside = !ic.dragging
+                    && !self.marquee_active
+                    && hit_raw == (ic.hwnd.0 as isize)
+                    && cursor.x >= ic.x_px
+                    && cursor.x <= ic.x_px + ic.w_px
+                    && cursor.y >= ic.y_px
+                    && cursor.y <= ic.y_px + ic.h_px;
+                if inside != ic.hovered {
+                    ic.hovered = inside;
+                    ic.dirty = true;
+                }
+            }
+        }
+
         let accent = cfg.accent_rgb();
-        for ic in self.icons.values_mut() {
+        for (id, ic) in self.icons.iter_mut() {
             if !ic.dirty {
                 continue;
             }
             ic.dirty = false;
-            let selected = sel_id.as_deref() == Some(ic.info.id.as_str());
+            let selected = self.selected_ids.contains(id);
             render_single_icon(gfx, ic, selected, accent);
         }
     }
@@ -354,19 +589,29 @@ impl DesktopIconManager {
         match msg {
             WM_MOUSEACTIVATE => return Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_LBUTTONDOWN => {
-                // Select this icon and clear selection on previous icon
-                if self.selected_id.as_deref() != Some(id.as_str()) {
-                    if let Some(prev) = self.selected_id.take() {
-                        if let Some(pic) = self.icons.get_mut(&prev) {
-                            pic.dirty = true;
-                        }
+                self.hide_marquee();
+                let ctrl_down = unsafe { (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 };
+                if ctrl_down {
+                    let mut next = self.selected_ids.clone();
+                    if !next.remove(&id) {
+                        next.insert(id.clone());
                     }
-                    self.selected_id = Some(id.clone());
+                    self.set_selected_set(next);
+                } else if !self.selected_ids.contains(&id) {
+                    let mut next = HashSet::new();
+                    next.insert(id.clone());
+                    self.set_selected_set(next);
                 }
                 let mut pt = POINT::default();
                 unsafe {
                     let _ = GetCursorPos(&mut pt);
                     SetCapture(hwnd);
+                }
+                self.group_drag_origins.clear();
+                for sid in &self.selected_ids {
+                    if let Some(sic) = self.icons.get(sid) {
+                        self.group_drag_origins.insert(sid.clone(), (sic.x_px, sic.y_px));
+                    }
                 }
                 if let Some(ic) = self.icons.get_mut(&id) {
                     ic.dragging = true;
@@ -387,19 +632,20 @@ impl DesktopIconManager {
                     unsafe {
                         let _ = GetCursorPos(&mut pt);
                     }
-                    let (nx, ny, w_px, h_px, dpi) = {
+                    let (nx, ny, dx, dy, w_px, h_px, dpi) = {
                         let ic = &self.icons[&id];
                         let mon = get_primary_monitor_rect();
                         let x = (pt.x - ic.drag_offset_x)
                             .clamp(mon.left + 8, (mon.right - ic.w_px - 8).max(mon.left + 8));
                         let y = (pt.y - ic.drag_offset_y)
                             .clamp(mon.top + 40, (mon.bottom - ic.h_px - 16).max(mon.top + 40));
-                        (x, y, ic.w_px, ic.h_px, ic.dpi_scale)
+                        (x, y, x - ic.drag_origin_x, y - ic.drag_origin_y, ic.w_px, ic.h_px, ic.dpi_scale)
                     };
                     let exclusions = widget_exclusion_rects(cfg, dpi);
                     let blocked = rect_overlaps_any([nx, ny, nx + w_px, ny + h_px], &exclusions);
+                    let moved_now = dx.abs() > 4 || dy.abs() > 4;
                     if let Some(ic) = self.icons.get_mut(&id) {
-                        if (nx - ic.drag_origin_x).abs() > 4 || (ny - ic.drag_origin_y).abs() > 4 {
+                        if moved_now {
                             ic.drag_moved = true;
                         }
                         if ic.blocked_by_widget != blocked {
@@ -407,6 +653,28 @@ impl DesktopIconManager {
                             ic.dirty = true;
                         }
                         move_icon_window(ic, nx, ny);
+                    }
+                    // Move any other multi-selected icons smoothly along with the dragged icon!
+                    if moved_now && self.selected_ids.len() > 1 {
+                        let mon = get_primary_monitor_rect();
+                        let others: Vec<(String, i32, i32)> = self
+                            .group_drag_origins
+                            .iter()
+                            .filter(|(oid, _)| oid.as_str() != id.as_str())
+                            .map(|(oid, &(ox, oy))| (oid.clone(), ox + dx, oy + dy))
+                            .collect();
+                        for (oid, ox, oy) in others {
+                            if let Some(oic) = self.icons.get_mut(&oid) {
+                                let cx = ox.clamp(mon.left + 8, (mon.right - oic.w_px - 8).max(mon.left + 8));
+                                let cy = oy.clamp(mon.top + 40, (mon.bottom - oic.h_px - 16).max(mon.top + 40));
+                                let ob = rect_overlaps_any([cx, cy, cx + oic.w_px, cy + oic.h_px], &exclusions);
+                                if oic.blocked_by_widget != ob {
+                                    oic.blocked_by_widget = ob;
+                                    oic.dirty = true;
+                                }
+                                move_icon_window(oic, cx, cy);
+                            }
+                        }
                     }
                 }
                 return Some(LRESULT(0));
@@ -426,23 +694,39 @@ impl DesktopIconManager {
                     ic.dirty = true;
                     (moved, was_blocked, cur)
                 });
-                if let Some((moved, was_blocked, (cx, cy, w_px, h_px, dpi))) = drag_info {
+                if let Some((moved, mut was_blocked, (_, _, w_px, h_px, dpi))) = drag_info {
                     if moved {
                         let mon = get_primary_monitor_rect();
                         let exclusions = widget_exclusion_rects(cfg, dpi);
                         let grid = build_macos_grid_cells(mon, w_px, h_px, dpi);
-                        let occupied: Vec<[i32; 4]> = self
+                        let moving_ids: Vec<String> = if self.selected_ids.len() > 1 && self.selected_ids.contains(&id) {
+                            self.selected_ids.iter().cloned().collect()
+                        } else {
+                            vec![id.clone()]
+                        };
+                        let moving_set: HashSet<&str> = moving_ids.iter().map(|s| s.as_str()).collect();
+                        let mut occupied: Vec<[i32; 4]> = self
                             .icons
                             .iter()
-                            .filter(|(oid, _)| oid.as_str() != id.as_str())
+                            .filter(|(oid, _)| !moving_set.contains(oid.as_str()))
                             .map(|(_, o)| [o.x_px, o.y_px, o.x_px + o.w_px, o.y_px + o.h_px])
                             .collect();
-                        let (fx, fy) =
-                            find_nearest_free_cell(cx, cy, w_px, h_px, &grid, &exclusions, &occupied);
-                        if let Some(ic) = self.icons.get_mut(&id) {
-                            move_icon_window(ic, fx, fy);
+                        for mid in moving_ids {
+                            if let Some((mx, my, mw, mh, mb)) = self.icons.get_mut(&mid).map(|ic| {
+                                let b = ic.blocked_by_widget;
+                                ic.blocked_by_widget = false;
+                                ic.dirty = true;
+                                (ic.x_px, ic.y_px, ic.w_px, ic.h_px, b)
+                            }) {
+                                was_blocked = was_blocked || mb;
+                                let (fx, fy) = find_nearest_free_cell(mx, my, mw, mh, &grid, &exclusions, &occupied);
+                                occupied.push([fx, fy, fx + mw, fy + mh]);
+                                if let Some(ic) = self.icons.get_mut(&mid) {
+                                    move_icon_window(ic, fx, fy);
+                                }
+                                cfg.desktop_icon_positions.insert(mid, [fx, fy]);
+                            }
                         }
-                        cfg.desktop_icon_positions.insert(id.clone(), [fx, fy]);
                         cfg.save();
                         if was_blocked {
                             actions.push(AppAction::ShowIslandToast(
@@ -453,14 +737,20 @@ impl DesktopIconManager {
                         }
                     }
                 }
+                self.group_drag_origins.clear();
                 return Some(LRESULT(0));
             }
             WM_LBUTTONDBLCLK => {
-                if let Some(ic) = self.icons.get(&id) {
-                    if ic.info.is_trash {
+                // Launch the clicked shortcut AND immediately clear selection so it never stays stuck highlighted!
+                let launch = self.icons.get(&id).map(|ic| {
+                    (ic.info.is_trash, ic.info.launch_path.clone(), ic.info.launch_args.clone())
+                });
+                self.clear_selection();
+                if let Some((is_trash, lp, args)) = launch {
+                    if is_trash {
                         actions.push(AppAction::OpenTrash);
                     } else {
-                        launch_path(&ic.info.launch_path, &ic.info.launch_args);
+                        launch_path(&lp, &args);
                     }
                 }
                 return Some(LRESULT(0));
@@ -527,6 +817,7 @@ impl DesktopIconManager {
 
             match cmd.0 {
                 1 => {
+                    self.clear_selection();
                     if info.is_trash {
                         actions.push(AppAction::OpenTrash);
                     } else {
@@ -982,6 +1273,175 @@ pub fn find_nearest_free_cell(
         }
     }
     best.map(|(_, pos)| pos).unwrap_or((desired_x, desired_y))
+}
+
+/// Returns true if `hwnd` belongs to the Windows desktop wallpaper shell (`Progman`, `WorkerW`, `SHELLDLL_DefView`, `SysListView32`).
+fn is_desktop_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return true;
+    }
+    let check_cls = |h: HWND| -> bool {
+        if h.0.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut buf) };
+        if n <= 0 {
+            return false;
+        }
+        let cls = String::from_utf16_lossy(&buf[..n as usize]);
+        matches!(cls.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32")
+    };
+    if check_cls(hwnd) {
+        return true;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    check_cls(root)
+}
+
+/// Renders an authentic macOS Sequoia translucent glass rubber-band selection box (`UpdateLayeredWindow`, 0 MB idle!).
+fn render_marquee_overlay(hwnd: HWND, r: [i32; 4], accent: [u8; 3]) {
+    let w = (r[2] - r[0]).clamp(4, 3840);
+    let h = (r[3] - r[1]).clamp(4, 2160);
+    let [ar, ag, ab] = accent;
+
+    // Brightened crisp border tint + translucent glass interior fill
+    let br = ((ar as u16 + 75).min(255)) as f32;
+    let bg = ((ag as u16 + 75).min(255)) as f32;
+    let bb = ((ab as u16 + 75).min(255)) as f32;
+    let fr = ar as f32;
+    let fg = ag as f32;
+    let fb = ab as f32;
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        if let Ok(hbmp) = hbmp {
+            if !bits_ptr.is_null() {
+                let old = SelectObject(mem_dc, hbmp);
+                let px = std::slice::from_raw_parts_mut(bits_ptr as *mut u8, (w * h * 4) as usize);
+
+                let rad = 6.0f32.min((w as f32) * 0.45).min((h as f32) * 0.45);
+                let hw = w as f32 * 0.5;
+                let hh = h as f32 * 0.5;
+                let inner_hx = (hw - rad).max(0.0);
+                let inner_hy = (hh - rad).max(0.0);
+
+                // Pre-pack interior premultiplied BGRA for ultra-fast scanline fill (< 0.05 ms!)
+                let fill_a = 0.21f32;
+                let p_fb = (fb * fill_a) as u8;
+                let p_fg = (fg * fill_a) as u8;
+                let p_fr = (fr * fill_a) as u8;
+                let p_fa = (255.0 * fill_a) as u8;
+
+                let margin = (rad.ceil() as i32 + 2).min(w / 2).min(h / 2);
+
+                for y in 0..h {
+                    let row = (y * w * 4) as usize;
+                    let interior_y = y >= margin && y < h - margin;
+                    let py = (y as f32 + 0.5) - hh;
+                    for x in 0..w {
+                        let i = row + (x as usize) * 4;
+                        if interior_y && x >= margin && x < w - margin {
+                            px[i] = p_fb;
+                            px[i + 1] = p_fg;
+                            px[i + 2] = p_fr;
+                            px[i + 3] = p_fa;
+                            continue;
+                        }
+                        let qx = ((x as f32 + 0.5) - hw).abs() - inner_hx;
+                        let qy = py.abs() - inner_hy;
+                        let d = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - rad;
+                        if d >= 0.8 {
+                            continue;
+                        }
+                        let cov = (0.8 - d).clamp(0.0, 1.0);
+                        let is_border = d > -1.55;
+                        let (cr, cg, cb, ca) = if is_border {
+                            let bt = ((d + 1.55) / 1.55).clamp(0.0, 1.0);
+                            let a = (fill_a + (0.88 - fill_a) * bt) * cov;
+                            (
+                                fr + (br - fr) * bt,
+                                fg + (bg - fg) * bt,
+                                fb + (bb - fb) * bt,
+                                a,
+                            )
+                        } else {
+                            (fr, fg, fb, fill_a * cov)
+                        };
+                        px[i] = (cb * ca).clamp(0.0, 255.0) as u8;
+                        px[i + 1] = (cg * ca).clamp(0.0, 255.0) as u8;
+                        px[i + 2] = (cr * ca).clamp(0.0, 255.0) as u8;
+                        px[i + 3] = (255.0 * ca).clamp(0.0, 255.0) as u8;
+                    }
+                }
+
+                let dst_pt = POINT { x: r[0], y: r[1] };
+                let sz = SIZE { cx: w, cy: h };
+                let src_pt = POINT { x: 0, y: 0 };
+                let blend = BLENDFUNCTION {
+                    BlendOp: AC_SRC_OVER as u8,
+                    BlendFlags: 0,
+                    SourceConstantAlpha: 255,
+                    AlphaFormat: AC_SRC_ALPHA as u8,
+                };
+                let _ = UpdateLayeredWindow(
+                    hwnd,
+                    screen_dc,
+                    Some(&dst_pt),
+                    Some(&sz),
+                    mem_dc,
+                    Some(&src_pt),
+                    windows::Win32::Foundation::COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                );
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    r[0],
+                    r[1],
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                SelectObject(mem_dc, old);
+            }
+            let _ = DeleteObject(hbmp);
+        }
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+    }
+}
+
+unsafe extern "system" fn marquee_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
+        let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+        if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
+            wp.hwndInsertAfter = HWND_BOTTOM;
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn desktop_icon_wnd_proc(

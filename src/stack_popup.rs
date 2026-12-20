@@ -16,9 +16,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{tr, AppConfig, IconTint};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_soft_shadow, draw_text_center, draw_text_left,
-    draw_text_right, extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush,
-    weight_bold, weight_medium, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_shadow,
+    draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
+    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
+    weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::shell::{
     get_dpi_scale, get_primary_monitor_rect, launch_path, list_recent_in_dir, open_file_location,
@@ -255,9 +256,7 @@ impl DownloadsStackPopup {
         ) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
-        if let Some(bd) = solid_brush(&d2d, rgba(255, 255, 255, 0.20)) {
-            unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
-        }
+        draw_liquid_glass_rim(&d2d, card, 18.0, 0.36, 0.14, 0.22, 1.05);
 
         // 3-Tab macOS Folder Stack Segmented Bar (Downloads | Desktop | Documents)
         let lang = cfg.language;

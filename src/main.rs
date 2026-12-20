@@ -6,6 +6,7 @@ mod desktop_icons;
 mod dock;
 mod gfx;
 mod island;
+mod macos_cursor;
 mod media_audio;
 mod net_data;
 mod settings;
@@ -488,6 +489,24 @@ fn process_actions_inner(app: &mut AppState) {
                 app.cfg.show_island = !app.cfg.show_island;
                 app.cfg.save();
                 app.island.set_visible(app.cfg.show_island);
+                app.settings.dirty = true;
+            }
+            AppAction::ToggleMacosCursor => {
+                app.cfg.macos_cursor = !app.cfg.macos_cursor;
+                app.cfg.save();
+                if app.cfg.macos_cursor {
+                    macos_cursor::apply_macos_cursors();
+                    app.island.show_toast(
+                        tr(app.cfg.language, "Cursor macOS activado (0% CPU)", "macOS Cursor enabled (0% CPU)").into(),
+                        [48, 209, 88],
+                    );
+                } else {
+                    macos_cursor::restore_windows_cursors();
+                    app.island.show_toast(
+                        tr(app.cfg.language, "Cursor de Windows restaurado", "Windows cursor restored").into(),
+                        [142, 142, 147],
+                    );
+                }
                 app.settings.dirty = true;
             }
             AppAction::ToggleDock => {
@@ -990,6 +1009,7 @@ fn is_any_animating() -> bool {
                         || a.spotlight.is_animating()
                         || a.downloads_stack.is_animating()
                         || a.color_picker.is_animating()
+                        || a.desktop_icons.is_animating()
                 })
             })
             .unwrap_or(false)
@@ -1325,6 +1345,9 @@ fn main() {
     }
     if cfg.start_with_windows {
         set_start_with_windows(true);
+    }
+    if cfg.macos_cursor && !benchmark_mode {
+        macos_cursor::apply_macos_cursors();
     }
 
     let net = Arc::new(Mutex::new(SharedNetState {

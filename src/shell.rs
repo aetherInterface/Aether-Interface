@@ -342,6 +342,7 @@ pub fn set_desktop_icons_visible(visible: bool) {
 pub fn restore_all_windows_ui() {
     restore_windows_taskbar();
     set_desktop_icons_visible(true);
+    crate::macos_cursor::restore_windows_cursors();
     RecoveryState::clear();
 }
 

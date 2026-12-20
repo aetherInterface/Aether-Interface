@@ -19,8 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{tr, AppConfig, IconTint};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_soft_glow_ellipse, draw_soft_shadow,
-    draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
+    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse,
+    draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
     linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
     weight_semibold, wide, DCompSurface, GfxContext,
 };
@@ -847,12 +847,9 @@ impl SpotlightWindow {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
         let [ar, ag, ab] = cfg.accent_rgb();
-        draw_soft_glow_ellipse(&d2d, card.right - 90.0, card.top + 32.0, 140.0, 52.0, ar, ag, ab, 0.14);
-
-        if let Some(bd) = solid_brush(&d2d, rgba(255, 255, 255, 0.18)) {
-            unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
-        }
-        if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.28)) {
+        draw_soft_glow_ellipse(&d2d, card.right - 90.0, card.top + 32.0, 140.0, 52.0, ar, ag, ab, 0.16);
+        draw_liquid_glass_rim(&d2d, card, 20.0, 0.36, 0.14, 0.22, 1.05);
+        if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.34)) {
             unsafe {
                 d2d.DrawLine(
                     D2D_POINT_2F { x: card.left + 22.0, y: card.top + 1.0 },

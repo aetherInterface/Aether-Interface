@@ -25,9 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{tr, AppConfig, CustomPin, DockMaterial, IconTint};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_polygon_filled, draw_soft_glow_ellipse,
-    draw_soft_shadow, draw_text_center, extract_app_icon_bitmap, linear_gradient_brush, rgba,
-    solid_brush, weight_bold, weight_medium, wide, DCompSurface, GfxContext,
+    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_polygon_filled,
+    draw_soft_glow_ellipse, draw_soft_shadow, draw_text_center, extract_app_icon_bitmap,
+    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, wide, DCompSurface,
+    GfxContext,
 };
 use crate::shared::AppAction;
 use crate::shell::{
@@ -854,8 +855,9 @@ impl DockWindow {
                 );
             }
 
-            // Outer dark crisp hairline + inner translucent glass rim + top catch-light
-            if let Some(dark_bd) = solid_brush(&d2d, rgba(0, 0, 0, 0.42)) {
+            // Outer dark crisp hairline + true 3-stop Liquid Glass optical bezel + top catch-light
+            let _ = bd_col;
+            if let Some(dark_bd) = solid_brush(&d2d, rgba(0, 0, 0, 0.46)) {
                 let drr = D2D1_ROUNDED_RECT {
                     rect: D2D_RECT_F {
                         left: pill_left - 0.5,
@@ -868,22 +870,36 @@ impl DockWindow {
                 };
                 unsafe { d2d.DrawRoundedRectangle(&drr, &dark_bd, 1.0, None); }
             }
-            if let Some(border) = solid_brush(&d2d, bd_col) {
-                let brr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: pill_left + 0.5,
-                        top: pill_top + 0.5,
-                        right: pill_right - 0.5,
-                        bottom: pill_bottom - 0.5,
-                    },
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                unsafe {
-                    d2d.DrawRoundedRectangle(&brr, &border, 1.0, None);
+            let (rt, rm, rb) = match cfg.dock_material {
+                DockMaterial::FrostLight => (0.96, 0.72, 0.84),
+                DockMaterial::Obsidian => (0.28, 0.11, 0.18),
+                DockMaterial::LiquidGlass => (0.44, 0.18, 0.28),
+            };
+            draw_liquid_glass_rim(&d2d, self.pill_rect, radius, rt, rm, rb, 1.1);
+            // Subtle bottom internal accent reflection bounce along dock shelf
+            if cfg.dock_material != DockMaterial::FrostLight {
+                if let Some(bounce) = linear_gradient_brush(
+                    &d2d,
+                    D2D_POINT_2F { x: pill_left + 16.0, y: pill_bottom - 1.5 },
+                    D2D_POINT_2F { x: pill_right - 16.0, y: pill_bottom - 1.5 },
+                    rgba(wr, wg, wb, 0.04),
+                    rgba(wr, wg, wb, 0.22),
+                ) {
+                    let inset = (radius * 0.9).max(18.0);
+                    if pill_w > inset * 2.0 + 16.0 {
+                        unsafe {
+                            d2d.DrawLine(
+                                D2D_POINT_2F { x: pill_left + inset, y: pill_bottom - 1.2 },
+                                D2D_POINT_2F { x: pill_right - inset, y: pill_bottom - 1.2 },
+                                &bounce,
+                                1.0,
+                                None,
+                            );
+                        }
+                    }
                 }
             }
-            if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.36)) {
+            if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.42)) {
                 let inset = (radius * 0.85).max(16.0);
                 if pill_w > inset * 2.0 + 12.0 {
                     unsafe {
@@ -891,29 +907,40 @@ impl DockWindow {
                             D2D_POINT_2F { x: pill_left + inset, y: pill_top + 1.0 },
                             D2D_POINT_2F { x: pill_right - inset, y: pill_top + 1.0 },
                             &hl,
-                            0.9,
+                            0.95,
                             None,
                         );
                     }
                 }
             }
 
-            // 2. Render Dock Icons & Separators
+            // 2. Render Dock Icons & Vertical-Gradient Glass Separators
             let mut x = pill_left + PILL_PAD_X;
             let icon_baseline = pill_bottom - PILL_PAD_Y;
 
             let is_light_dock = cfg.dock_material == DockMaterial::FrostLight;
             let draw_sep = |sx: f32| {
-                let sc = if is_light_dock {
-                    rgba(20, 24, 36, 0.22)
+                let (sc_outer, sc_core) = if is_light_dock {
+                    (rgba(20, 24, 36, 0.10), rgba(20, 24, 36, 0.24))
                 } else {
-                    rgba(255, 255, 255, 0.22)
+                    (rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.24))
                 };
-                if let Some(sb) = solid_brush(&d2d, sc) {
+                if let Some(sb) = solid_brush(&d2d, sc_outer) {
                     unsafe {
                         d2d.DrawLine(
-                            D2D_POINT_2F { x: sx, y: pill_top + 13.0 },
-                            D2D_POINT_2F { x: sx, y: pill_bottom - 13.0 },
+                            D2D_POINT_2F { x: sx, y: pill_top + 11.0 },
+                            D2D_POINT_2F { x: sx, y: pill_bottom - 11.0 },
+                            &sb,
+                            1.0,
+                            None,
+                        );
+                    }
+                }
+                if let Some(sb) = solid_brush(&d2d, sc_core) {
+                    unsafe {
+                        d2d.DrawLine(
+                            D2D_POINT_2F { x: sx, y: pill_top + 17.0 },
+                            D2D_POINT_2F { x: sx, y: pill_bottom - 17.0 },
                             &sb,
                             1.0,
                             None,

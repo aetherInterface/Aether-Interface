@@ -398,25 +398,70 @@ pub fn draw_soft_shadow(
     offset_y: f32,
     max_alpha: f32,
 ) {
-    let steps = 3;
+    // Adaptive quadratic-falloff ambient occlusion shadow (4 silky steps for cards/pills, 2 crisp steps for small icons -> zero 240 Hz overhead!)
+    let steps = if spread >= 8.0 { 4 } else { 2 };
+    let norm = if steps == 4 { 1.75 } else { 1.18 };
     for i in (0..steps).rev() {
         let t = (i as f32 + 1.0) / (steps as f32);
         let pad = spread * t;
-        let alpha = max_alpha * (1.0 - t * 0.72) / (steps as f32 * 0.62);
+        let falloff = (1.0 - t * 0.74).powi(2);
+        let alpha = (max_alpha * falloff / norm).clamp(0.0, 0.45);
+        if alpha <= 0.003 {
+            continue;
+        }
         if let Some(brush) = solid_brush(d2d, rgba(0, 0, 0, alpha)) {
             let rr = D2D1_ROUNDED_RECT {
                 rect: D2D_RECT_F {
                     left: rect.left - pad,
-                    top: rect.top - pad * 0.4 + offset_y,
+                    top: rect.top - pad * 0.35 + offset_y,
                     right: rect.right + pad,
                     bottom: rect.bottom + pad + offset_y,
                 },
-                radiusX: radius + pad * 0.6,
-                radiusY: radius + pad * 0.6,
+                radiusX: radius + pad * 0.58,
+                radiusY: radius + pad * 0.58,
             };
             unsafe {
                 d2d.FillRoundedRectangle(&rr, &brush);
             }
+        }
+    }
+}
+
+/// Renders an authentic Apple Liquid Glass 3-stop optical specular bezel (bright top refraction, subtle sides, soft bottom bounce).
+pub fn draw_liquid_glass_rim(
+    d2d: &ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    radius: f32,
+    top_alpha: f32,
+    mid_alpha: f32,
+    bot_alpha: f32,
+    stroke_w: f32,
+) {
+    unsafe {
+        let stops = [
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, top_alpha) },
+            D2D1_GRADIENT_STOP { position: 0.38, color: rgba(255, 255, 255, mid_alpha) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, bot_alpha) },
+        ];
+        let Ok(coll) = d2d.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
+            return;
+        };
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: D2D_POINT_2F { x: rect.left, y: rect.top },
+            endPoint: D2D_POINT_2F { x: rect.left, y: rect.bottom },
+        };
+        if let Ok(brush) = d2d.CreateLinearGradientBrush(&props, None, &coll) {
+            let brr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: rect.left + 0.5,
+                    top: rect.top + 0.5,
+                    right: rect.right - 0.5,
+                    bottom: rect.bottom - 0.5,
+                },
+                radiusX: radius,
+                radiusY: radius,
+            };
+            d2d.DrawRoundedRectangle(&brr, &brush, stroke_w, None);
         }
     }
 }
@@ -601,22 +646,18 @@ pub fn draw_glass_card(
         }
     }
 
-    // Inner glass border
-    if let Some(border) = solid_brush(d2d, border_c) {
-        let brr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: rect.left + 0.5,
-                top: rect.top + 0.5,
-                right: rect.right - 0.5,
-                bottom: rect.bottom - 0.5,
-            },
-            radiusX: radius,
-            radiusY: radius,
-        };
-        unsafe {
-            d2d.DrawRoundedRectangle(&brr, &border, 1.0, None);
-        }
-    }
+    // Authentic Apple Liquid Glass 3-stop optical specular bezel (bright top refraction -> soft bottom bounce)
+    let (rim_t, rim_m, rim_b) = if style == WidgetStyle::Light && !weather_blue {
+        (0.95, 0.68, 0.78)
+    } else if weather_blue {
+        (0.46, 0.22, 0.28)
+    } else if style == WidgetStyle::Dark {
+        (0.24, 0.09, 0.14)
+    } else {
+        (0.38, 0.14, 0.22)
+    };
+    let _ = border_c;
+    draw_liquid_glass_rim(d2d, rect, radius, rim_t, rim_m, rim_b, 1.05);
 
     // Top specular glass catch-light highlight line
     if let Some(rim) = solid_brush(d2d, rim_c) {

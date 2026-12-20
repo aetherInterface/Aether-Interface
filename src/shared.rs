@@ -118,6 +118,7 @@ pub enum AppAction {
     ToggleDownloadsStack(i32),
     ToggleTaskbar,
     ToggleDesktopIcons,
+    ToggleMacosCursor,
     ToggleMacDesktopIcons,
     SyncDesktopIcons,
     ArrangeDesktopIcons,
