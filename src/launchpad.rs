@@ -6,8 +6,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
@@ -25,10 +27,11 @@ use crate::gfx::{
     extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
     weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
+use crate::icons_vec::{draw_sf_gear, draw_sf_lock, draw_sf_power, draw_sf_search, draw_sf_sparkle};
 use crate::shared::AppAction;
 use crate::shell::{
-    get_dpi_scale, get_primary_monitor_rect, index_installed_apps, launch_path, open_file_location,
-    IndexedApp,
+    get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect, index_installed_apps,
+    launch_path, open_file_location, IndexedApp,
 };
 use crate::siri::normalize_voice;
 
@@ -43,6 +46,7 @@ const PER_PAGE: usize = GRID_COLS * GRID_ROWS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchpadCat {
     All,
+    Favorites,
     Recent,
     Games,
     Tools,
@@ -83,6 +87,7 @@ pub struct LaunchpadWindow {
     cat: LaunchpadCat,
     query: String,
     page: usize,
+    kb_slot: Option<usize>,
     mouse_local: Option<(f32, f32)>,
     hits: Vec<HitItem>,
     icon_cache: HashMap<String, ID2D1Bitmap>,
@@ -142,6 +147,7 @@ impl LaunchpadWindow {
                 cat: LaunchpadCat::All,
                 query: String::new(),
                 page: 0,
+                kb_slot: None,
                 mouse_local: None,
                 hits: Vec::new(),
                 icon_cache: HashMap::new(),
@@ -188,9 +194,10 @@ impl LaunchpadWindow {
         self.query.clear();
         self.cat = LaunchpadCat::All;
         self.page = 0;
+        self.kb_slot = None;
         self.rebuild_filtered(cfg);
 
-        let mon = get_primary_monitor_rect();
+        let mon = get_cursor_monitor_rect();
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
         self.w_px = ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32;
@@ -230,12 +237,28 @@ impl LaunchpadWindow {
         self.surface = None;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
     fn rebuild_filtered(&mut self, cfg: &AppConfig) {
         let q = normalize_voice(&self.query);
         self.filtered.clear();
+        if self.cat == LaunchpadCat::Favorites {
+            for (i, app) in self.all_apps.iter().enumerate() {
+                if cfg.launchpad_favorites.iter().any(|f| f.eq_ignore_ascii_case(&app.name)) {
+                    let nl = normalize_voice(&app.name);
+                    if q.is_empty() || nl.contains(&q) {
+                        self.filtered.push(i);
+                    }
+                }
+            }
+            let max_page = self.total_pages().saturating_sub(1);
+            if self.page > max_page {
+                self.page = max_page;
+            }
+            return;
+        }
         if self.cat == LaunchpadCat::Recent {
             for rec in &cfg.recent_launchpad_apps {
                 if let Some((idx, app)) = self
@@ -260,7 +283,7 @@ impl LaunchpadWindow {
             let nl = normalize_voice(&app.name);
             let pl = app.launch_path.to_lowercase();
             let cat_ok = match self.cat {
-                LaunchpadCat::All | LaunchpadCat::Recent => true,
+                LaunchpadCat::All | LaunchpadCat::Favorites | LaunchpadCat::Recent => true,
                 LaunchpadCat::Games => {
                     nl.contains("game")
                         || nl.contains("steam")
@@ -298,6 +321,15 @@ impl LaunchpadWindow {
             if q.is_empty() || nl.contains(&q) {
                 self.filtered.push(i);
             }
+        }
+        if self.cat == LaunchpadCat::All && !cfg.launchpad_favorites.is_empty() {
+            self.filtered.sort_by_key(|&idx| {
+                let is_fav = cfg
+                    .launchpad_favorites
+                    .iter()
+                    .any(|f| f.eq_ignore_ascii_case(&self.all_apps[idx].name));
+                if is_fav { 0u8 } else { 1u8 }
+            });
         }
         let max_page = self.total_pages().saturating_sub(1);
         if self.page > max_page {
@@ -368,11 +400,11 @@ impl LaunchpadWindow {
         let light = cfg.dock_material == DockMaterial::FrostLight;
         draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, [ar, ag, ab], light);
 
-        // 2. Top Search Pill + 4-way Segmented Category Switcher
+        // 2. Top Search Pill + 5-way Segmented Category Switcher
         let search_r = D2D_RECT_F {
             left: card.left + 26.0,
             top: card.top + 22.0,
-            right: card.left + 448.0,
+            right: card.left + 382.0,
             bottom: card.top + 60.0,
         };
         if let Some(sb) = solid_brush(&d2d, rgba(255, 255, 255, 0.075)) {
@@ -381,10 +413,13 @@ impl LaunchpadWindow {
             }
         }
         draw_liquid_glass_rim(&d2d, search_r, 12.0, 0.24, 0.08, 0.12, 0.9);
-        draw_text_left(
-            gfx, &d2d, "⌕",
-            D2D_RECT_F { left: search_r.left + 13.0, top: search_r.top, right: search_r.left + 36.0, bottom: search_r.bottom },
-            17.0, weight_bold(), rgba(ar, ag, ab, 0.96),
+        draw_sf_search(
+            gfx,
+            &d2d,
+            search_r.left + 21.0,
+            (search_r.top + search_r.bottom) * 0.5,
+            15.5,
+            rgba(ar, ag, ab, 0.96),
         );
         let search_txt = if self.query.is_empty() {
             tr(lang, "Buscar aplicaciones instaladas...", "Search installed applications...").to_string()
@@ -398,9 +433,9 @@ impl LaunchpadWindow {
             if self.query.is_empty() { rgba(255, 255, 255, 0.42) } else { rgba(255, 255, 255, 0.96) },
         );
 
-        // Category segmented pill on top right (Todas · Recientes · Juegos · Sistema)
+        // Category segmented pill on top right (Todas · ★ Favs · Recientes · Juegos · Sistema)
         let seg_r = D2D_RECT_F {
-            left: card.right - 384.0,
+            left: card.right - 446.0,
             top: card.top + 22.0,
             right: card.right - 26.0,
             bottom: card.top + 60.0,
@@ -410,12 +445,13 @@ impl LaunchpadWindow {
         }
         let cats = [
             (LaunchpadCat::All, tr(lang, "Todas", "All")),
+            (LaunchpadCat::Favorites, tr(lang, "★ Favs", "★ Favs")),
             (LaunchpadCat::Recent, tr(lang, "Recientes", "Recent")),
             (LaunchpadCat::Games, tr(lang, "Juegos", "Games")),
             (LaunchpadCat::Tools, tr(lang, "Sistema", "System")),
         ];
         let active_txt = accent_contrast_fg([ar, ag, ab]);
-        let seg_w = (seg_r.right - seg_r.left - 6.0) / 4.0;
+        let seg_w = (seg_r.right - seg_r.left - 6.0) / 5.0;
         for (i, &(ct, lbl)) in cats.iter().enumerate() {
             let sr = D2D_RECT_F {
                 left: seg_r.left + 3.0 + i as f32 * seg_w,
@@ -484,14 +520,18 @@ impl LaunchpadWindow {
                     right: grid_l + (col + 1) as f32 * cell_w - 4.0,
                     bottom: grid_t + (row + 1) as f32 * cell_h - 4.0,
                 };
-                let hov = self.is_hovered(cell);
+                let hov = self.is_hovered(cell) || self.kb_slot == Some(slot);
                 if hov {
-                    if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.085)) {
+                    let is_kb = self.kb_slot == Some(slot);
+                    if let Some(hb) = solid_brush(
+                        &d2d,
+                        if is_kb { rgba(ar, ag, ab, 0.22) } else { rgba(255, 255, 255, 0.085) },
+                    ) {
                         unsafe {
                             d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cell, radiusX: 16.0, radiusY: 16.0 }, &hb);
                         }
                     }
-                    draw_liquid_glass_rim(&d2d, cell, 16.0, 0.24, 0.08, 0.12, 0.85);
+                    draw_liquid_glass_rim(&d2d, cell, 16.0, if is_kb { 0.44 } else { 0.24 }, 0.08, 0.14, 0.95);
                 }
 
                 let ico_sz = if hov { 62.0 } else { 58.0 };
@@ -509,6 +549,27 @@ impl LaunchpadWindow {
                     draw_fast_bitmap(&d2d, bmp, ico_r, 1.0);
                 } else {
                     draw_fallback_app_icon(gfx, &d2d, ico_r, ico_sz * 0.23, &app.name, rgba(ar, ag, ab, 0.92));
+                }
+                if cfg.launchpad_favorites.iter().any(|f| f.eq_ignore_ascii_case(&app.name)) {
+                    let badge_r = D2D_RECT_F {
+                        left: ico_r.right - 15.0,
+                        top: ico_r.top - 3.0,
+                        right: ico_r.right + 3.0,
+                        bottom: ico_r.top + 15.0,
+                    };
+                    if let Some(fb) = solid_brush(&d2d, rgba(20, 22, 32, 0.90)) {
+                        unsafe {
+                            d2d.FillEllipse(
+                                &D2D1_ELLIPSE {
+                                    point: D2D_POINT_2F { x: (badge_r.left + badge_r.right) * 0.5, y: (badge_r.top + badge_r.bottom) * 0.5 },
+                                    radiusX: 9.0,
+                                    radiusY: 9.0,
+                                },
+                                &fb,
+                            );
+                        }
+                    }
+                    draw_text_center(gfx, &d2d, "★", badge_r, 10.0, weight_bold(), rgba(255, 206, 64, 0.98));
                 }
 
                 let short_name: String = if app.name.chars().count() > 16 {
@@ -591,14 +652,14 @@ impl LaunchpadWindow {
             10.2, weight_normal(), rgba(255, 255, 255, 0.44),
         );
 
-        // Quick Footer Action Pills: ✦ Siri | Ajustes | Bloquear | ⏻ Energía
+        // Quick Footer Action Pills with Pure SF Symbols Vectors: Siri | Ajustes | Bloquear | Energía
         let fy1 = foot_top + 13.0;
         let fy2 = foot_top + 43.0;
         let btns: [(&str, f32, [u8; 3], HitAction); 4] = [
-            ("✦ Siri", 84.0, [176, 92, 255], HitAction::Siri),
-            (tr(lang, "Ajustes", "Settings"), 94.0, [120, 134, 160], HitAction::Settings),
-            (tr(lang, "Bloquear", "Lock"), 94.0, [ar, ag, ab], HitAction::LockPc),
-            (tr(lang, "⏻ Energía", "⏻ Power"), 102.0, [235, 68, 62], HitAction::PowerMenu),
+            ("Siri", 84.0, [176, 92, 255], HitAction::Siri),
+            (tr(lang, "Ajustes", "Settings"), 98.0, [120, 134, 160], HitAction::Settings),
+            (tr(lang, "Bloquear", "Lock"), 98.0, [ar, ag, ab], HitAction::LockPc),
+            (tr(lang, "Energía", "Power"), 102.0, [235, 68, 62], HitAction::PowerMenu),
         ];
         let mut rx = card.right - 24.0;
         for (lbl, bw, [br, bg_, bb], act) in btns.iter().rev() {
@@ -608,7 +669,25 @@ impl LaunchpadWindow {
                 unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br_r, radiusX: 9.0, radiusY: 9.0 }, &fb); }
             }
             draw_liquid_glass_rim(&d2d, br_r, 9.0, if hov { 0.34 } else { 0.18 }, 0.07, 0.12, 0.85);
-            draw_text_center(gfx, &d2d, lbl, br_r, 11.6, weight_semibold(), rgba(255, 255, 255, 0.96));
+            let bcy = (br_r.top + br_r.bottom) * 0.5;
+            let icx = br_r.left + 16.0;
+            let icol = rgba(255, 255, 255, 0.96);
+            match act {
+                HitAction::Siri => draw_sf_sparkle(gfx, &d2d, icx, bcy, 12.0, icol),
+                HitAction::Settings => draw_sf_gear(gfx, &d2d, icx, bcy, 12.5, icol),
+                HitAction::LockPc => draw_sf_lock(gfx, &d2d, icx, bcy, 12.5, icol),
+                HitAction::PowerMenu => draw_sf_power(gfx, &d2d, icx, bcy, 12.5, icol),
+                _ => {}
+            }
+            draw_text_left(
+                gfx,
+                &d2d,
+                lbl,
+                D2D_RECT_F { left: br_r.left + 27.0, top: br_r.top, right: br_r.right - 6.0, bottom: br_r.bottom },
+                11.4,
+                weight_semibold(),
+                icol,
+            );
             self.hits.push(HitItem { rect: br_r, action: act.clone() });
             rx -= bw + 8.0;
         }
@@ -634,7 +713,7 @@ impl LaunchpadWindow {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        cfg: &AppConfig,
+        cfg: &mut AppConfig,
         actions: &mut Vec<AppAction>,
     ) {
         if !self.visible {
@@ -652,6 +731,7 @@ impl LaunchpadWindow {
                 let prev = self.mouse_local;
                 self.mouse_local = Some((lx, ly));
                 if prev != self.mouse_local {
+                    self.kb_slot = None;
                     self.dirty = true;
                 }
             }
@@ -661,33 +741,83 @@ impl LaunchpadWindow {
                 if pages > 1 {
                     if delta < 0 && self.page + 1 < pages {
                         self.page += 1;
+                        self.kb_slot = None;
                         self.dirty = true;
                     } else if delta > 0 && self.page > 0 {
                         self.page -= 1;
+                        self.kb_slot = None;
                         self.dirty = true;
                     }
                 }
             }
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
+                let page_count = self
+                    .filtered
+                    .len()
+                    .saturating_sub(self.page * PER_PAGE)
+                    .min(PER_PAGE);
                 if vk == VK_ESCAPE.0 {
                     self.close();
                 } else if vk == VK_RETURN.0 {
-                    if let Some(&app_idx) = self.filtered.get(self.page * PER_PAGE) {
+                    let slot = self.kb_slot.unwrap_or(0);
+                    if let Some(&app_idx) = self.filtered.get(self.page * PER_PAGE + slot) {
                         let a = self.all_apps[app_idx].clone();
                         self.close();
                         actions.push(AppAction::RecordLaunchpadRecent(a.name.clone()));
                         launch_path(&a.launch_path, &a.args);
                     }
-                } else if vk == VK_RIGHT.0 && self.page + 1 < self.total_pages() {
-                    self.page += 1;
+                } else if vk == VK_RIGHT.0 && page_count > 0 {
+                    match self.kb_slot {
+                        None => self.kb_slot = Some(0),
+                        Some(s) if s + 1 < page_count => self.kb_slot = Some(s + 1),
+                        Some(_) if self.page + 1 < self.total_pages() => {
+                            self.page += 1;
+                            self.kb_slot = Some(0);
+                        }
+                        _ => {}
+                    }
                     self.dirty = true;
-                } else if vk == VK_LEFT.0 && self.page > 0 {
-                    self.page -= 1;
+                } else if vk == VK_LEFT.0 && page_count > 0 {
+                    match self.kb_slot {
+                        None => self.kb_slot = Some(0),
+                        Some(s) if s > 0 => self.kb_slot = Some(s - 1),
+                        Some(0) if self.page > 0 => {
+                            self.page -= 1;
+                            let prev_cnt = self
+                                .filtered
+                                .len()
+                                .saturating_sub(self.page * PER_PAGE)
+                                .min(PER_PAGE);
+                            self.kb_slot = Some(prev_cnt.saturating_sub(1));
+                        }
+                        _ => {}
+                    }
+                    self.dirty = true;
+                } else if vk == VK_DOWN.0 && page_count > 0 {
+                    let next = match self.kb_slot {
+                        None => 0,
+                        Some(s) => (s + GRID_COLS).min(page_count.saturating_sub(1)),
+                    };
+                    self.kb_slot = Some(next);
+                    self.dirty = true;
+                } else if vk == VK_UP.0 && page_count > 0 {
+                    let next = match self.kb_slot {
+                        None => 0,
+                        Some(s) => s.saturating_sub(GRID_COLS),
+                    };
+                    self.kb_slot = Some(next);
+                    self.dirty = true;
+                } else if vk == VK_TAB.0 {
+                    self.cat = cycle_launchpad_cat(self.cat);
+                    self.page = 0;
+                    self.kb_slot = None;
+                    self.rebuild_filtered(cfg);
                     self.dirty = true;
                 } else if vk == VK_BACK.0 {
                     self.query.pop();
                     self.page = 0;
+                    self.kb_slot = None;
                     self.rebuild_filtered(cfg);
                     self.dirty = true;
                 }
@@ -699,6 +829,7 @@ impl LaunchpadWindow {
                         if !c.is_control() && self.query.len() < 36 {
                             self.query.push(c);
                             self.page = 0;
+                            self.kb_slot = Some(0);
                             self.rebuild_filtered(cfg);
                             self.dirty = true;
                         }
@@ -716,8 +847,17 @@ impl LaunchpadWindow {
                 if let Some(HitAction::LaunchApp(idx)) = hit {
                     if let Some(app) = self.all_apps.get(idx).cloned() {
                         let lang = cfg.language;
+                        let is_fav = cfg.launchpad_favorites.iter().any(|f| f.eq_ignore_ascii_case(&app.name));
                         let items = vec![
                             GlassMenuItem::item(1, format!("{} {}", tr(lang, "Abrir", "Open"), app.name)),
+                            GlassMenuItem::item(
+                                4,
+                                if is_fav {
+                                    tr(lang, "★ Quitar de Favoritos", "★ Remove from Favorites")
+                                } else {
+                                    tr(lang, "☆ Fijar en Favoritos", "☆ Pin to Favorites")
+                                },
+                            ),
                             GlassMenuItem::item(2, tr(lang, "Anclar al Fluid Dock", "Pin to Fluid Dock")),
                             GlassMenuItem::separator(),
                             GlassMenuItem::item(3, tr(lang, "Abrir ubicación del archivo", "Open file location")),
@@ -744,6 +884,20 @@ impl LaunchpadWindow {
                                 3 => {
                                     self.close();
                                     open_file_location(&app.launch_path);
+                                }
+                                4 => {
+                                    let added = toggle_launchpad_favorite(&mut cfg.launchpad_favorites, &app.name);
+                                    cfg.save();
+                                    self.rebuild_filtered(cfg);
+                                    self.dirty = true;
+                                    actions.push(AppAction::ShowIslandToast(
+                                        if added {
+                                            format!("★ {} {}", app.name, tr(lang, "en Favoritos", "favorited"))
+                                        } else {
+                                            format!("{} {}", app.name, tr(lang, "quitado de Favoritos", "unfavorited"))
+                                        },
+                                        [255, 206, 64],
+                                    ));
                                 }
                                 _ => {}
                             }
@@ -875,4 +1029,55 @@ fn app_launchpad_priority(app: &IndexedApp) -> u8 {
     }
     // Tier 1: All other installed user apps
     1
+}
+
+fn cycle_launchpad_cat(cur: LaunchpadCat) -> LaunchpadCat {
+    match cur {
+        LaunchpadCat::All => LaunchpadCat::Favorites,
+        LaunchpadCat::Favorites => LaunchpadCat::Recent,
+        LaunchpadCat::Recent => LaunchpadCat::Games,
+        LaunchpadCat::Games => LaunchpadCat::Tools,
+        LaunchpadCat::Tools => LaunchpadCat::All,
+    }
+}
+
+pub fn toggle_launchpad_favorite(favs: &mut Vec<String>, name: &str) -> bool {
+    if let Some(pos) = favs.iter().position(|f| f.eq_ignore_ascii_case(name)) {
+        favs.remove(pos);
+        false
+    } else {
+        favs.insert(0, name.to_string());
+        if favs.len() > 24 {
+            favs.truncate(24);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn launchpad_favorites_toggle_dedupe_and_cap_at_24() {
+        let mut favs = Vec::new();
+        assert!(toggle_launchpad_favorite(&mut favs, "Spotify"));
+        assert!(toggle_launchpad_favorite(&mut favs, "Discord"));
+        assert_eq!(favs, vec!["Discord", "Spotify"]);
+        assert!(!toggle_launchpad_favorite(&mut favs, "spotify"));
+        assert_eq!(favs, vec!["Discord"]);
+        for i in 0..30 {
+            toggle_launchpad_favorite(&mut favs, &format!("App {}", i));
+        }
+        assert_eq!(favs.len(), 24);
+    }
+
+    #[test]
+    fn launchpad_category_cycle_visits_all_five() {
+        let mut c = LaunchpadCat::All;
+        for _ in 0..5 {
+            c = cycle_launchpad_cat(c);
+        }
+        assert_eq!(c, LaunchpadCat::All);
+    }
 }

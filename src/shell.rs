@@ -633,6 +633,56 @@ pub fn should_dock_auto_hide(
     ctx.overlapped
 }
 
+/// Returns `(active_app_label, should_hide_top_bar)` for the macOS 26 Floating Menu Bar.
+/// `should_hide_top_bar` is `true` whenever a maximized window or top-overlapping window occupies
+/// the primary monitor top strip, guaranteeing the Menu Bar NEVER covers browser tabs or app headers!
+pub fn foreground_top_bar_info(own_pid: u32) -> (String, bool) {
+    unsafe {
+        let primary = get_primary_monitor_rect();
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
+            return ("Finder".to_string(), false);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
+            return ("Aether".to_string(), false);
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
+        ) {
+            return ("Finder".to_string(), false);
+        }
+
+        let app_name = get_process_exe_path(pid)
+            .and_then(|p| {
+                std::path::Path::new(&p)
+                    .file_stem()
+                    .map(|s| friendly_app_name(&s.to_string_lossy()))
+            })
+            .unwrap_or_else(|| "Windows".to_string());
+
+        let mut rc = RECT::default();
+        if DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            let _ = GetWindowRect(fg, &mut rc);
+        }
+        let on_primary = rc.right > primary.left + 80 && rc.left < primary.right - 80;
+        let overlap_top = on_primary && (IsZoomed(fg).as_bool() || rc.top < primary.top + 44);
+        (app_name, overlap_top)
+    }
+}
+
 pub(crate) fn resolve_lnk(lnk_path: &Path) -> Option<(String, String)> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -1599,79 +1649,189 @@ pub fn set_keep_awake(enable: bool) {
     }
 }
 
-/// Pixel-perfect Magnet / macOS Window Tiling with invisible Win11 DWM border compensation!
-/// mode: 0 = Left Half, 1 = Right Half, 2 = Maximize, 3 = Centered Studio (76% x 84%)
-/// Returns the target visible screen `RECT` so `SnapGhostOverlay` can flash a Liquid Glass preview.
-pub fn snap_foreground_window(own_pid: u32, mode: u8) -> Option<RECT> {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.0.is_null() || !IsWindow(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
-            return None;
+/// Computes the exact pixel-perfect target screen rectangle inside monitor work area `wa`.
+/// mode:
+/// - 0: Left Half (1/2)
+/// - 1: Right Half (1/2)
+/// - 2: Maximize (Full)
+/// - 3: Centered Studio (76% x 84%)
+/// - 4: Left Third (1/3)
+/// - 5: Center Third (1/3)
+/// - 6: Right Third (1/3)
+/// - 7: Top-Left Quarter (1/4)
+/// - 8: Top-Right Quarter (1/4)
+/// - 9: Bottom-Left Quarter (1/4)
+/// - 10: Bottom-Right Quarter (1/4)
+pub fn compute_snap_rect(wa: RECT, mode: u8) -> RECT {
+    if mode == 2 {
+        return wa;
+    }
+    let wa_w = (wa.right - wa.left).max(400);
+    let wa_h = (wa.bottom - wa.top).max(300);
+    const GAP: i32 = 8;
+    let (vis_x, vis_y, vis_w, vis_h) = match mode {
+        0 => {
+            let w = (wa_w - GAP * 3) / 2;
+            (wa.left + GAP, wa.top + GAP, w, wa_h - GAP * 2)
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(fg, Some(&mut pid));
-        if pid == 0 || pid == own_pid {
-            return None;
+        1 => {
+            let w = (wa_w - GAP * 3) / 2;
+            (wa.left + GAP * 2 + w, wa.top + GAP, w, wa_h - GAP * 2)
         }
-        let mut cls_buf = [0u16; 64];
-        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
-        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
-        if matches!(
-            cls.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
-        ) {
-            return None;
+        4 => {
+            let w = (wa_w - GAP * 4) / 3;
+            (wa.left + GAP, wa.top + GAP, w, wa_h - GAP * 2)
         }
+        5 => {
+            let w = (wa_w - GAP * 4) / 3;
+            (wa.left + GAP * 2 + w, wa.top + GAP, w, wa_h - GAP * 2)
+        }
+        6 => {
+            let w = (wa_w - GAP * 4) / 3;
+            (wa.left + GAP * 3 + w * 2, wa.top + GAP, w, wa_h - GAP * 2)
+        }
+        7 => {
+            let w = (wa_w - GAP * 3) / 2;
+            let h = (wa_h - GAP * 3) / 2;
+            (wa.left + GAP, wa.top + GAP, w, h)
+        }
+        8 => {
+            let w = (wa_w - GAP * 3) / 2;
+            let h = (wa_h - GAP * 3) / 2;
+            (wa.left + GAP * 2 + w, wa.top + GAP, w, h)
+        }
+        9 => {
+            let w = (wa_w - GAP * 3) / 2;
+            let h = (wa_h - GAP * 3) / 2;
+            (wa.left + GAP, wa.top + GAP * 2 + h, w, h)
+        }
+        10 => {
+            let w = (wa_w - GAP * 3) / 2;
+            let h = (wa_h - GAP * 3) / 2;
+            (wa.left + GAP * 2 + w, wa.top + GAP * 2 + h, w, h)
+        }
+        _ => {
+            // Centered Studio Window (76% width x 84% height)
+            let w = ((wa_w as f32) * 0.76).round() as i32;
+            let h = ((wa_h as f32) * 0.84).round() as i32;
+            (wa.left + (wa_w - w) / 2, wa.top + (wa_h - h) / 2, w, h)
+        }
+    };
+    RECT {
+        left: vis_x,
+        top: vis_y,
+        right: vis_x + vis_w,
+        bottom: vis_y + vis_h,
+    }
+}
 
-        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+/// Returns `(rcMonitor, rcWork)` for whichever monitor currently contains screen point `pt`.
+pub fn monitor_rects_at_point(pt: POINT) -> (RECT, RECT) {
+    unsafe {
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return None;
+        if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return (mi.rcMonitor, mi.rcWork);
         }
-        let wa = mi.rcWork;
+    }
+    let p = get_primary_monitor_rect();
+    (p, p)
+}
 
-        if mode == 2 {
-            let _ = ShowWindow(fg, SW_MAXIMIZE);
-            return Some(wa);
+/// Returns the monitor `RECT` where the user's mouse cursor currently resides (true multi-monitor macOS UX!).
+pub fn get_cursor_monitor_rect() -> RECT {
+    let mut pt = POINT::default();
+    if unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_ok() } {
+        return monitor_rects_at_point(pt).0;
+    }
+    get_primary_monitor_rect()
+}
+
+/// Checks whether `hwnd` is a normal user application window eligible for drag-snap tiling.
+pub fn is_snappable_window(hwnd: HWND, own_pid: u32) -> bool {
+    unsafe {
+        if hwnd.0.is_null() || !IsWindow(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return false;
         }
-
-        if IsZoomed(fg).as_bool() || IsIconic(fg).as_bool() {
-            let _ = ShowWindow(fg, SW_RESTORE);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == own_pid {
+            return false;
         }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        !matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "Xaml_WindowedPopupClass"
+                | "NotifyIconOverflowWindow"
+        )
+    }
+}
 
-        let wa_w = (wa.right - wa.left).max(400);
-        let wa_h = (wa.bottom - wa.top).max(300);
-
-        const GAP: i32 = 8;
-        let (vis_x, vis_y, vis_w, vis_h) = match mode {
-            0 => {
-                // Crisp Left Half with 8px outer + center gap
-                let w = (wa_w - GAP * 3) / 2;
-                (wa.left + GAP, wa.top + GAP, w, wa_h - GAP * 2)
+/// Pixel-perfect Magnet / macOS Window Tiling with invisible Win11 DWM border compensation!
+/// Snaps a specific `hwnd` onto whichever monitor `target_wa_override` specifies (or its nearest monitor).
+pub fn snap_window_hwnd(hwnd: HWND, own_pid: u32, mode: u8, target_wa_override: Option<RECT>) -> Option<RECT> {
+    if !is_snappable_window(hwnd, own_pid) {
+        return None;
+    }
+    unsafe {
+        let wa = if let Some(override_wa) = target_wa_override {
+            override_wa
+        } else {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                return None;
             }
-            1 => {
-                // Crisp Right Half
-                let w = (wa_w - GAP * 3) / 2;
-                (wa.left + GAP * 2 + w, wa.top + GAP, w, wa_h - GAP * 2)
-            }
-            _ => {
-                // Centered Studio Window (76% width x 84% height)
-                let w = ((wa_w as f32) * 0.76).round() as i32;
-                let h = ((wa_h as f32) * 0.84).round() as i32;
-                (wa.left + (wa_w - w) / 2, wa.top + (wa_h - h) / 2, w, h)
-            }
+            mi.rcWork
         };
+
+        let dst = compute_snap_rect(wa, mode);
+        if mode == 2 {
+            // Move to target monitor first if overriding, then maximize
+            if target_wa_override.is_some() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    wa.left + 40,
+                    wa.top + 40,
+                    (wa.right - wa.left - 80).max(400),
+                    (wa.bottom - wa.top - 80).max(300),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            return Some(dst);
+        }
+
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
 
         // Compensate for Windows 10/11 invisible 7px resize shadow borders so visible edges align pixel-perfect!
         let mut raw_rc = RECT::default();
         let mut ext_rc = RECT::default();
         let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0, 0, 0, 0);
-        if GetWindowRect(fg, &mut raw_rc).is_ok()
+        if GetWindowRect(hwnd, &mut raw_rc).is_ok()
             && DwmGetWindowAttribute(
-                fg,
+                hwnd,
                 DWMWA_EXTENDED_FRAME_BOUNDS,
                 &mut ext_rc as *mut _ as *mut _,
                 std::mem::size_of::<RECT>() as u32,
@@ -1685,19 +1845,175 @@ pub fn snap_foreground_window(own_pid: u32, mode: u8) -> Option<RECT> {
         }
 
         let _ = SetWindowPos(
-            fg,
+            hwnd,
             HWND_TOP,
-            vis_x - pad_l,
-            vis_y - pad_t,
-            vis_w + pad_l + pad_r,
-            vis_h + pad_t + pad_b,
+            dst.left - pad_l,
+            dst.top - pad_t,
+            (dst.right - dst.left) + pad_l + pad_r,
+            (dst.bottom - dst.top) + pad_t + pad_b,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        Some(RECT {
-            left: vis_x,
-            top: vis_y,
-            right: vis_x + vis_w,
-            bottom: vis_y + vis_h,
-        })
+        Some(dst)
+    }
+}
+
+/// Pixel-perfect Magnet / macOS Window Tiling for the current foreground window.
+pub fn snap_foreground_window(own_pid: u32, mode: u8) -> Option<RECT> {
+    let fg = unsafe { GetForegroundWindow() };
+    snap_window_hwnd(fg, own_pid, mode, None)
+}
+
+/// Maps `powercfg /getactivescheme` output (or GUID fragment) to a typed `PowerPlan`.
+pub fn parse_power_plan_guid(raw: &str) -> crate::shared::PowerPlan {
+    let low = raw.to_lowercase();
+    if low.contains("a1841308") || low.contains("power saver") || low.contains("economizador") || low.contains("ahorro") {
+        crate::shared::PowerPlan::PowerSaver
+    } else if low.contains("8c5e7fda") || low.contains("e9a42b02") || low.contains("high performance") || low.contains("alto rendimiento") {
+        crate::shared::PowerPlan::HighPerformance
+    } else {
+        crate::shared::PowerPlan::Balanced
+    }
+}
+
+/// Queries the active Windows Power Scheme once (hidden window, ~12ms) so UI shows true state on boot.
+pub fn query_active_power_plan() -> crate::shared::PowerPlan {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(out) = std::process::Command::new("powercfg.exe")
+        .arg("/getactivescheme")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        return parse_power_plan_guid(&text);
+    }
+    crate::shared::PowerPlan::Balanced
+}
+
+/// Switches the active Windows Power Scheme asynchronously with `CREATE_NO_WINDOW` (0ms main-thread stall!).
+pub fn set_windows_power_plan(plan: crate::shared::PowerPlan) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let guid = plan.guid();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("powercfg.exe")
+            .args(["/setactive", guid])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_halves_are_symmetric_non_overlapping_with_gap() {
+        let wa = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let left = compute_snap_rect(wa, 0);
+        let right = compute_snap_rect(wa, 1);
+        assert_eq!(left.left, 8);
+        assert_eq!(left.top, 8);
+        assert_eq!(left.bottom, 1072);
+        assert_eq!(right.left - left.right, 8);
+        assert_eq!(left.right - left.left, right.right - right.left);
+        assert!(right.right <= wa.right);
+    }
+
+    #[test]
+    fn snap_thirds_cover_work_area_without_overlap() {
+        let wa = RECT { left: 100, top: 20, right: 2020, bottom: 1100 };
+        let t1 = compute_snap_rect(wa, 4);
+        let t2 = compute_snap_rect(wa, 5);
+        let t3 = compute_snap_rect(wa, 6);
+        assert_eq!(t1.left, 108);
+        assert_eq!(t2.left - t1.right, 8);
+        assert_eq!(t3.left - t2.right, 8);
+        assert_eq!(t1.right - t1.left, t2.right - t2.left);
+        assert_eq!(t2.right - t2.left, t3.right - t3.left);
+        assert!(t3.right <= wa.right);
+    }
+
+    #[test]
+    fn snap_maximize_and_centered_studio_geometry() {
+        let wa = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let max_r = compute_snap_rect(wa, 2);
+        assert_eq!(max_r.left, wa.left);
+        assert_eq!(max_r.top, wa.top);
+        assert_eq!(max_r.right, wa.right);
+        assert_eq!(max_r.bottom, wa.bottom);
+
+        let cen = compute_snap_rect(wa, 3);
+        let left_margin = cen.left - wa.left;
+        let right_margin = wa.right - cen.right;
+        assert!((left_margin - right_margin).abs() <= 1);
+        assert!((cen.right - cen.left) > 1900 && (cen.right - cen.left) < 2000);
+        assert!((cen.bottom - cen.top) > 1180 && (cen.bottom - cen.top) < 1230);
+    }
+
+    #[test]
+    fn snap_handles_negative_secondary_monitor_coords_safely() {
+        let wa = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let l = compute_snap_rect(wa, 0);
+        let r = compute_snap_rect(wa, 1);
+        assert!(l.left >= wa.left && l.right < r.left && r.right <= wa.right);
+    }
+
+    #[test]
+    fn snap_quarters_tile_four_corners_without_overlap() {
+        let wa = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let tl = compute_snap_rect(wa, 7);
+        let tr = compute_snap_rect(wa, 8);
+        let bl = compute_snap_rect(wa, 9);
+        let br = compute_snap_rect(wa, 10);
+        assert_eq!(tr.left - tl.right, 8);
+        assert_eq!(bl.top - tl.bottom, 8);
+        assert_eq!(br.left, tr.left);
+        assert_eq!(br.top, bl.top);
+        assert!(br.right <= wa.right && br.bottom <= wa.bottom);
+    }
+
+    #[test]
+    fn parse_power_plan_guid_recognizes_all_windows_schemes() {
+        assert_eq!(
+            parse_power_plan_guid("Power Scheme GUID: a1841308-3541-4fab-bc81-f71556f20b4a (Power saver)"),
+            crate::shared::PowerPlan::PowerSaver
+        );
+        assert_eq!(
+            parse_power_plan_guid("GUID de plan de energía: 381b4222-f694-41f0-9685-ff5bb260df2e (Equilibrado)"),
+            crate::shared::PowerPlan::Balanced
+        );
+        assert_eq!(
+            parse_power_plan_guid("Power Scheme GUID: 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c (High performance)"),
+            crate::shared::PowerPlan::HighPerformance
+        );
+        assert_eq!(
+            parse_power_plan_guid("Power Scheme GUID: e9a42b02-d5df-448d-aa00-03f14749eb61 (Ultimate Performance)"),
+            crate::shared::PowerPlan::HighPerformance
+        );
+    }
+
+    #[test]
+    fn parse_power_plan_guid_defaults_cleanly_to_balanced_on_unknown_output() {
+        assert_eq!(parse_power_plan_guid(""), crate::shared::PowerPlan::Balanced);
+        assert_eq!(parse_power_plan_guid("Custom OEM Profile"), crate::shared::PowerPlan::Balanced);
+    }
+
+    #[test]
+    fn snap_unknown_mode_falls_back_to_centered_studio_rect() {
+        let wa = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let studio = compute_snap_rect(wa, 3);
+        let fallback = compute_snap_rect(wa, 255);
+        assert_eq!(studio, fallback);
+    }
+
+    #[test]
+    fn power_plan_accent_colors_are_distinct_across_all_three_modes() {
+        let a = crate::shared::PowerPlan::PowerSaver.accent_rgb();
+        let b = crate::shared::PowerPlan::Balanced.accent_rgb();
+        let c = crate::shared::PowerPlan::HighPerformance.accent_rgb();
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_ne!(a, c);
     }
 }

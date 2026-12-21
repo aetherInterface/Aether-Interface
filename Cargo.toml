@@ -1,8 +1,8 @@
 [package]
 name = "aether-interface"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
-description = "Ultra-lightweight native 240Hz Windows 10/11 iOS 26 / macOS 26 Liquid Glass desktop shell with Control Center, Live DWM Alt+Tab, Fluid Dock, Dynamic Island, Siri 2.0 & 13 Widgets"
+description = "Ultra-lightweight native 240Hz Windows 10/11 iOS 26 / macOS 26 Liquid Glass desktop shell with Control Center 3.5, Mission Control 2.5, Fluid Dock 4.0, Dynamic Island 6.0, Quick Look 2.5, Siri 4.0, Spotlight 5.5 & 13 Widgets"
 
 [profile.release]
 opt-level = 3

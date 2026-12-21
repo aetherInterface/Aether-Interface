@@ -27,13 +27,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{tr, wallpapers_dir, AppConfig, Language, LockClockStyle};
 use crate::gfx::{
-    bitmap_and_accent_from_bytes, draw_liquid_glass_rim, draw_polygon_filled,
-    draw_soft_glow_ellipse, draw_soft_shadow, draw_squircle_bitmap, draw_text_center,
-    draw_text_left, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_light,
-    weight_medium, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+    bitmap_and_accent_from_bytes, draw_liquid_glass_rim, draw_soft_glow_ellipse, draw_soft_shadow,
+    draw_squircle_bitmap, draw_text_center, draw_text_left, linear_gradient_brush, rgba,
+    solid_brush, weight_bold, weight_light, weight_medium, weight_normal, weight_semibold, wide,
+    DCompSurface, GfxContext,
+};
+use crate::icons_vec::{
+    draw_sf_check, draw_sf_media_skip, draw_sf_moon, draw_sf_play_pause, draw_sf_power,
+    draw_sf_sparkle, draw_sf_sun, draw_sf_wifi,
 };
 use crate::media_audio::{AudioCommand, LiveSystemState, MediaAudioService};
-use crate::shared::{SharedNetState, SharedTimer};
+use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{get_all_monitor_rects, get_dpi_scale, get_primary_monitor_rect};
 use crate::wallpapers::{resolve_bundled_wallpaper_path, WALLPAPER_PRESETS};
 
@@ -52,6 +56,11 @@ enum LockHitAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    CycleClockStyle,
+    CompleteReminder(usize),
+    ToggleNightShift,
+    QuickSiri,
+    QuickPower,
 }
 
 struct LockHit {
@@ -528,7 +537,30 @@ impl LockScreenWindow {
         let lang = cfg.language;
         let [ar, ag, ab] = cfg.accent_rgb();
 
-        // Top subtle iOS Status Row (Glass Padlock pill center + Battery right)
+        // Top-Left Live iOS 26 Clock Style Switcher Pill (1-click cycle Liquid Glass -> Classic -> Rounded -> Editorial!)
+        let style_pill = D2D_RECT_F { left: 28.0, top: 28.0, right: 176.0, bottom: 58.0 };
+        let style_hov = self.is_hovered(style_pill);
+        if let Some(sb) = solid_brush(&d2d, rgba(14, 18, 30, if style_hov { 0.56 } else { 0.34 })) {
+            unsafe {
+                d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: style_pill, radiusX: 15.0, radiusY: 15.0 },
+                    &sb,
+                );
+            }
+        }
+        draw_liquid_glass_rim(&d2d, style_pill, 15.0, if style_hov { 0.48 } else { 0.28 }, 0.10, 0.16, 0.9);
+        draw_text_center(
+            gfx,
+            &d2d,
+            &format!("Aa · {}", cfg.lock_clock_style.label(lang)),
+            style_pill,
+            11.4,
+            weight_semibold(),
+            rgba(255, 255, 255, 0.92),
+        );
+        self.hits.push(LockHit { rect: style_pill, action: LockHitAction::CycleClockStyle });
+
+        // Top Center Glass Padlock Pill
         let lock_pill = D2D_RECT_F { left: cx - 22.0, top: 28.0, right: cx + 22.0, bottom: 60.0 };
         if let Some(lb) = solid_brush(&d2d, rgba(14, 18, 30, 0.34)) {
             unsafe {
@@ -541,13 +573,10 @@ impl LockScreenWindow {
         draw_liquid_glass_rim(&d2d, lock_pill, 16.0, 0.30, 0.12, 0.16, 0.9);
         draw_ios_padlock(&d2d, cx, 45.0, unlocked_cue);
 
-        if live.telemetry.has_battery {
-            let bat_lbl = if live.telemetry.is_charging {
-                format!("⚡ {}%", live.telemetry.battery_pct)
-            } else {
-                format!("🔋 {}%", live.telemetry.battery_pct)
-            };
-            let bat_r = D2D_RECT_F { left: w - 122.0, top: 28.0, right: w - 28.0, bottom: 58.0 };
+        // Top-Right Symmetric iPhone iOS 26 Status Pill (SF Wi-Fi + Battery % OR AC Live Status!)
+        {
+            let stat_w = if live.telemetry.has_battery { 126.0 } else { 114.0 };
+            let bat_r = D2D_RECT_F { left: w - 28.0 - stat_w, top: 28.0, right: w - 28.0, bottom: 58.0 };
             if let Some(bb) = solid_brush(&d2d, rgba(14, 18, 30, 0.34)) {
                 unsafe {
                     d2d.FillRoundedRectangle(
@@ -557,7 +586,66 @@ impl LockScreenWindow {
                 }
             }
             draw_liquid_glass_rim(&d2d, bat_r, 15.0, 0.28, 0.10, 0.14, 0.85);
-            draw_text_center(gfx, &d2d, &bat_lbl, bat_r, 12.8, weight_semibold(), rgba(255, 255, 255, 0.90));
+            let by = (bat_r.top + bat_r.bottom) * 0.5;
+            draw_sf_wifi(gfx, &d2d, bat_r.left + 19.0, by + 1.0, 14.0, rgba(255, 255, 255, 0.92));
+
+            if live.telemetry.has_battery {
+                let bx = bat_r.left + 35.0;
+                let body_r = D2D_RECT_F { left: bx, top: by - 5.5, right: bx + 22.0, bottom: by + 5.5 };
+                if let Some(rim) = solid_brush(&d2d, rgba(255, 255, 255, 0.74)) {
+                    unsafe {
+                        d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: body_r, radiusX: 3.0, radiusY: 3.0 }, &rim, 1.2, None);
+                        d2d.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: body_r.right + 1.2, top: by - 2.4, right: body_r.right + 3.2, bottom: by + 2.4 }, radiusX: 1.0, radiusY: 1.0 },
+                            &rim,
+                        );
+                    }
+                }
+                let frac = (live.telemetry.battery_pct as f32 / 100.0).clamp(0.08, 1.0);
+                let fcol = if live.telemetry.is_charging {
+                    rgba(48, 209, 88, 0.98)
+                } else if live.telemetry.battery_pct <= 20 {
+                    rgba(255, 69, 58, 0.98)
+                } else {
+                    rgba(255, 255, 255, 0.94)
+                };
+                if let Some(fb) = solid_brush(&d2d, fcol) {
+                    unsafe {
+                        d2d.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: D2D_RECT_F { left: body_r.left + 2.0, top: body_r.top + 2.0, right: body_r.left + 2.0 + 18.0 * frac, bottom: body_r.bottom - 2.0 },
+                                radiusX: 1.5,
+                                radiusY: 1.5,
+                            },
+                            &fb,
+                        );
+                    }
+                }
+                draw_text_left(
+                    gfx,
+                    &d2d,
+                    &format!("{}%", live.telemetry.battery_pct),
+                    D2D_RECT_F { left: body_r.right + 7.0, top: bat_r.top, right: bat_r.right - 6.0, bottom: bat_r.bottom },
+                    11.8,
+                    weight_semibold(),
+                    rgba(255, 255, 255, 0.92),
+                );
+            } else {
+                let status_txt = if let Some(ms) = live.telemetry.net_ping_ms {
+                    format!("{} ms · AC", ms)
+                } else {
+                    "5G · AC".to_string()
+                };
+                draw_text_left(
+                    gfx,
+                    &d2d,
+                    &status_txt,
+                    D2D_RECT_F { left: bat_r.left + 36.0, top: bat_r.top, right: bat_r.right - 8.0, bottom: bat_r.bottom },
+                    11.2,
+                    weight_semibold(),
+                    rgba(255, 255, 255, 0.90),
+                );
+            }
         }
 
         // Iconic iPhone iOS 26 Date Header + Translucent Liquid Glass Hero Clock
@@ -573,32 +661,19 @@ impl LockScreenWindow {
             true,
         );
 
-        // Inline iOS 26 Lock Screen Liquid Glass Widgets Row (Weather + Live Timer / Next Reminder!)
+        // Inline iOS 26 Lock Screen Liquid Glass Widgets Row (Weather + Live Timer / Interactive Reminder!)
         let pills_y = clock_bottom + 14.0;
         let w_data = &net.weather;
-        let sky = if w_data.wmo_code >= 95 {
-            "⚡"
-        } else if w_data.wmo_code >= 51 {
-            "🌧"
-        } else if w_data.wmo_code >= 3 {
-            "☁"
-        } else if w_data.is_day {
-            "☀"
-        } else {
-            "☾"
-        };
         let weather_lbl = match lang {
             Language::Es => format!(
-                "{} {:.0}°  ·  {}  ·  Máx {:.0}° Mín {:.0}°",
-                sky,
+                "{:.0}°  ·  {}  ·  Máx {:.0}° Mín {:.0}°",
                 cfg.display_temp(w_data.temp_c),
                 w_data.city,
                 cfg.display_temp(w_data.high_c),
                 cfg.display_temp(w_data.low_c)
             ),
             Language::En => format!(
-                "{} {:.0}°  ·  {}  ·  H:{:.0}° L:{:.0}°",
-                sky,
+                "{:.0}°  ·  {}  ·  H:{:.0}° L:{:.0}°",
                 cfg.display_temp(w_data.temp_c),
                 w_data.city,
                 cfg.display_temp(w_data.high_c),
@@ -606,28 +681,61 @@ impl LockScreenWindow {
             ),
         };
         let has_timer = timer.is_active();
+        let has_sw = !has_timer && timer.sw_is_active();
         let next_rem = cfg
             .reminders
             .iter()
-            .find(|r| !r.done)
-            .map(|r| {
+            .enumerate()
+            .find(|(_, r)| !r.done)
+            .map(|(idx, r)| {
                 let t = &r.text;
-                if t.chars().count() > 22 {
-                    format!("✓ {}…", t.chars().take(21).collect::<String>())
+                let short = if t.chars().count() > 20 {
+                    format!("{}…", t.chars().take(19).collect::<String>())
                 } else {
-                    format!("✓ {}", t)
-                }
+                    t.clone()
+                };
+                (idx, short)
             });
-        let wp_w = 342.0f32.min(w - 80.0);
-        let tp_w = 114.0f32;
-        let rp_w = if next_rem.is_some() && !has_timer && w >= 920.0 {
-            218.0f32
+        // iOS 26 Live Complication #3: Battery / System Health / Focus Status Pill
+        let (sys_lbl, sys_rgb) = if cfg.dnd_enabled {
+            (tr(lang, "No Molestar", "Focus DND").to_string(), [168, 124, 255])
+        } else if cfg.night_shift_enabled {
+            (tr(lang, "Luz Nocturna", "Night Shift").to_string(), [255, 178, 64])
+        } else if live.telemetry.has_battery {
+            (
+                format!(
+                    "BAT {}%{}",
+                    live.telemetry.battery_pct,
+                    if live.telemetry.is_charging { " AC" } else { "" }
+                ),
+                if live.telemetry.is_charging || live.telemetry.battery_pct > 25 {
+                    [48, 209, 88]
+                } else {
+                    [255, 105, 97]
+                },
+            )
+        } else {
+            (
+                format!(
+                    "CPU {:.0}% · RAM {}%",
+                    live.telemetry.sys_cpu_pct, live.telemetry.sys_ram_pct
+                ),
+                [100, 210, 255],
+            )
+        };
+
+        let wp_w = 328.0f32.min(w - 80.0);
+        let tp_w = 118.0f32;
+        let rp_w = if next_rem.is_some() && !has_timer && !has_sw && w >= 980.0 {
+            210.0f32
         } else {
             0.0f32
         };
+        let sp_w = if w >= 1120.0 { 154.0f32 } else { 0.0f32 };
         let total_pw = wp_w
-            + if has_timer { 10.0 + tp_w } else { 0.0 }
-            + if rp_w > 1.0 { 10.0 + rp_w } else { 0.0 };
+            + if has_timer || has_sw { 10.0 + tp_w } else { 0.0 }
+            + if rp_w > 1.0 { 10.0 + rp_w } else { 0.0 }
+            + if sp_w > 1.0 { 10.0 + sp_w } else { 0.0 };
         let start_px = cx - total_pw * 0.5;
 
         let wp_r = D2D_RECT_F { left: start_px, top: pills_y, right: start_px + wp_w, bottom: pills_y + 38.0 };
@@ -636,59 +744,143 @@ impl LockScreenWindow {
             &d2d,
             D2D_POINT_2F { x: wp_r.left, y: wp_r.top },
             D2D_POINT_2F { x: wp_r.left, y: wp_r.bottom },
-            rgba(26, 32, 48, 0.52),
-            rgba(12, 16, 28, 0.62),
+            rgba(26, 32, 48, 0.54),
+            rgba(12, 16, 28, 0.64),
         ) {
             unsafe {
                 d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: wp_r, radiusX: 19.0, radiusY: 19.0 }, &pb);
             }
         }
         draw_liquid_glass_rim(&d2d, wp_r, 19.0, 0.48, 0.16, 0.26, 1.05);
-        draw_text_center(gfx, &d2d, &weather_lbl, wp_r, 13.0, weight_semibold(), rgba(255, 255, 255, 0.96));
+        let wcy = (wp_r.top + wp_r.bottom) * 0.5;
+        if w_data.is_day && w_data.wmo_code < 51 {
+            draw_sf_sun(gfx, &d2d, wp_r.left + 22.0, wcy, 15.0, rgba(255, 214, 72, 0.98));
+        } else {
+            draw_sf_moon(gfx, &d2d, wp_r.left + 22.0, wcy, 14.0, rgba(210, 228, 255, 0.96));
+        }
+        draw_text_left(
+            gfx,
+            &d2d,
+            &weather_lbl,
+            D2D_RECT_F { left: wp_r.left + 36.0, top: wp_r.top, right: wp_r.right - 14.0, bottom: wp_r.bottom },
+            12.6,
+            weight_semibold(),
+            rgba(255, 255, 255, 0.96),
+        );
 
-        if has_timer {
+        let mut next_x = wp_r.right + 10.0;
+        if has_timer || has_sw {
             let tp_r = D2D_RECT_F {
-                left: wp_r.right + 10.0,
+                left: next_x,
                 top: pills_y,
-                right: wp_r.right + 10.0 + tp_w,
+                right: next_x + tp_w,
                 bottom: pills_y + 38.0,
             };
-            if let Some(tb) = solid_brush(&d2d, rgba(255, 159, 10, 0.30)) {
+            let (bg_c, txt_c, txt_v) = if has_timer {
+                (rgba(255, 159, 10, 0.30), rgba(255, 214, 140, 0.98), timer.formatted_mm_ss())
+            } else {
+                (rgba(56, 189, 248, 0.30), rgba(164, 232, 255, 0.98), timer.formatted_stopwatch())
+            };
+            if let Some(tb) = solid_brush(&d2d, bg_c) {
                 unsafe {
                     d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tp_r, radiusX: 19.0, radiusY: 19.0 }, &tb);
                 }
             }
             draw_liquid_glass_rim(&d2d, tp_r, 19.0, 0.52, 0.18, 0.26, 1.05);
-            draw_text_center(
-                gfx,
-                &d2d,
-                &format!("⏱ {}", timer.formatted_mm_ss()),
-                tp_r,
-                13.0,
-                weight_bold(),
-                rgba(255, 214, 140, 0.98),
-            );
-        } else if let Some(rem_txt) = next_rem.filter(|_| rp_w > 1.0) {
+            draw_text_center(gfx, &d2d, &txt_v, tp_r, 13.2, weight_bold(), txt_c);
+            next_x = tp_r.right + 10.0;
+        } else if let Some((rem_idx, clean_rem)) = next_rem.filter(|_| rp_w > 1.0) {
             let rp_r = D2D_RECT_F {
-                left: wp_r.right + 10.0,
+                left: next_x,
                 top: pills_y,
-                right: wp_r.right + 10.0 + rp_w,
+                right: next_x + rp_w,
                 bottom: pills_y + 38.0,
             };
+            let rem_hov = self.is_hovered(rp_r);
             draw_soft_shadow(&d2d, rp_r, 19.0, 8.0, 3.0, 0.24);
             if let Some(rb) = linear_gradient_brush(
                 &d2d,
                 D2D_POINT_2F { x: rp_r.left, y: rp_r.top },
                 D2D_POINT_2F { x: rp_r.left, y: rp_r.bottom },
-                rgba(26, 32, 48, 0.52),
-                rgba(12, 16, 28, 0.62),
+                if rem_hov { rgba(48, 209, 88, 0.36) } else { rgba(26, 32, 48, 0.52) },
+                if rem_hov { rgba(24, 132, 58, 0.44) } else { rgba(12, 16, 28, 0.62) },
             ) {
                 unsafe {
                     d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rp_r, radiusX: 19.0, radiusY: 19.0 }, &rb);
                 }
             }
-            draw_liquid_glass_rim(&d2d, rp_r, 19.0, 0.44, 0.15, 0.24, 1.05);
-            draw_text_center(gfx, &d2d, &rem_txt, rp_r, 12.2, weight_semibold(), rgba(240, 246, 255, 0.92));
+            draw_liquid_glass_rim(&d2d, rp_r, 19.0, if rem_hov { 0.64 } else { 0.44 }, 0.15, 0.24, 1.05);
+            draw_sf_check(gfx, &d2d, rp_r.left + 18.0, (rp_r.top + rp_r.bottom) * 0.5, 13.0, rgba(48, 209, 88, 0.98));
+            draw_text_left(
+                gfx,
+                &d2d,
+                &clean_rem,
+                D2D_RECT_F { left: rp_r.left + 32.0, top: rp_r.top, right: rp_r.right - 12.0, bottom: rp_r.bottom },
+                12.0,
+                weight_semibold(),
+                rgba(240, 246, 255, 0.94),
+            );
+            self.hits.push(LockHit { rect: rp_r, action: LockHitAction::CompleteReminder(rem_idx) });
+            next_x = rp_r.right + 10.0;
+        }
+
+        if sp_w > 1.0 {
+            let sp_r = D2D_RECT_F {
+                left: next_x,
+                top: pills_y,
+                right: next_x + sp_w,
+                bottom: pills_y + 38.0,
+            };
+            let sp_hov = self.is_hovered(sp_r);
+            let [sr, sg, sb] = sys_rgb;
+            draw_soft_shadow(&d2d, sp_r, 19.0, 8.0, 3.0, 0.24);
+            if let Some(sb_bg) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: sp_r.left, y: sp_r.top },
+                D2D_POINT_2F { x: sp_r.left, y: sp_r.bottom },
+                if cfg.night_shift_enabled {
+                    rgba(255, 159, 10, if sp_hov { 0.44 } else { 0.30 })
+                } else if sp_hov {
+                    rgba(52, 62, 92, 0.62)
+                } else {
+                    rgba(26, 32, 48, 0.54)
+                },
+                if cfg.night_shift_enabled {
+                    rgba(180, 96, 8, if sp_hov { 0.48 } else { 0.36 })
+                } else {
+                    rgba(12, 16, 28, 0.64)
+                },
+            ) {
+                unsafe {
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sp_r, radiusX: 19.0, radiusY: 19.0 }, &sb_bg);
+                }
+            }
+            draw_liquid_glass_rim(&d2d, sp_r, 19.0, if sp_hov || cfg.night_shift_enabled { 0.58 } else { 0.44 }, 0.14, 0.22, 1.0);
+            let scy = (sp_r.top + sp_r.bottom) * 0.5;
+            if cfg.night_shift_enabled || cfg.dnd_enabled {
+                draw_sf_moon(gfx, &d2d, sp_r.left + 17.0, scy, 12.5, rgba(sr, sg, sb, 0.99));
+            } else if let Some(dot) = solid_brush(&d2d, rgba(sr, sg, sb, 0.98)) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: sp_r.left + 16.0, y: scy },
+                            radiusX: 3.6,
+                            radiusY: 3.6,
+                        },
+                        &dot,
+                    );
+                }
+            }
+            draw_text_left(
+                gfx,
+                &d2d,
+                &sys_lbl,
+                D2D_RECT_F { left: sp_r.left + 28.0, top: sp_r.top, right: sp_r.right - 12.0, bottom: sp_r.bottom },
+                11.8,
+                weight_semibold(),
+                rgba(240, 246, 255, 0.96),
+            );
+            self.hits.push(LockHit { rect: sp_r, action: LockHitAction::ToggleNightShift });
         }
 
         // Interactive iOS 18 Now Playing Glass Card (when media session exists)
@@ -697,6 +889,9 @@ impl LockScreenWindow {
             let mh = 114.0f32;
             let top = (h - 210.0).max(pills_y + 56.0);
             let mr = D2D_RECT_F { left: cx - mw * 0.5, top, right: cx + mw * 0.5, bottom: top + mh };
+            let [mr_, mg_, mb_] = self.album_accent;
+            // Ambient album-art radial halo behind the Now Playing card
+            draw_soft_glow_ellipse(&d2d, cx, top + mh * 0.5, mw * 0.58, mh * 0.85, mr_, mg_, mb_, 0.22);
             draw_soft_shadow(&d2d, mr, 26.0, 16.0, 6.0, 0.46);
             if let Some(mbg) = linear_gradient_brush(
                 &d2d,
@@ -709,7 +904,6 @@ impl LockScreenWindow {
                     d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mr, radiusX: 26.0, radiusY: 26.0 }, &mbg);
                 }
             }
-            let [mr_, mg_, mb_] = self.album_accent;
             draw_soft_glow_ellipse(&d2d, mr.left + 64.0, mr.top + 56.0, 96.0, 56.0, mr_, mg_, mb_, 0.24);
             draw_liquid_glass_rim(&d2d, mr, 26.0, 0.38, 0.15, 0.24, 1.05);
 
@@ -747,7 +941,7 @@ impl LockScreenWindow {
                     }
                 }
             }
-            draw_text_center(gfx, &d2d, "⏮", prev_r, 15.0, weight_bold(), rgba(255, 255, 255, 0.92));
+            draw_sf_media_skip(gfx, &d2d, (prev_r.left + prev_r.right) * 0.5, bcy, 16.5, false, rgba(255, 255, 255, 0.94));
 
             let pbg = if self.is_hovered(play_r) { rgba(255, 255, 255, 1.0) } else { rgba(255, 255, 255, 0.92) };
             let pcx = (play_r.left + play_r.right) * 0.5;
@@ -759,30 +953,7 @@ impl LockScreenWindow {
                     );
                 }
             }
-            if live.media.is_playing {
-                if let Some(db) = solid_brush(&d2d, rgba(12, 14, 20, 0.98)) {
-                    unsafe {
-                        d2d.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: pcx - 5.0, top: bcy - 7.0, right: pcx - 1.5, bottom: bcy + 7.0 }, radiusX: 1.5, radiusY: 1.5 },
-                            &db,
-                        );
-                        d2d.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: pcx + 1.5, top: bcy - 7.0, right: pcx + 5.0, bottom: bcy + 7.0 }, radiusX: 1.5, radiusY: 1.5 },
-                            &db,
-                        );
-                    }
-                }
-            } else {
-                draw_polygon_filled(
-                    gfx, &d2d,
-                    &[
-                        D2D_POINT_2F { x: pcx - 4.5, y: bcy - 7.2 },
-                        D2D_POINT_2F { x: pcx + 7.2, y: bcy },
-                        D2D_POINT_2F { x: pcx - 4.5, y: bcy + 7.2 },
-                    ],
-                    rgba(12, 14, 20, 0.98),
-                );
-            }
+            draw_sf_play_pause(gfx, &d2d, pcx, bcy, 18.0, live.media.is_playing, rgba(12, 14, 20, 0.98));
 
             if self.is_hovered(next_r) {
                 if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
@@ -791,7 +962,7 @@ impl LockScreenWindow {
                     }
                 }
             }
-            draw_text_center(gfx, &d2d, "⏭", next_r, 15.0, weight_bold(), rgba(255, 255, 255, 0.92));
+            draw_sf_media_skip(gfx, &d2d, (next_r.left + next_r.right) * 0.5, bcy, 16.5, true, rgba(255, 255, 255, 0.94));
 
             self.hits.push(LockHit { rect: prev_r, action: LockHitAction::MediaPrev });
             self.hits.push(LockHit { rect: play_r, action: LockHitAction::MediaPlayPause });
@@ -821,6 +992,40 @@ impl LockScreenWindow {
                     }
                 }
             }
+        }
+
+        // Authentic iOS 26 Bottom-Left (Siri) & Bottom-Right (Power) Circular Liquid Glass Action Orbs!
+        let orb_r = 26.0f32;
+        let orb_cy = h - 54.0;
+        let left_orb_cx = 58.0;
+        let right_orb_cx = w - 58.0;
+        let left_orb_hit = D2D_RECT_F { left: left_orb_cx - orb_r, top: orb_cy - orb_r, right: left_orb_cx + orb_r, bottom: orb_cy + orb_r };
+        let right_orb_hit = D2D_RECT_F { left: right_orb_cx - orb_r, top: orb_cy - orb_r, right: right_orb_cx + orb_r, bottom: orb_cy + orb_r };
+
+        for (ocx, hr, is_siri, act) in [
+            (left_orb_cx, left_orb_hit, true, LockHitAction::QuickSiri),
+            (right_orb_cx, right_orb_hit, false, LockHitAction::QuickPower),
+        ] {
+            let hov = self.is_hovered(hr);
+            if hov {
+                let (gr, gg, gb) = if is_siri { (168, 92, 255) } else { (255, 76, 68) };
+                draw_soft_glow_ellipse(&d2d, ocx, orb_cy, 36.0, 36.0, gr, gg, gb, 0.36);
+            }
+            if let Some(ob) = solid_brush(&d2d, rgba(14, 18, 30, if hov { 0.62 } else { 0.38 })) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: ocx, y: orb_cy }, radiusX: orb_r, radiusY: orb_r },
+                        &ob,
+                    );
+                }
+            }
+            draw_liquid_glass_rim(&d2d, hr, orb_r, if hov { 0.56 } else { 0.34 }, 0.12, 0.20, 1.05);
+            if is_siri {
+                draw_sf_sparkle(gfx, &d2d, ocx, orb_cy, 20.0, rgba(255, 255, 255, 0.96));
+            } else {
+                draw_sf_power(gfx, &d2d, ocx, orb_cy, 19.5, rgba(255, 255, 255, 0.96));
+            }
+            self.hits.push(LockHit { rect: hr, action: act });
         }
 
         // Bottom iPhone Home Indicator Pill + Clean Unlock Cue
@@ -896,9 +1101,11 @@ impl LockScreenWindow {
         &mut self,
         hwnd: HWND,
         msg: u32,
-        _wparam: WPARAM,
+        wparam: WPARAM,
         lparam: LPARAM,
+        cfg: &mut AppConfig,
         media_svc: &MediaAudioService,
+        actions: &mut Vec<AppAction>,
     ) {
         if self.phase == LockPhase::Closed || self.phase == LockPhase::Unlocking {
             return;
@@ -906,7 +1113,41 @@ impl LockScreenWindow {
         let is_primary = hwnd == self.hwnd;
         match msg {
             WM_KEYDOWN => {
-                self.begin_unlock();
+                let vk = wparam.0 as u16;
+                match vk {
+                    0x09 => {
+                        // Tab cycles iOS 26 Clock Typography Style live on the Lock Screen!
+                        cfg.lock_clock_style = next_lock_clock_style(cfg.lock_clock_style);
+                        cfg.save();
+                        self.content_dirty = true;
+                    }
+                    0x25 | 0xB1 => {
+                        // Left Arrow or Media Prev skips to previous track without unlocking
+                        media_svc.send(AudioCommand::MediaPrev);
+                        self.content_dirty = true;
+                    }
+                    0x27 | 0xB0 => {
+                        // Right Arrow or Media Next skips to next track without unlocking
+                        media_svc.send(AudioCommand::MediaNext);
+                        self.content_dirty = true;
+                    }
+                    0x50 | 0xB3 => {
+                        // P or Media Play/Pause toggles music without unlocking
+                        media_svc.send(AudioCommand::MediaPlayPause);
+                        self.content_dirty = true;
+                    }
+                    0x4D | 0xAD => {
+                        // M or Volume Mute toggles audio mute without unlocking
+                        media_svc.send(AudioCommand::ToggleMasterMute);
+                        self.content_dirty = true;
+                    }
+                    0x4E => {
+                        // N toggles Night Shift warm display right from the Lock Screen
+                        actions.push(AppAction::ToggleNightShift);
+                        self.content_dirty = true;
+                    }
+                    _ => self.begin_unlock(),
+                }
             }
             WM_LBUTTONDOWN => {
                 if is_primary {
@@ -922,6 +1163,30 @@ impl LockScreenWindow {
                             LockHitAction::MediaPrev => media_svc.send(AudioCommand::MediaPrev),
                             LockHitAction::MediaPlayPause => media_svc.send(AudioCommand::MediaPlayPause),
                             LockHitAction::MediaNext => media_svc.send(AudioCommand::MediaNext),
+                            LockHitAction::CycleClockStyle => {
+                                cfg.lock_clock_style = next_lock_clock_style(cfg.lock_clock_style);
+                                cfg.save();
+                            }
+                            LockHitAction::CompleteReminder(idx) => {
+                                if let Some(rem) = cfg.reminders.get_mut(idx) {
+                                    rem.done = true;
+                                    cfg.save();
+                                    actions.push(AppAction::SyncWidgetsVisibility);
+                                }
+                            }
+                            LockHitAction::ToggleNightShift => {
+                                actions.push(AppAction::ToggleNightShift);
+                            }
+                            LockHitAction::QuickSiri => {
+                                self.begin_unlock();
+                                actions.push(AppAction::TriggerSiri);
+                                return;
+                            }
+                            LockHitAction::QuickPower => {
+                                self.begin_unlock();
+                                actions.push(AppAction::OpenPowerDialog);
+                                return;
+                            }
                         }
                         self.content_dirty = true;
                         return;
@@ -985,6 +1250,15 @@ impl LockScreenWindow {
             }
             _ => {}
         }
+    }
+}
+
+fn next_lock_clock_style(style: LockClockStyle) -> LockClockStyle {
+    match style {
+        LockClockStyle::LiquidGlass => LockClockStyle::Classic,
+        LockClockStyle::Classic => LockClockStyle::Rounded,
+        LockClockStyle::Rounded => LockClockStyle::Editorial,
+        LockClockStyle::Editorial => LockClockStyle::LiquidGlass,
     }
 }
 
@@ -1356,5 +1630,42 @@ mod tests {
             v = nv;
         }
         assert!(p.abs() < 2.0);
+    }
+
+    #[test]
+    fn lock_screen_date_formats_all_weekdays_and_months_safely() {
+        for dow in 0..=7 {
+            for m in 1..=12 {
+                let es = format_iphone_date(dow, 15, m, Language::Es);
+                let en = format_iphone_date(dow, 15, m, Language::En);
+                assert!(es.contains("15") && en.contains("15"));
+            }
+        }
+    }
+
+    #[test]
+    fn lock_screen_locked_phase_applies_rubber_band_swipe_offset() {
+        let (a, y) = compute_lock_transform(LockPhase::Locked, 1.0, -100.0, 0.0, 1080.0, 1.0);
+        assert!(a > 0.5 && a <= 1.0);
+        assert!(y < 0.0);
+    }
+
+    #[test]
+    fn lock_clock_style_cycles_all_four_styles_back_to_start() {
+        let s0 = LockClockStyle::LiquidGlass;
+        let s1 = next_lock_clock_style(s0);
+        let s2 = next_lock_clock_style(s1);
+        let s3 = next_lock_clock_style(s2);
+        let s4 = next_lock_clock_style(s3);
+        assert_ne!(s0, s1);
+        assert_ne!(s1, s2);
+        assert_ne!(s2, s3);
+        assert_eq!(s4, s0);
+    }
+
+    #[test]
+    fn lock_screen_closed_transform_is_zero_alpha() {
+        let (a, _y) = compute_lock_transform(LockPhase::Closed, 0.0, 0.0, 0.0, 1080.0, 1.0);
+        assert!(a <= 0.01);
     }
 }

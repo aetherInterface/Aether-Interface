@@ -1,7 +1,7 @@
 ﻿{
-    "version":  "1.0.4",
-    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v1.0.4/AetherInterface-1.0.4-x64.msi",
-    "sha256":  "964b9ad6b55d64b54586de075b5027d6830a922161667a61f556b9526bfc874f",
-    "published_at":  "2026-12-20",
-    "notes":  "Aether Interface Pro v1.0.4: Pantalla de bloqueo estilo iPhone sin contrasena con fondo de Aether y transicion 240 Hz (Ctrl+Alt+L) + arreglo total en juegos pantalla completa (Rocket League sin cuadro negro ni raton bloqueado)."
+    "version":  "2.1.0",
+    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v2.1.0/AetherInterface-2.1.0-x64.msi",
+    "sha256":  "9e9018c86d92d777da1e4d92ee1f927a607085ec2397eabd70457be5341fdff6",
+    "published_at":  "2026-12-21",
+    "notes":  "Aether Interface Pro v2.1.0 (iOS 26 / macOS 26 Tahoe · Mega Update): Centro de Control 3.5 con silencio rápido de micrófono y brillo hardware DDC/CI + Night Shift, Dynamic Island 6.0 (visualizador de 22 barras, controles en píldora, cronómetro con vueltas, Pomodoro, selector de plan de energía y estante con Quick Look), Mission Control 2.5 (Cuartos 2×2, Dividir 50/50, Maximizar y filtro en vivo), Snap Zones con 11 zonas incluyendo Cuartos 1/4, Quick Look 2.5 (resaltado de código, zoom de imágenes y galería), Spotlight 5.5 (portapapeles fijado, constantes pi/tau/e, unix/epoch, slug, lorem y planes de energía), Siri 4.0 con hasta 3 comandos encadenados, Bloqueo iOS 26 con 3 complicaciones y controles por teclado, Tray Capsule 3.0 con filtro al teclear, Esquinas Activas configurables, Menús Contextuales 2.0 a 240 Hz y 150+ tests automatizados (~11-12 MB RAM)."
 }

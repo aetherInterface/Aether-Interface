@@ -12,7 +12,11 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SPACE, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
@@ -24,16 +28,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{tr, AppConfig, DockMaterial};
 use crate::gfx::{
     accent_contrast_fg, bitmap_and_accent_from_bytes, draw_ios26_glass_slider,
-    draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_polygon_filled,
-    draw_soft_glow_ellipse, draw_squircle_bitmap, draw_text_center, draw_text_left,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_normal, weight_semibold, wide,
-    DCompSurface, GfxContext,
+    draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_soft_glow_ellipse,
+    draw_squircle_bitmap, draw_text_center, draw_text_left, linear_gradient_brush, rgba,
+    solid_brush, weight_bold, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+};
+use crate::icons_vec::{
+    draw_sf_bluetooth, draw_sf_caffeine, draw_sf_capture, draw_sf_check, draw_sf_gamepad,
+    draw_sf_gear, draw_sf_headphones, draw_sf_lock, draw_sf_media_skip, draw_sf_mic, draw_sf_moon,
+    draw_sf_play_pause, draw_sf_power, draw_sf_sparkle, draw_sf_sun, draw_sf_wifi,
 };
 use crate::media_audio::{
     short_audio_device_label, AudioCommand, LiveSystemState, MediaAudioService,
 };
 use crate::shared::AppAction;
-use crate::shell::{get_dpi_scale, get_primary_monitor_rect, launch_path};
+use crate::shell::{
+    get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect, launch_path,
+};
 
 const CC_CLASS: &str = "AetherControlCenter26Wnd";
 const PANEL_W: f32 = 368.0;
@@ -278,6 +288,18 @@ impl BrightnessController {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BentoIcon {
+    Wifi,
+    Bluetooth,
+    Moon,
+    Caffeine,
+    Gamepad,
+    Lock,
+    Capture,
+    Power,
+}
+
 #[derive(Debug, Clone)]
 enum CcHit {
     Wifi,
@@ -288,10 +310,14 @@ enum CcHit {
     LockPc,
     Screenshot,
     PowerDialog,
+    NightShift,
+    MicMuteToggle,
+    TaskManager,
     BrightnessSlider(D2D_RECT_F),
     VolumeSlider(D2D_RECT_F),
     VolumeMuteIcon,
-    CycleAudioOutput,
+    ToggleAudioPicker,
+    SelectAudioDevice(String),
     OpenSoundSettings,
     MediaPrev,
     MediaPlayPause,
@@ -318,11 +344,18 @@ pub struct ControlCenterWindow {
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
+    anchor_x: i32,
+    anchor_y: i32,
+    panel_h: f32,
+    audio_picker_open: bool,
 
     pub visible: bool,
     pub dirty: bool,
     fade_alpha: f32,
+    slide_y: f32,
     last_anim: Instant,
+    eq_phase: f32,
+    last_eq_redraw: Instant,
     mouse_local: Option<(f32, f32)>,
     hits: Vec<(D2D_RECT_F, CcHit)>,
     dragging: Option<DragSlider>,
@@ -333,7 +366,7 @@ pub struct ControlCenterWindow {
     album_bmp: Option<ID2D1Bitmap>,
     album_art_ver: u64,
     album_accent: [u8; 3],
-    last_refresh_key: (u8, bool, u8, bool, u64),
+    last_refresh_key: (u8, bool, bool, u8, bool, u64, usize, usize),
 }
 
 impl ControlCenterWindow {
@@ -378,10 +411,17 @@ impl ControlCenterWindow {
                 dpi_scale: dpi,
                 w_px,
                 h_px,
+                anchor_x: mon.right - 410,
+                anchor_y: mon.bottom - 560,
+                panel_h: PANEL_H,
+                audio_picker_open: false,
                 visible: false,
                 dirty: false,
                 fade_alpha: 1.0,
+                slide_y: 0.0,
                 last_anim: Instant::now(),
+                eq_phase: 0.0,
+                last_eq_redraw: Instant::now(),
                 mouse_local: None,
                 hits: Vec::new(),
                 dragging: None,
@@ -391,13 +431,76 @@ impl ControlCenterWindow {
                 album_bmp: None,
                 album_art_ver: 0,
                 album_accent: [10, 132, 255],
-                last_refresh_key: (255, false, 255, false, 0),
+                last_refresh_key: (255, false, false, 255, false, 0, 0, 0),
             })
         }
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && self.fade_alpha < 0.995
+        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35)
+    }
+
+    pub fn current_brightness_pct(&self) -> u8 {
+        (self.brightness.value() * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+
+    pub fn set_brightness_pct(&mut self, pct: u8) {
+        self.brightness.set(pct.min(100) as u32);
+        self.dirty = true;
+    }
+
+    fn compute_drawer_height(&self, live: &LiveSystemState) -> f32 {
+        if !self.audio_picker_open {
+            return 0.0;
+        }
+        let outs = live.output_devices.len().min(4);
+        let ins = live.input_devices.len().min(3);
+        let rows = (outs + ins).max(1);
+        let section_headers = if ins > 0 { 2.0 } else { 1.0 };
+        (section_headers * 18.0 + rows as f32 * 27.0 + 18.0).min(224.0)
+    }
+
+    fn sync_window_size_for_height(&mut self, cfg: &AppConfig, target_panel_h: f32) {
+        let mon = get_cursor_monitor_rect();
+        let dpi = get_dpi_scale(self.hwnd);
+        self.dpi_scale = dpi;
+        self.panel_h = target_panel_h;
+        let new_w = ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32;
+        let new_h = ((self.panel_h + SHADOW_PAD * 2.0) * dpi).round() as u32;
+
+        let bottom_offset = if cfg.show_tray_capsule {
+            if cfg.hide_taskbar { 64.0 } else { 112.0 }
+        } else if cfg.hide_taskbar {
+            16.0
+        } else {
+            62.0
+        };
+        let x = (mon.right - new_w as i32 - (6.0 * dpi).round() as i32).max(mon.left + 8);
+        let y = (mon.bottom - new_h as i32 - (bottom_offset * dpi).round() as i32)
+            .max(mon.top + 30);
+
+        let size_changed = new_w != self.w_px || new_h != self.h_px || x != self.anchor_x || y != self.anchor_y;
+        self.w_px = new_w;
+        self.h_px = new_h;
+        self.anchor_x = x;
+        self.anchor_y = y;
+
+        if size_changed {
+            if let Some(s) = self.surface.as_mut() {
+                let _ = s.resize_if_needed(self.w_px, self.h_px, dpi);
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    y + (self.slide_y * dpi).round() as i32,
+                    self.w_px as i32,
+                    self.h_px as i32,
+                    SWP_SHOWWINDOW,
+                );
+            }
+        }
     }
 
     pub fn toggle(&mut self, cfg: &AppConfig) {
@@ -409,41 +512,19 @@ impl ControlCenterWindow {
     }
 
     pub fn open(&mut self, cfg: &AppConfig) {
-        let mon = get_primary_monitor_rect();
-        let dpi = get_dpi_scale(self.hwnd);
-        self.dpi_scale = dpi;
-        self.w_px = ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32;
-        self.h_px = ((PANEL_H + SHADOW_PAD * 2.0) * dpi).round() as u32;
-
-        let bottom_offset = if cfg.show_tray_capsule {
-            if cfg.hide_taskbar { 64.0 } else { 112.0 }
-        } else if cfg.hide_taskbar {
-            16.0
-        } else {
-            62.0
-        };
-        let x = (mon.right - self.w_px as i32 - (6.0 * dpi).round() as i32).max(mon.left + 8);
-        let y = (mon.bottom - self.h_px as i32 - (bottom_offset * dpi).round() as i32)
-            .max(mon.top + 36);
-
-        self.visible = true;
+        self.audio_picker_open = false;
+        self.panel_h = PANEL_H;
+        self.slide_y = 14.0;
         self.fade_alpha = 0.08;
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.dragging = None;
+        self.visible = true;
         self.dirty = true;
         self.brightness.request_read();
+        self.sync_window_size_for_height(cfg, PANEL_H);
 
         unsafe {
-            let _ = SetWindowPos(
-                self.hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                self.w_px as i32,
-                self.h_px as i32,
-                SWP_SHOWWINDOW,
-            );
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
         }
@@ -460,6 +541,7 @@ impl ControlCenterWindow {
             }
         }
         self.visible = false;
+        self.audio_picker_open = false;
         self.mouse_local = None;
         self.hits.clear();
         self.album_bmp = None;
@@ -467,6 +549,7 @@ impl ControlCenterWindow {
         self.surface = None; // 0.00 MB RAM while closed!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -493,22 +576,47 @@ impl ControlCenterWindow {
             .clamp(0.001, 0.033);
         self.last_anim = now;
 
-        let mut fade_moved = false;
+        let mut anim_moved = false;
+        let k = 1.0 - (-26.0 * dt).exp();
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-26.0 * dt).exp());
+            self.fade_alpha += (1.0 - self.fade_alpha) * k;
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
             }
-            fade_moved = true;
+            anim_moved = true;
+        }
+        if self.slide_y.abs() > 0.25 {
+            self.slide_y += (0.0 - self.slide_y) * k;
+            if self.slide_y.abs() <= 0.25 {
+                self.slide_y = 0.0;
+            }
+            anim_moved = true;
+        }
+
+        // Gentle live 4-bar equalizer pulse while music is playing (only while Control Center is open!)
+        if live.media.is_playing && self.last_eq_redraw.elapsed() >= Duration::from_millis(85) {
+            self.last_eq_redraw = now;
+            self.eq_phase = (self.eq_phase + 0.52) % std::f32::consts::TAU;
+            self.dirty = true;
+        }
+
+        let drawer_h = self.compute_drawer_height(live);
+        let want_h = PANEL_H + if drawer_h > 0.0 { drawer_h + 8.0 } else { 0.0 };
+        if (want_h - self.panel_h).abs() > 1.0 {
+            self.sync_window_size_for_height(cfg, want_h);
+            self.dirty = true;
         }
 
         let eff_vol = self.effective_volume(live);
         let key = (
             (eff_vol * 100.0).round() as u8,
             live.master_muted,
+            live.mic_muted,
             (self.brightness.value() * 100.0).round() as u8,
             live.media.is_playing,
             live.media.art_version,
+            live.output_devices.len(),
+            live.input_devices.len(),
         );
         if key != self.last_refresh_key {
             self.last_refresh_key = key;
@@ -516,10 +624,11 @@ impl ControlCenterWindow {
         }
 
         if !self.dirty {
-            if fade_moved {
+            if anim_moved {
                 if let Some(s) = self.surface.as_ref() {
                     let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-                    s.present_cached_alpha(a);
+                    let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    s.present_cached_pos_alpha(self.anchor_x, dy, a);
                 }
             }
             return;
@@ -575,7 +684,7 @@ impl ControlCenterWindow {
             left: SHADOW_PAD,
             top: SHADOW_PAD,
             right: SHADOW_PAD + PANEL_W,
-            bottom: SHADOW_PAD + PANEL_H,
+            bottom: SHADOW_PAD + self.panel_h,
         };
 
         // 1. iOS 26 / macOS 26 Liquid Glass Optical Master Surface
@@ -591,17 +700,30 @@ impl ControlCenterWindow {
             weight_bold(),
             fg,
         );
-        let badge_txt = format!(
-            "CPU {:.0}% · RAM {}%",
-            live.telemetry.sys_cpu_pct, live.telemetry.sys_ram_pct
-        );
+        let badge_txt = if live.telemetry.has_battery {
+            format!(
+                "CPU {:.0}% · BAT {}%{}",
+                live.telemetry.sys_cpu_pct,
+                live.telemetry.battery_pct,
+                if live.telemetry.is_charging { " AC" } else { "" }
+            )
+        } else {
+            format!(
+                "CPU {:.0}% · RAM {}%",
+                live.telemetry.sys_cpu_pct, live.telemetry.sys_ram_pct
+            )
+        };
         let badge_r = D2D_RECT_F {
             left: card.right - 146.0,
             top: card.top + 12.0,
             right: card.right - 16.0,
             bottom: card.top + 32.0,
         };
-        if let Some(bb) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.42 } else { 0.08 })) {
+        let badge_hov = self.is_hov(badge_r);
+        if let Some(bb) = solid_brush(
+            &d2d,
+            rgba(255, 255, 255, if light { if badge_hov { 0.60 } else { 0.42 } } else if badge_hov { 0.15 } else { 0.08 }),
+        ) {
             unsafe {
                 d2d.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 10.0, radiusY: 10.0 },
@@ -609,7 +731,8 @@ impl ControlCenterWindow {
                 );
             }
         }
-        draw_text_center(gfx, &d2d, &badge_txt, badge_r, 9.8, weight_semibold(), fg_sub);
+        draw_text_center(gfx, &d2d, &badge_txt, badge_r, 9.8, weight_semibold(), if badge_hov { fg } else { fg_sub });
+        self.hits.push((badge_r, CcHit::TaskManager));
 
         // 3. Top Modular Bento Grid (2 Glass Sub-Cards Side by Side: 164 × 132 each!)
         let pad = 14.0;
@@ -646,19 +769,19 @@ impl ControlCenterWindow {
             draw_liquid_glass_rim(&d2d, box_r, 20.0, 0.28, 0.08, 0.14, 0.9);
         }
 
-        // Left 2×2 Connectivity & Focus Tiles
-        let left_tiles: [(&str, &str, bool, [u8; 3], CcHit); 4] = [
-            ("📶", "Wi-Fi", true, [10, 132, 255], CcHit::Wifi),
-            ("ᛒ", "Bluetooth", true, [56, 152, 255], CcHit::Bluetooth),
+        // Left 2×2 Connectivity & Focus Tiles (Pure Direct2D Apple SF Symbols Vectors!)
+        let left_tiles: [(BentoIcon, &str, bool, [u8; 3], CcHit); 4] = [
+            (BentoIcon::Wifi, "Wi-Fi", true, [10, 132, 255], CcHit::Wifi),
+            (BentoIcon::Bluetooth, "Bluetooth", true, [56, 152, 255], CcHit::Bluetooth),
             (
-                "☾",
+                BentoIcon::Moon,
                 tr(lang, "No Molestar", "Focus DND"),
                 cfg.dnd_enabled,
                 [138, 92, 255],
                 CcHit::DoNotDisturb,
             ),
             (
-                "☕",
+                BentoIcon::Caffeine,
                 tr(lang, "Modo Café", "Caffeine"),
                 keep_awake,
                 [255, 159, 10],
@@ -667,18 +790,18 @@ impl ControlCenterWindow {
         ];
         self.draw_bento_2x2(gfx, &d2d, left_box, &left_tiles, light);
 
-        // Right 2×2 System & Power Tiles
-        let right_tiles: [(&str, &str, bool, [u8; 3], CcHit); 4] = [
+        // Right 2×2 System & Power Tiles (Pure Direct2D Apple SF Symbols Vectors!)
+        let right_tiles: [(BentoIcon, &str, bool, [u8; 3], CcHit); 4] = [
             (
-                "🎮",
+                BentoIcon::Gamepad,
                 tr(lang, "Modo Juego", "Game Mode"),
                 cfg.block_win_key_in_games,
                 [48, 209, 88],
                 CcHit::GameMode,
             ),
-            ("🔒", tr(lang, "Bloquear", "Lock iOS"), false, accent, CcHit::LockPc),
-            ("✂", tr(lang, "Captura", "Capture"), false, [64, 200, 224], CcHit::Screenshot),
-            ("⏻", tr(lang, "Energía", "Power"), false, [255, 69, 58], CcHit::PowerDialog),
+            (BentoIcon::Lock, tr(lang, "Bloquear", "Lock iOS"), false, accent, CcHit::LockPc),
+            (BentoIcon::Capture, tr(lang, "Captura", "Capture"), false, [64, 200, 224], CcHit::Screenshot),
+            (BentoIcon::Power, tr(lang, "Energía", "Power"), false, [255, 69, 58], CcHit::PowerDialog),
         ];
         self.draw_bento_2x2(gfx, &d2d, right_box, &right_tiles, light);
 
@@ -702,10 +825,11 @@ impl ControlCenterWindow {
         }
         draw_liquid_glass_rim(&d2d, sl_box, 20.0, 0.28, 0.08, 0.14, 0.9);
 
+        let ns_w = 54.0;
         let bright_r = D2D_RECT_F {
             left: sl_box.left + 10.0,
             top: sl_box.top + 11.0,
-            right: sl_box.right - 10.0,
+            right: sl_box.right - 10.0 - ns_w - 8.0,
             bottom: sl_box.top + 47.0,
         };
         let b_val = self.brightness.value();
@@ -721,14 +845,58 @@ impl ControlCenterWindow {
         );
         self.hits.push((bright_r, CcHit::BrightnessSlider(bright_r)));
 
+        // Tactile iOS 26 Night Shift Hardware Warm-Filter Toggle Pill beside Brightness!
+        let ns_r = D2D_RECT_F {
+            left: bright_r.right + 8.0,
+            top: sl_box.top + 11.0,
+            right: sl_box.right - 10.0,
+            bottom: sl_box.top + 47.0,
+        };
+        let ns_on = cfg.night_shift_enabled;
+        let ns_hov = self.is_hov(ns_r);
+        let ns_bg = if ns_on {
+            rgba(255, 159, 10, if ns_hov { 0.96 } else { 0.86 })
+        } else if light {
+            rgba(255, 255, 255, if ns_hov { 0.72 } else { 0.50 })
+        } else {
+            rgba(255, 255, 255, if ns_hov { 0.16 } else { 0.09 })
+        };
+        if let Some(nb) = solid_brush(&d2d, ns_bg) {
+            unsafe {
+                d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: ns_r, radiusX: 18.0, radiusY: 18.0 },
+                    &nb,
+                );
+            }
+        }
+        if ns_on {
+            draw_soft_glow_ellipse(&d2d, (ns_r.left + ns_r.right) * 0.5, (ns_r.top + ns_r.bottom) * 0.5, 30.0, 20.0, 255, 168, 48, 0.34);
+        }
+        draw_liquid_glass_rim(&d2d, ns_r, 18.0, if ns_on { 0.54 } else { 0.24 }, 0.08, 0.14, 0.9);
+        draw_sf_sun(
+            gfx,
+            &d2d,
+            (ns_r.left + ns_r.right) * 0.5,
+            (ns_r.top + ns_r.bottom) * 0.5,
+            16.0,
+            if ns_on { rgba(255, 255, 255, 0.99) } else { rgba(255, 196, 92, 0.90) },
+        );
+        self.hits.push((ns_r, CcHit::NightShift));
+
         let vol_r = D2D_RECT_F {
             left: sl_box.left + 10.0,
             top: sl_box.top + 57.0,
-            right: sl_box.right - 10.0,
+            right: sl_box.right - 10.0 - ns_w - 8.0,
             bottom: sl_box.top + 93.0,
         };
         let muted = live.master_muted || eff_vol <= 0.004;
-        let vol_icon = if muted { "🔇" } else if eff_vol > 0.55 { "🔊" } else { "🔉" };
+        let vol_icon = if muted {
+            "VOL_MUTE"
+        } else if eff_vol > 0.48 {
+            "VOL_HIGH"
+        } else {
+            "VOL_LOW"
+        };
         let vol_lbl = if muted {
             tr(lang, "Silencio", "Muted").to_string()
         } else {
@@ -747,6 +915,45 @@ impl ControlCenterWindow {
         let mute_hit = D2D_RECT_F { right: vol_r.left + 36.0, ..vol_r };
         self.hits.push((mute_hit, CcHit::VolumeMuteIcon));
         self.hits.push((vol_r, CcHit::VolumeSlider(vol_r)));
+
+        // Symmetric 1-Click Quick Mic Mute Pill beside Volume Slider (mirrors Night Shift above!)
+        let mic_r = D2D_RECT_F {
+            left: vol_r.right + 8.0,
+            top: sl_box.top + 57.0,
+            right: sl_box.right - 10.0,
+            bottom: sl_box.top + 93.0,
+        };
+        let mic_muted = live.mic_muted;
+        let mic_hov = self.is_hov(mic_r);
+        let mic_bg = if mic_muted {
+            rgba(255, 69, 58, if mic_hov { 0.96 } else { 0.84 })
+        } else if light {
+            rgba(255, 255, 255, if mic_hov { 0.72 } else { 0.50 })
+        } else {
+            rgba(255, 255, 255, if mic_hov { 0.16 } else { 0.09 })
+        };
+        if let Some(mb) = solid_brush(&d2d, mic_bg) {
+            unsafe {
+                d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect: mic_r, radiusX: 18.0, radiusY: 18.0 },
+                    &mb,
+                );
+            }
+        }
+        if mic_muted {
+            draw_soft_glow_ellipse(&d2d, (mic_r.left + mic_r.right) * 0.5, (mic_r.top + mic_r.bottom) * 0.5, 30.0, 20.0, 255, 69, 58, 0.34);
+        }
+        draw_liquid_glass_rim(&d2d, mic_r, 18.0, if mic_muted { 0.54 } else { 0.24 }, 0.08, 0.14, 0.9);
+        draw_sf_mic(
+            gfx,
+            &d2d,
+            (mic_r.left + mic_r.right) * 0.5,
+            (mic_r.top + mic_r.bottom) * 0.5,
+            15.5,
+            mic_muted,
+            if mic_muted { rgba(255, 255, 255, 0.99) } else if light { rgba(22, 26, 36, 0.88) } else { rgba(235, 240, 250, 0.90) },
+        );
+        self.hits.push((mic_r, CcHit::MicMuteToggle));
 
         // 5. Audio Output Quick Switcher Pill (1-Click Switch between Headphones / Speakers!)
         let out_r = D2D_RECT_F {
@@ -777,27 +984,38 @@ impl ControlCenterWindow {
         } else {
             short_audio_device_label(&live.output_device_name)
         };
+        draw_sf_headphones(
+            gfx,
+            &d2d,
+            out_r.left + 21.0,
+            (out_r.top + out_r.bottom) * 0.5,
+            16.5,
+            if self.audio_picker_open { rgba(ar, ag, ab, 1.0) } else { fg },
+        );
         draw_text_left(
             gfx,
             &d2d,
-            &format!("🎧  {}", dev_name),
-            D2D_RECT_F { left: out_r.left + 12.0, top: out_r.top, right: out_r.right - 88.0, bottom: out_r.bottom },
+            &dev_name,
+            D2D_RECT_F { left: out_r.left + 38.0, top: out_r.top, right: out_r.right - 92.0, bottom: out_r.bottom },
             11.4,
             weight_semibold(),
             fg,
         );
-        let switch_lbl = if live.output_devices.len() > 1 {
-            tr(lang, "Cambiar ›", "Switch ›")
+        let has_picker_devices = live.output_devices.len() + live.input_devices.len() > 0;
+        let switch_lbl = if self.audio_picker_open {
+            tr(lang, "Cerrar ˄", "Close ˄")
+        } else if has_picker_devices {
+            tr(lang, "Audio ⌄", "Audio ⌄")
         } else {
             tr(lang, "Sonido ›", "Sound ›")
         };
         let sw_pill = D2D_RECT_F {
-            left: out_r.right - 82.0,
+            left: out_r.right - 84.0,
             top: out_r.top + 7.0,
             right: out_r.right - 8.0,
             bottom: out_r.bottom - 7.0,
         };
-        if let Some(sb) = solid_brush(&d2d, rgba(ar, ag, ab, 0.24)) {
+        if let Some(sb) = solid_brush(&d2d, rgba(ar, ag, ab, if self.audio_picker_open { 0.36 } else { 0.22 })) {
             unsafe {
                 d2d.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT { rect: sw_pill, radiusX: 11.0, radiusY: 11.0 },
@@ -808,19 +1026,171 @@ impl ControlCenterWindow {
         draw_text_center(gfx, &d2d, switch_lbl, sw_pill, 10.2, weight_semibold(), rgba(ar, ag, ab, 1.0));
         self.hits.push((
             out_r,
-            if live.output_devices.len() > 1 {
-                CcHit::CycleAudioOutput
+            if has_picker_devices {
+                CcHit::ToggleAudioPicker
             } else {
                 CcHit::OpenSoundSettings
             },
         ));
 
+        // 5b. Expandable Inline Liquid Glass Audio Output & Input Drawer!
+        let mut cursor_y = out_r.bottom + gap;
+        if self.audio_picker_open && drawer_h > 0.0 {
+            let dr_r = D2D_RECT_F {
+                left: card.left + pad,
+                top: cursor_y,
+                right: card.right - pad,
+                bottom: cursor_y + drawer_h,
+            };
+            if let Some(db) = solid_brush(
+                &d2d,
+                if light { rgba(255, 255, 255, 0.56) } else { rgba(255, 255, 255, 0.055) },
+            ) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: dr_r, radiusX: 18.0, radiusY: 18.0 },
+                        &db,
+                    );
+                }
+            }
+            draw_liquid_glass_rim(&d2d, dr_r, 18.0, 0.28, 0.08, 0.14, 0.9);
+
+            let mut dy = dr_r.top + 8.0;
+            // Output devices section
+            if !live.output_devices.is_empty() {
+                draw_text_left(
+                    gfx,
+                    &d2d,
+                    tr(lang, "SALIDA DE AUDIO", "AUDIO OUTPUT"),
+                    D2D_RECT_F { left: dr_r.left + 12.0, top: dy, right: dr_r.right - 12.0, bottom: dy + 15.0 },
+                    8.8,
+                    weight_bold(),
+                    fg_sub,
+                );
+                dy += 17.0;
+                for dev in live.output_devices.iter().take(4) {
+                    let row_r = D2D_RECT_F {
+                        left: dr_r.left + 6.0,
+                        top: dy,
+                        right: dr_r.right - 6.0,
+                        bottom: dy + 25.0,
+                    };
+                    let hov = self.is_hov(row_r);
+                    if dev.is_default || hov {
+                        let c = if dev.is_default {
+                            rgba(ar, ag, ab, 0.24)
+                        } else if light {
+                            rgba(255, 255, 255, 0.58)
+                        } else {
+                            rgba(255, 255, 255, 0.09)
+                        };
+                        if let Some(rb) = solid_brush(&d2d, c) {
+                            unsafe {
+                                d2d.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT { rect: row_r, radiusX: 9.0, radiusY: 9.0 },
+                                    &rb,
+                                );
+                            }
+                        }
+                    }
+                    let rcy = (row_r.top + row_r.bottom) * 0.5;
+                    draw_sf_headphones(
+                        gfx,
+                        &d2d,
+                        row_r.left + 14.0,
+                        rcy,
+                        13.0,
+                        if dev.is_default { rgba(ar, ag, ab, 1.0) } else { fg_sub },
+                    );
+                    draw_text_left(
+                        gfx,
+                        &d2d,
+                        &short_audio_device_label(&dev.name),
+                        D2D_RECT_F { left: row_r.left + 28.0, top: row_r.top, right: row_r.right - 26.0, bottom: row_r.bottom },
+                        10.8,
+                        if dev.is_default { weight_semibold() } else { weight_normal() },
+                        fg,
+                    );
+                    if dev.is_default {
+                        draw_sf_check(gfx, &d2d, row_r.right - 14.0, rcy, 12.5, rgba(ar, ag, ab, 1.0));
+                    }
+                    self.hits.push((row_r, CcHit::SelectAudioDevice(dev.id.clone())));
+                    dy += 27.0;
+                }
+            }
+            // Input devices section (Microphones)
+            if !live.input_devices.is_empty() {
+                dy += 2.0;
+                draw_text_left(
+                    gfx,
+                    &d2d,
+                    tr(lang, "MICRÓFONO", "MICROPHONE"),
+                    D2D_RECT_F { left: dr_r.left + 12.0, top: dy, right: dr_r.right - 12.0, bottom: dy + 15.0 },
+                    8.8,
+                    weight_bold(),
+                    fg_sub,
+                );
+                dy += 17.0;
+                for dev in live.input_devices.iter().take(3) {
+                    let row_r = D2D_RECT_F {
+                        left: dr_r.left + 6.0,
+                        top: dy,
+                        right: dr_r.right - 6.0,
+                        bottom: dy + 25.0,
+                    };
+                    let hov = self.is_hov(row_r);
+                    if dev.is_default || hov {
+                        let c = if dev.is_default {
+                            rgba(48, 209, 88, 0.22)
+                        } else if light {
+                            rgba(255, 255, 255, 0.58)
+                        } else {
+                            rgba(255, 255, 255, 0.09)
+                        };
+                        if let Some(rb) = solid_brush(&d2d, c) {
+                            unsafe {
+                                d2d.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT { rect: row_r, radiusX: 9.0, radiusY: 9.0 },
+                                    &rb,
+                                );
+                            }
+                        }
+                    }
+                    let rcy = (row_r.top + row_r.bottom) * 0.5;
+                    draw_sf_mic(
+                        gfx,
+                        &d2d,
+                        row_r.left + 14.0,
+                        rcy,
+                        13.0,
+                        false,
+                        if dev.is_default { rgba(48, 209, 88, 1.0) } else { fg_sub },
+                    );
+                    draw_text_left(
+                        gfx,
+                        &d2d,
+                        &short_audio_device_label(&dev.name),
+                        D2D_RECT_F { left: row_r.left + 28.0, top: row_r.top, right: row_r.right - 26.0, bottom: row_r.bottom },
+                        10.8,
+                        if dev.is_default { weight_semibold() } else { weight_normal() },
+                        fg,
+                    );
+                    if dev.is_default {
+                        draw_sf_check(gfx, &d2d, row_r.right - 14.0, rcy, 12.5, rgba(48, 209, 88, 1.0));
+                    }
+                    self.hits.push((row_r, CcHit::SelectAudioDevice(dev.id.clone())));
+                    dy += 27.0;
+                }
+            }
+            cursor_y = dr_r.bottom + 8.0;
+        }
+
         // 6. Compact iOS 26 Now Playing Liquid Glass Card
         let med_r = D2D_RECT_F {
             left: card.left + pad,
-            top: out_r.bottom + gap,
+            top: cursor_y,
             right: card.right - pad,
-            bottom: out_r.bottom + gap + 76.0,
+            bottom: cursor_y + 76.0,
         };
         if let Some(mb) = solid_brush(
             &d2d,
@@ -894,15 +1264,35 @@ impl ControlCenterWindow {
             fg_sub,
         );
 
-        // Media transport buttons
+        // Live 4-bar Apple Music spectrum equalizer badge when actively playing
+        if live.media.is_playing {
+            let eq_x = art_r.right + 12.0;
+            let eq_base_y = med_r.bottom - 11.0;
+            if let Some(eb) = solid_brush(&d2d, rgba(mr.max(80), mg.max(120), mb_c.max(160), 0.94)) {
+                for b in 0..4 {
+                    let h = 3.5 + ((self.eq_phase + b as f32 * 1.15).sin() * 0.5 + 0.5) * 7.5;
+                    let r = D2D_RECT_F {
+                        left: eq_x + b as f32 * 4.2,
+                        top: eq_base_y - h,
+                        right: eq_x + b as f32 * 4.2 + 2.4,
+                        bottom: eq_base_y,
+                    };
+                    unsafe {
+                        d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 1.2, radiusY: 1.2 }, &eb);
+                    }
+                }
+            }
+        }
+
+        // Media transport buttons (Pure Direct2D Apple SF Symbols Vectors!)
         let mcy = (med_r.top + med_r.bottom) * 0.5;
         let prev_r = D2D_RECT_F { left: med_r.right - 108.0, top: mcy - 15.0, right: med_r.right - 78.0, bottom: mcy + 15.0 };
         let play_r = D2D_RECT_F { left: med_r.right - 74.0, top: mcy - 17.0, right: med_r.right - 40.0, bottom: mcy + 17.0 };
         let next_r = D2D_RECT_F { left: med_r.right - 36.0, top: mcy - 15.0, right: med_r.right - 8.0, bottom: mcy + 15.0 };
 
-        for (r, glyph, act) in [
-            (prev_r, "⏮", CcHit::MediaPrev),
-            (next_r, "⏭", CcHit::MediaNext),
+        for (r, is_next, act) in [
+            (prev_r, false, CcHit::MediaPrev),
+            (next_r, true, CcHit::MediaNext),
         ] {
             if self.is_hov(r) {
                 if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
@@ -911,7 +1301,7 @@ impl ControlCenterWindow {
                     }
                 }
             }
-            draw_text_center(gfx, &d2d, glyph, r, 13.0, weight_bold(), fg);
+            draw_sf_media_skip(gfx, &d2d, (r.left + r.right) * 0.5, mcy, 15.5, is_next, fg);
             self.hits.push((r, act));
         }
 
@@ -924,39 +1314,15 @@ impl ControlCenterWindow {
                 );
             }
         }
-        if live.media.is_playing {
-            if let Some(db) = solid_brush(&d2d, rgba(14, 16, 24, 0.96)) {
-                unsafe {
-                    d2d.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: pcx - 4.5, top: mcy - 6.0, right: pcx - 1.3, bottom: mcy + 6.0 }, radiusX: 1.4, radiusY: 1.4 },
-                        &db,
-                    );
-                    d2d.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: pcx + 1.3, top: mcy - 6.0, right: pcx + 4.5, bottom: mcy + 6.0 }, radiusX: 1.4, radiusY: 1.4 },
-                        &db,
-                    );
-                }
-            }
-        } else {
-            draw_polygon_filled(
-                gfx,
-                &d2d,
-                &[
-                    D2D_POINT_2F { x: pcx - 3.8, y: mcy - 6.2 },
-                    D2D_POINT_2F { x: pcx + 6.2, y: mcy },
-                    D2D_POINT_2F { x: pcx - 3.8, y: mcy + 6.2 },
-                ],
-                rgba(14, 16, 24, 0.96),
-            );
-        }
+        draw_sf_play_pause(gfx, &d2d, pcx, mcy, 16.5, live.media.is_playing, rgba(14, 16, 24, 0.96));
         self.hits.push((play_r, CcHit::MediaPlayPause));
 
-        // 7. Bottom Footer Quick Pills (Siri · Ajustes · Barra Win)
+        // 7. Bottom Footer Quick Pills (Siri · Ajustes · Barra Win) with Vector Icons
         let fy = med_r.bottom + gap;
         let btn_w = (PANEL_W - pad * 2.0 - 12.0) / 3.0;
         let foot_btns = [
-            (0, tr(lang, "✦ Siri", "✦ Siri"), CcHit::Siri, true),
-            (1, tr(lang, "⚙ Ajustes", "⚙ Settings"), CcHit::Settings, false),
+            (0, "Siri", CcHit::Siri, 1u8),
+            (1, tr(lang, "Ajustes", "Settings"), CcHit::Settings, 2u8),
             (
                 2,
                 if cfg.hide_taskbar {
@@ -965,14 +1331,14 @@ impl ControlCenterWindow {
                     tr(lang, "Ocultar Win", "Hide Bar")
                 },
                 CcHit::ToggleTaskbar,
-                false,
+                0u8,
             ),
         ];
-        for (i, lbl, act, is_siri) in foot_btns {
+        for (i, lbl, act, icon_kind) in foot_btns {
             let bx = card.left + pad + i as f32 * (btn_w + 6.0);
             let br = D2D_RECT_F { left: bx, top: fy, right: bx + btn_w, bottom: fy + 32.0 };
             let hov = self.is_hov(br);
-            if is_siri {
+            if icon_kind == 1 {
                 if let Some(sb) = linear_gradient_brush(
                     &d2d,
                     D2D_POINT_2F { x: br.left, y: br.top },
@@ -997,13 +1363,42 @@ impl ControlCenterWindow {
                 }
             }
             draw_liquid_glass_rim(&d2d, br, 14.0, 0.28, 0.08, 0.14, 0.85);
-            draw_text_center(gfx, &d2d, lbl, br, 11.0, weight_semibold(), fg);
+            let bcy = (br.top + br.bottom) * 0.5;
+            if icon_kind == 1 {
+                draw_sf_sparkle(gfx, &d2d, br.left + 27.0, bcy, 13.0, rgba(255, 255, 255, 0.98));
+                draw_text_left(
+                    gfx,
+                    &d2d,
+                    lbl,
+                    D2D_RECT_F { left: br.left + 38.0, top: br.top, right: br.right - 6.0, bottom: br.bottom },
+                    11.0,
+                    weight_semibold(),
+                    fg,
+                );
+            } else if icon_kind == 2 {
+                draw_sf_gear(gfx, &d2d, br.left + 21.0, bcy, 13.5, fg);
+                draw_text_left(
+                    gfx,
+                    &d2d,
+                    lbl,
+                    D2D_RECT_F { left: br.left + 33.0, top: br.top, right: br.right - 6.0, bottom: br.bottom },
+                    11.0,
+                    weight_semibold(),
+                    fg,
+                );
+            } else {
+                draw_text_center(gfx, &d2d, lbl, br, 11.0, weight_semibold(), fg);
+            }
             self.hits.push((br, act));
         }
 
         if let Some(s) = self.surface.as_ref() {
             let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-            s.end_draw_and_present_alpha(gfx, a);
+            let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+            unsafe {
+                let _ = s.d2d.EndDraw(None, None);
+            }
+            s.present_cached_pos_alpha(self.anchor_x, dy, a);
         }
     }
 
@@ -1012,7 +1407,7 @@ impl ControlCenterWindow {
         gfx: &mut GfxContext,
         d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
         box_r: D2D_RECT_F,
-        tiles: &[(&str, &str, bool, [u8; 3], CcHit); 4],
+        tiles: &[(BentoIcon, &str, bool, [u8; 3], CcHit); 4],
         light: bool,
     ) {
         let pad = 8.0;
@@ -1020,7 +1415,7 @@ impl ControlCenterWindow {
         let cell_w = ((box_r.right - box_r.left) - pad * 2.0 - gap) * 0.5;
         let cell_h = ((box_r.bottom - box_r.top) - pad * 2.0 - gap) * 0.5;
 
-        for (i, (glyph, label, active, color, act)) in tiles.iter().enumerate() {
+        for (i, (icon, label, active, color, act)) in tiles.iter().enumerate() {
             let col = (i % 2) as f32;
             let row = (i / 2) as f32;
             let r = D2D_RECT_F {
@@ -1076,20 +1471,23 @@ impl ControlCenterWindow {
             } else {
                 rgba(255, 255, 255, 0.92)
             };
-            draw_text_center(
-                gfx,
-                d2d,
-                glyph,
-                D2D_RECT_F { left: r.left, top: r.top + 4.0, right: r.right, bottom: r.top + 31.0 },
-                16.0,
-                weight_bold(),
-                txt_col,
-            );
+            let icx = (r.left + r.right) * 0.5;
+            let icy = r.top + 19.0;
+            match icon {
+                BentoIcon::Wifi => draw_sf_wifi(gfx, d2d, icx, icy, 17.5, txt_col),
+                BentoIcon::Bluetooth => draw_sf_bluetooth(gfx, d2d, icx, icy, 17.5, txt_col),
+                BentoIcon::Moon => draw_sf_moon(gfx, d2d, icx, icy, 16.5, txt_col),
+                BentoIcon::Caffeine => draw_sf_caffeine(gfx, d2d, icx, icy, 16.5, txt_col),
+                BentoIcon::Gamepad => draw_sf_gamepad(gfx, d2d, icx, icy, 17.5, txt_col),
+                BentoIcon::Lock => draw_sf_lock(gfx, d2d, icx, icy, 16.5, txt_col),
+                BentoIcon::Capture => draw_sf_capture(gfx, d2d, icx, icy, 16.5, txt_col),
+                BentoIcon::Power => draw_sf_power(gfx, d2d, icx, icy, 16.5, if *active { txt_col } else { rgba(255, 92, 84, 0.96) }),
+            }
             draw_text_center(
                 gfx,
                 d2d,
                 label,
-                D2D_RECT_F { left: r.left + 2.0, top: r.top + 31.0, right: r.right - 2.0, bottom: r.bottom - 3.0 },
+                D2D_RECT_F { left: r.left + 2.0, top: r.top + 32.0, right: r.right - 2.0, bottom: r.bottom - 3.0 },
                 9.4,
                 weight_semibold(),
                 txt_col,
@@ -1145,8 +1543,37 @@ impl ControlCenterWindow {
                 }
             }
             WM_KEYDOWN => {
-                if wparam.0 as u16 == VK_ESCAPE.0 {
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
                     self.close();
+                } else if vk == VK_LEFT.0 || vk == VK_RIGHT.0 {
+                    let step = if vk == VK_RIGHT.0 { 0.05 } else { -0.05 };
+                    let next = (self.effective_volume(live) + step).clamp(0.0, 1.0);
+                    self.optimistic_vol = Some((next, Instant::now()));
+                    media_svc.send(AudioCommand::SetMasterVolume(next));
+                    self.dirty = true;
+                } else if vk == VK_UP.0 || vk == VK_DOWN.0 {
+                    let cur = self.current_brightness_pct() as i32;
+                    let next = (cur + if vk == VK_UP.0 { 5 } else { -5 }).clamp(5, 100) as u8;
+                    self.set_brightness_pct(next);
+                } else if vk == VK_SPACE.0 {
+                    media_svc.send(AudioCommand::MediaPlayPause);
+                    self.dirty = true;
+                } else if vk == b'N' as u16 {
+                    actions.push(AppAction::ToggleNightShift);
+                    self.dirty = true;
+                } else if vk == b'D' as u16 {
+                    actions.push(AppAction::ToggleDoNotDisturb);
+                    self.dirty = true;
+                } else if vk == b'M' as u16 {
+                    media_svc.send(AudioCommand::ToggleMasterMute);
+                    self.dirty = true;
+                } else if vk == b'V' as u16 {
+                    media_svc.send(AudioCommand::ToggleMicMute);
+                    self.dirty = true;
+                } else if vk == b'C' as u16 {
+                    self.close();
+                    actions.push(AppAction::StartColorPicker);
                 }
             }
             WM_MOUSEMOVE => {
@@ -1222,6 +1649,18 @@ impl ControlCenterWindow {
                             self.close();
                             actions.push(AppAction::OpenPowerDialog);
                         }
+                        CcHit::NightShift => {
+                            actions.push(AppAction::ToggleNightShift);
+                            self.dirty = true;
+                        }
+                        CcHit::MicMuteToggle => {
+                            media_svc.send(AudioCommand::ToggleMicMute);
+                            self.dirty = true;
+                        }
+                        CcHit::TaskManager => {
+                            self.close();
+                            launch_path("taskmgr.exe", "");
+                        }
                         CcHit::BrightnessSlider(r) => {
                             let drag = DragSlider::Brightness(r);
                             self.dragging = Some(drag);
@@ -1244,17 +1683,13 @@ impl ControlCenterWindow {
                             }
                             self.apply_slider_drag(drag, lx, media_svc);
                         }
-                        CcHit::CycleAudioOutput => {
-                            if live.output_devices.len() > 1 {
-                                let cur_idx = live
-                                    .output_devices
-                                    .iter()
-                                    .position(|d| d.is_default)
-                                    .unwrap_or(0);
-                                let next_dev = &live.output_devices[(cur_idx + 1) % live.output_devices.len()];
-                                media_svc.send(AudioCommand::SetDefaultAudioDevice(next_dev.id.clone()));
-                                self.dirty = true;
-                            }
+                        CcHit::ToggleAudioPicker => {
+                            self.audio_picker_open = !self.audio_picker_open;
+                            self.dirty = true;
+                        }
+                        CcHit::SelectAudioDevice(dev_id) => {
+                            media_svc.send(AudioCommand::SetDefaultAudioDevice(dev_id));
+                            self.dirty = true;
                         }
                         CcHit::OpenSoundSettings => {
                             self.close();
@@ -1295,5 +1730,36 @@ unsafe extern "system" fn control_center_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_center_panel_constants_are_clean_and_proportional() {
+        assert!(PANEL_W >= 320.0 && PANEL_W <= 420.0);
+        assert!(SHADOW_PAD >= 12.0);
+    }
+
+    #[test]
+    fn control_center_slider_rows_align_symmetrically_with_side_pills() {
+        let sl_w = PANEL_W - 28.0;
+        let pill_w = 54.0;
+        let slider_w = sl_w - 20.0 - pill_w - 8.0;
+        assert!(slider_w >= 200.0, "Sliders need comfortable drag width: {}", slider_w);
+    }
+
+    #[test]
+    fn control_center_audio_drawer_height_scales_cleanly_within_cap() {
+        let calc = |outs: usize, ins: usize| -> f32 {
+            let rows = (outs.min(4) + ins.min(3)).max(1);
+            let headers = if ins.min(3) > 0 { 2.0 } else { 1.0 };
+            (headers * 18.0 + rows as f32 * 27.0 + 18.0).min(224.0)
+        };
+        assert!(calc(1, 0) >= 60.0);
+        assert!(calc(4, 3) <= 224.0);
+        assert!(calc(2, 1) > calc(1, 0));
     }
 }

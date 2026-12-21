@@ -699,39 +699,32 @@ pub fn draw_ios26_glass_slider(
     } else {
         rgba(255, 255, 255, 0.88)
     };
-    if icon_glyph == "SUN" {
-        // Crisp vector Apple iOS 26 Brightness Sun (center disc + 8 radial rays!)
-        let cx = rect.left + h * 0.54;
-        let cy = (rect.top + rect.bottom) * 0.5;
-        if let Some(sb) = solid_brush(d2d, icon_col) {
-            unsafe {
-                d2d.FillEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 4.1, radiusY: 4.1 },
-                    &sb,
-                );
-                for k in 0..8 {
-                    let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
-                    let (ca, sa) = (ang.cos(), ang.sin());
-                    d2d.DrawLine(
-                        D2D_POINT_2F { x: cx + ca * 6.0, y: cy + sa * 6.0 },
-                        D2D_POINT_2F { x: cx + ca * 8.2, y: cy + sa * 8.2 },
-                        &sb,
-                        1.6,
-                        &gfx.round_stroke,
-                    );
-                }
-            }
+    let cx = rect.left + h * 0.54;
+    let cy = (rect.top + rect.bottom) * 0.5;
+    match icon_glyph {
+        "SUN" => {
+            crate::icons_vec::draw_sf_sun(gfx, d2d, cx, cy, 17.0, icon_col);
         }
-    } else {
-        draw_text_center(
-            gfx,
-            d2d,
-            icon_glyph,
-            D2D_RECT_F { left: rect.left + 6.0, top: rect.top, right: rect.left + h + 2.0, bottom: rect.bottom },
-            13.5,
-            weight_semibold(),
-            icon_col,
-        );
+        "VOL_MUTE" => {
+            crate::icons_vec::draw_sf_speaker(gfx, d2d, cx, cy, 16.5, 0.0, true, icon_col);
+        }
+        "VOL_LOW" => {
+            crate::icons_vec::draw_sf_speaker(gfx, d2d, cx, cy, 16.5, 0.28, false, icon_col);
+        }
+        "VOL_HIGH" => {
+            crate::icons_vec::draw_sf_speaker(gfx, d2d, cx, cy, 16.5, 0.85, false, icon_col);
+        }
+        _ => {
+            draw_text_center(
+                gfx,
+                d2d,
+                icon_glyph,
+                D2D_RECT_F { left: rect.left + 6.0, top: rect.top, right: rect.left + h + 2.0, bottom: rect.bottom },
+                13.5,
+                weight_semibold(),
+                icon_col,
+            );
+        }
     }
 
     let right_filled = frac > 0.82;
@@ -849,6 +842,13 @@ pub fn draw_glass_card(
         )
     } else {
         match style {
+            WidgetStyle::LiquidClear => (
+                rgba(36, 44, 68, 0.34),
+                rgba(14, 18, 30, 0.44),
+                rgba(240, 250, 255, 0.46),
+                rgba(255, 255, 255, 0.22),
+                rgba(240, 250, 255, 0.68),
+            ),
             WidgetStyle::Glass => (
                 rgba(30, 34, 48, 0.78),
                 rgba(15, 17, 27, 0.86),
@@ -2533,4 +2533,38 @@ pub fn save_file_dialog(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_normalizes_byte_channels_and_preserves_alpha() {
+        let c = rgba(255, 128, 0, 0.75);
+        assert!((c.r - 1.0).abs() < 0.001);
+        assert!((c.g - (128.0 / 255.0)).abs() < 0.002);
+        assert!(c.b.abs() < 0.001);
+        assert!((c.a - 0.75).abs() < 0.001);
+    }
+
+    #[test]
+    fn wide_encodes_utf16_with_single_null_terminator() {
+        let w = wide("Aether ✨");
+        assert_eq!(*w.last().unwrap(), 0u16);
+        assert_eq!(String::from_utf16_lossy(&w[..w.len() - 1]), "Aether ✨");
+    }
+
+    #[test]
+    fn sample_pbgra_bilinear_interpolates_midpoint_cleanly() {
+        let img = [
+            0u8, 0, 0, 0, 200, 100, 50, 200,
+            0, 0, 0, 0, 200, 100, 50, 200,
+        ];
+        let mid = sample_pbgra_bilinear(&img, 2, 2, 0.5, 0.5);
+        assert!((mid[0] - 100.0).abs() < 1.0);
+        assert!((mid[1] - 50.0).abs() < 1.0);
+        assert!((mid[2] - 25.0).abs() < 1.0);
+        assert!((mid[3] - 100.0).abs() < 1.0);
+    }
 }

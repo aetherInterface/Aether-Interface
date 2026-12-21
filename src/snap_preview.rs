@@ -28,6 +28,8 @@ pub struct SnapGhostOverlay {
     hwnd: HWND,
     surface: Option<DCompSurface>,
     active: bool,
+    persistent: bool,
+    last_persistent_rect: RECT,
     started_at: Instant,
 }
 
@@ -66,16 +68,41 @@ impl SnapGhostOverlay {
                 hwnd,
                 surface: None,
                 active: false,
+                persistent: false,
+                last_persistent_rect: RECT::default(),
                 started_at: Instant::now(),
             })
         }
     }
 
     pub fn is_animating(&self) -> bool {
-        self.active
+        self.active && !self.persistent
+    }
+
+    /// Shows a persistent translucent Liquid Glass preview while hovering a Drag-to-Top Snap Zone!
+    pub fn show_persistent(&mut self, gfx: &mut GfxContext, rc: RECT, accent_rgb: [u8; 3], label: &str) {
+        if self.persistent && self.active && self.last_persistent_rect == rc {
+            return;
+        }
+        self.last_persistent_rect = rc;
+        self.flash(gfx, rc, accent_rgb, label);
+        self.persistent = true;
+    }
+
+    pub fn hide_persistent(&mut self) {
+        if !self.persistent {
+            return;
+        }
+        self.persistent = false;
+        self.active = false;
+        self.surface = None; // 0.00 MB RAM!
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
     }
 
     pub fn flash(&mut self, gfx: &mut GfxContext, rc: RECT, accent_rgb: [u8; 3], label: &str) {
+        self.persistent = false;
         let w_px = (rc.right - rc.left).max(64) as u32;
         let h_px = (rc.bottom - rc.top).max(64) as u32;
         unsafe {
@@ -160,7 +187,7 @@ impl SnapGhostOverlay {
     }
 
     pub fn tick(&mut self) {
-        if !self.active {
+        if !self.active || self.persistent {
             return;
         }
         let t = self.started_at.elapsed().as_secs_f32() / TOTAL_DURATION_SECS;

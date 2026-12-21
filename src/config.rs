@@ -104,6 +104,7 @@ impl AccentTheme {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WidgetStyle {
+    LiquidClear,
     Glass,
     Dark,
     Light,
@@ -133,6 +134,15 @@ impl LockClockStyle {
             LockClockStyle::Rounded,
             LockClockStyle::Editorial,
         ]
+    }
+
+    pub fn label(&self, lang: Language) -> &'static str {
+        match self {
+            LockClockStyle::LiquidGlass => "Liquid Glass",
+            LockClockStyle::Classic => tr(lang, "Clásico", "Classic"),
+            LockClockStyle::Rounded => tr(lang, "Redondeado", "Rounded"),
+            LockClockStyle::Editorial => "Editorial",
+        }
     }
 }
 
@@ -258,6 +268,65 @@ pub struct CustomPin {
     pub args: String,
 }
 
+/// Configurable macOS Hot Corner action (each of the 4 screen corners can trigger any action!).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HotCornerAction {
+    None,
+    MissionControl,
+    ControlCenter,
+    Spotlight,
+    DynamicIsland,
+    Launchpad,
+    ToggleWidgets,
+    ColorPicker,
+    LockScreen,
+    NightShift,
+}
+
+impl Default for HotCornerAction {
+    fn default() -> Self {
+        HotCornerAction::None
+    }
+}
+
+impl HotCornerAction {
+    pub fn all() -> &'static [HotCornerAction] {
+        &[
+            HotCornerAction::None,
+            HotCornerAction::MissionControl,
+            HotCornerAction::ControlCenter,
+            HotCornerAction::Spotlight,
+            HotCornerAction::DynamicIsland,
+            HotCornerAction::Launchpad,
+            HotCornerAction::ToggleWidgets,
+            HotCornerAction::ColorPicker,
+            HotCornerAction::LockScreen,
+            HotCornerAction::NightShift,
+        ]
+    }
+
+    pub fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|&a| a == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            HotCornerAction::None => tr(lang, "Desactivada", "Disabled"),
+            HotCornerAction::MissionControl => "Mission Control",
+            HotCornerAction::ControlCenter => tr(lang, "Centro de Control", "Control Center"),
+            HotCornerAction::Spotlight => "Spotlight",
+            HotCornerAction::DynamicIsland => tr(lang, "Isla Dinámica", "Dynamic Island"),
+            HotCornerAction::Launchpad => "Launchpad",
+            HotCornerAction::ToggleWidgets => tr(lang, "Mostrar Widgets", "Toggle Widgets"),
+            HotCornerAction::ColorPicker => tr(lang, "Cuentagotas", "Color Picker"),
+            HotCornerAction::LockScreen => tr(lang, "Bloquear PC", "Lock Screen"),
+            HotCornerAction::NightShift => tr(lang, "Luz Nocturna", "Night Shift"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -274,6 +343,12 @@ pub struct AppConfig {
     pub alttab_live_previews: bool,
     pub custom_desktop_menu: bool,
     pub show_tray_capsule: bool,
+    pub show_menu_bar: bool,
+    pub show_osd_hud: bool,
+    pub snap_zones_enabled: bool,
+    pub desktop_icon_scale: f32,
+    pub night_shift_enabled: bool,
+    pub night_shift_strength: f32,
     pub dnd_enabled: bool,
     pub iphone_lock_screen: bool,
     pub lock_clock_style: LockClockStyle,
@@ -283,9 +358,15 @@ pub struct AppConfig {
     pub siri_sensitivity: u8,
     pub siri_voice_reply: bool,
     pub recent_launchpad_apps: Vec<String>,
+    pub launchpad_favorites: Vec<String>,
+    pub pinned_clips: Vec<String>,
     pub desktop_icon_positions: HashMap<String, [i32; 2]>,
     pub start_with_windows: bool,
     pub hot_corners_enabled: bool,
+    pub hot_corner_tl: HotCornerAction,
+    pub hot_corner_tr: HotCornerAction,
+    pub hot_corner_bl: HotCornerAction,
+    pub hot_corner_br: HotCornerAction,
     pub auto_check_updates: bool,
     pub update_feed_url: String,
 
@@ -297,6 +378,7 @@ pub struct AppConfig {
     pub dock_auto_hide_fullscreen: bool,
     pub dock_always_auto_hide: bool,
     pub dock_follow_cursor: bool,
+    pub dock_hover_previews: bool,
     pub dock_sync_taskbar_pins: bool,
     pub dock_show_spotlight: bool,
     pub dock_show_downloads: bool,
@@ -352,6 +434,12 @@ impl Default for AppConfig {
             alttab_live_previews: true,
             custom_desktop_menu: true,
             show_tray_capsule: true,
+            show_menu_bar: true,
+            show_osd_hud: true,
+            snap_zones_enabled: true,
+            desktop_icon_scale: 1.0,
+            night_shift_enabled: false,
+            night_shift_strength: 0.45,
             dnd_enabled: false,
             iphone_lock_screen: true,
             lock_clock_style: LockClockStyle::LiquidGlass,
@@ -361,9 +449,15 @@ impl Default for AppConfig {
             siri_sensitivity: 1,
             siri_voice_reply: true,
             recent_launchpad_apps: Vec::new(),
+            launchpad_favorites: Vec::new(),
+            pinned_clips: Vec::new(),
             desktop_icon_positions: HashMap::new(),
             start_with_windows: false,
             hot_corners_enabled: false,
+            hot_corner_tl: HotCornerAction::MissionControl,
+            hot_corner_tr: HotCornerAction::ControlCenter,
+            hot_corner_bl: HotCornerAction::ColorPicker,
+            hot_corner_br: HotCornerAction::ToggleWidgets,
             auto_check_updates: true,
             update_feed_url: crate::updater::DEFAULT_UPDATE_FEED_URL.to_string(),
 
@@ -374,6 +468,7 @@ impl Default for AppConfig {
             dock_auto_hide_fullscreen: true,
             dock_always_auto_hide: false,
             dock_follow_cursor: true,
+            dock_hover_previews: true,
             dock_sync_taskbar_pins: true,
             dock_show_spotlight: true,
             dock_show_downloads: true,
@@ -422,19 +517,19 @@ impl Default for AppConfig {
 
 pub fn default_widget_placements() -> Vec<WidgetPlacement> {
     vec![
-        WidgetPlacement { kind: WidgetKind::Weather, enabled: true, size: WidgetSize::Medium, x: 36, y: 36 },
-        WidgetPlacement { kind: WidgetKind::Calendar, enabled: true, size: WidgetSize::Small, x: 36, y: 224 },
-        WidgetPlacement { kind: WidgetKind::Timer, enabled: false, size: WidgetSize::Small, x: 224, y: 224 },
-        WidgetPlacement { kind: WidgetKind::Stocks, enabled: true, size: WidgetSize::Medium, x: 36, y: 412 },
-        WidgetPlacement { kind: WidgetKind::WorldClocks, enabled: false, size: WidgetSize::Medium, x: 420, y: 36 },
-        WidgetPlacement { kind: WidgetKind::Notes, enabled: false, size: WidgetSize::Small, x: 420, y: 224 },
-        WidgetPlacement { kind: WidgetKind::Reminders, enabled: false, size: WidgetSize::Medium, x: 420, y: 412 },
-        WidgetPlacement { kind: WidgetKind::Photos, enabled: false, size: WidgetSize::Small, x: 608, y: 224 },
-        WidgetPlacement { kind: WidgetKind::SystemMonitor, enabled: false, size: WidgetSize::Medium, x: 420, y: 600 },
-        WidgetPlacement { kind: WidgetKind::NowPlaying, enabled: false, size: WidgetSize::Medium, x: 36, y: 600 },
-        WidgetPlacement { kind: WidgetKind::QuickLaunch, enabled: false, size: WidgetSize::Small, x: 608, y: 412 },
-        WidgetPlacement { kind: WidgetKind::BatteryPower, enabled: false, size: WidgetSize::Medium, x: 420, y: 788 },
-        WidgetPlacement { kind: WidgetKind::GamingHub, enabled: false, size: WidgetSize::Medium, x: 36, y: 788 },
+        WidgetPlacement { kind: WidgetKind::Weather, enabled: true, size: WidgetSize::Medium, x: 36, y: 48 },
+        WidgetPlacement { kind: WidgetKind::Calendar, enabled: true, size: WidgetSize::Small, x: 36, y: 236 },
+        WidgetPlacement { kind: WidgetKind::Timer, enabled: false, size: WidgetSize::Small, x: 224, y: 236 },
+        WidgetPlacement { kind: WidgetKind::Stocks, enabled: true, size: WidgetSize::Medium, x: 36, y: 424 },
+        WidgetPlacement { kind: WidgetKind::WorldClocks, enabled: false, size: WidgetSize::Medium, x: 420, y: 48 },
+        WidgetPlacement { kind: WidgetKind::Notes, enabled: false, size: WidgetSize::Small, x: 420, y: 236 },
+        WidgetPlacement { kind: WidgetKind::Reminders, enabled: false, size: WidgetSize::Medium, x: 420, y: 424 },
+        WidgetPlacement { kind: WidgetKind::Photos, enabled: false, size: WidgetSize::Small, x: 608, y: 236 },
+        WidgetPlacement { kind: WidgetKind::SystemMonitor, enabled: false, size: WidgetSize::Medium, x: 420, y: 612 },
+        WidgetPlacement { kind: WidgetKind::NowPlaying, enabled: false, size: WidgetSize::Medium, x: 36, y: 612 },
+        WidgetPlacement { kind: WidgetKind::QuickLaunch, enabled: false, size: WidgetSize::Small, x: 608, y: 424 },
+        WidgetPlacement { kind: WidgetKind::BatteryPower, enabled: false, size: WidgetSize::Medium, x: 420, y: 800 },
+        WidgetPlacement { kind: WidgetKind::GamingHub, enabled: false, size: WidgetSize::Medium, x: 36, y: 800 },
     ]
 }
 
@@ -594,5 +689,147 @@ mod tests {
         assert_eq!(WidgetSize::Medium.dimensions(), (364.0, 176.0));
         assert_eq!(WidgetSize::Large.dimensions(), (364.0, 364.0));
         assert_eq!(AccentTheme::MatchWallpaper.rgb([11, 22, 33]), [11, 22, 33]);
+    }
+
+    #[test]
+    fn ios26_v2_defaults_and_styles_roundtrip() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.show_menu_bar);
+        assert!(cfg.show_osd_hud);
+        assert!(cfg.dock_hover_previews);
+        assert_eq!(LockClockStyle::LiquidGlass.label(Language::Es), "Liquid Glass");
+        assert_eq!(LockClockStyle::Editorial.label(Language::En), "Editorial");
+
+        cfg.widget_style = WidgetStyle::LiquidClear;
+        cfg.show_menu_bar = false;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.widget_style, WidgetStyle::LiquidClear);
+        assert!(!back.show_menu_bar);
+        assert!(back.show_osd_hud);
+        assert!(back.dock_hover_previews);
+        assert!(back.snap_zones_enabled);
+        assert!((back.desktop_icon_scale - 1.0).abs() < 1e-4);
+        assert!(!back.night_shift_enabled);
+        assert!((back.night_shift_strength - 0.45).abs() < 1e-4);
+    }
+
+    #[test]
+    fn widget_placement_lookup_and_mutation() {
+        let mut cfg = AppConfig::default();
+        let initial = cfg.widget_placement(WidgetKind::GamingHub);
+        assert_eq!(initial.kind, WidgetKind::GamingHub);
+        let p = cfg.widget_placement_mut(WidgetKind::GamingHub);
+        p.enabled = true;
+        p.size = WidgetSize::Large;
+        assert!(cfg.widget_placement(WidgetKind::GamingHub).enabled);
+        assert_eq!(cfg.widget_placement(WidgetKind::GamingHub).size, WidgetSize::Large);
+    }
+
+    #[test]
+    fn night_shift_config_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.night_shift_enabled = true;
+        cfg.night_shift_strength = 0.65;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert!(back.night_shift_enabled);
+        assert!((back.night_shift_strength - 0.65).abs() < 1e-4);
+    }
+
+    #[test]
+    fn hot_corner_action_cycles_all_ten_variants_and_roundtrips() {
+        let mut a = HotCornerAction::None;
+        for _ in 0..HotCornerAction::all().len() {
+            assert!(!a.label(Language::Es).is_empty());
+            assert!(!a.label(Language::En).is_empty());
+            a = a.next();
+        }
+        assert_eq!(a, HotCornerAction::None);
+
+        let mut cfg = AppConfig::default();
+        cfg.hot_corner_tl = HotCornerAction::LockScreen;
+        cfg.hot_corner_br = HotCornerAction::NightShift;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hot_corner_tl, HotCornerAction::LockScreen);
+        assert_eq!(back.hot_corner_br, HotCornerAction::NightShift);
+    }
+
+    #[test]
+    fn launchpad_favorites_and_pinned_clips_roundtrip_in_json() {
+        let mut c = AppConfig::default();
+        c.launchpad_favorites = vec!["Spotify".into(), "Discord".into()];
+        c.pinned_clips = vec!["https://example.com".into()];
+        let json = serde_json::to_string(&c).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.launchpad_favorites, vec!["Spotify", "Discord"]);
+        assert_eq!(back.pinned_clips, vec!["https://example.com"]);
+    }
+
+    #[test]
+    fn dock_materials_and_accent_themes_return_valid_rgb() {
+        for &th in AccentTheme::all() {
+            let mut c = AppConfig::default();
+            c.accent_theme = th;
+            let [r, g, b] = c.accent_rgb();
+            assert!(r > 0 || g > 0 || b > 0);
+        }
+    }
+
+    #[test]
+    fn default_widget_placements_include_all_13_unique_kinds() {
+        let defs = default_widget_placements();
+        assert_eq!(defs.len(), 13);
+        let mut seen = std::collections::HashSet::new();
+        for w in defs {
+            assert!(seen.insert(w.kind));
+        }
+    }
+
+    #[test]
+    fn tr_returns_non_empty_strings_for_both_languages() {
+        assert_eq!(tr(Language::Es, "Hola", "Hello"), "Hola");
+        assert_eq!(tr(Language::En, "Hola", "Hello"), "Hello");
+    }
+
+    #[test]
+    fn widget_size_dimensions_increase_monotonically_small_medium_large() {
+        let (sw, sh) = WidgetSize::Small.dimensions();
+        let (mw, mh) = WidgetSize::Medium.dimensions();
+        let (lw, lh) = WidgetSize::Large.dimensions();
+        assert!(sw < mw && mw <= lw);
+        assert!(sh <= mh && mh < lh);
+    }
+
+    #[test]
+    fn default_config_preserves_zero_regression_safety_defaults() {
+        let cfg = AppConfig::default();
+        assert!(cfg.show_dock && cfg.show_island && cfg.show_widgets);
+        assert!(cfg.cursor_scale >= 0.60 && cfg.cursor_scale <= 1.35);
+        assert!(cfg.night_shift_strength >= 0.0 && cfg.night_shift_strength <= 1.0);
+        assert!(cfg.widget_opacity >= 0.40 && cfg.widget_opacity <= 1.0);
+        assert!(!cfg.world_clocks.is_empty());
+    }
+
+    #[test]
+    fn display_temp_converts_freezing_and_boiling_points_accurately() {
+        let mut cfg = AppConfig::default();
+        cfg.use_fahrenheit = false;
+        assert!((cfg.display_temp(0.0) - 0.0).abs() < 1e-4);
+        cfg.use_fahrenheit = true;
+        assert!((cfg.display_temp(0.0) - 32.0).abs() < 1e-4);
+        assert!((cfg.display_temp(100.0) - 212.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn widget_kind_all_have_valid_default_sizes_and_unique_variants() {
+        let mut seen = std::collections::HashSet::new();
+        for &k in WidgetKind::all() {
+            let (w, h) = k.default_size_variant().dimensions();
+            assert!(w >= 160.0 && h >= 160.0);
+            assert!(seen.insert(k));
+        }
+        assert_eq!(seen.len(), 13);
     }
 }

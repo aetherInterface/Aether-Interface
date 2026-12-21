@@ -2,38 +2,50 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
-    SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW,
+    SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, IconTint};
+use crate::config::{tr, AppConfig, DockMaterial, IconTint};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse,
-    draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
-    weight_semibold, wide, DCompSurface, GfxContext,
+    draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel, draw_liquid_glass_rim,
+    draw_soft_shadow, draw_text_aligned, draw_text_center, draw_text_left, draw_text_right,
+    extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
+    weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
-use crate::shared::AppAction;
+use crate::icons_vec::{
+    draw_sf_caffeine, draw_sf_capture, draw_sf_control_center, draw_sf_gamepad, draw_sf_gear,
+    draw_sf_lock, draw_sf_moon, draw_sf_power, draw_sf_search, draw_sf_sparkle,
+    draw_sf_windows_grid,
+};
+use crate::shared::{AppAction, PowerPlan};
 use crate::shell::{
     clipboard_sequence_number, collect_open_windows, copy_text_to_clipboard, focus_window_hwnd,
-    get_dpi_scale, get_primary_monitor_rect, index_installed_apps, launch_path, open_file_location,
-    read_clipboard_text, IndexedApp, OpenWindowInfo,
+    get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect, get_system_uptime_secs,
+    index_installed_apps, launch_path, open_file_location, query_disk_c_usage, read_clipboard_text,
+    IndexedApp, OpenWindowInfo,
 };
 
 const SPOTLIGHT_CLASS: &str = "AetherSpotlightWnd";
-const BAR_W_DIP: f32 = 640.0;
-const BAR_H_DIP: f32 = 438.0;
+const BAR_W_DIP: f32 = 748.0;
+const BAR_H_DIP: f32 = 454.0;
 const SHADOW_PAD: f32 = 16.0;
 const MAX_RESULTS: usize = 6;
 
@@ -41,7 +53,9 @@ const MAX_RESULTS: usize = 6;
 enum SpotlightKind {
     CalcResult(String),
     ColorSwatch(String, [u8; 3]),
+    Emoji { glyph: String, shortcode: String },
     ClipboardItem(String),
+    ClearClipboardHistory,
     Window { hwnd: isize, icon: String },
     App { launch: String, icon: String, args: String },
     File { path: String },
@@ -69,6 +83,8 @@ pub struct SpotlightWindow {
     pub dirty: bool,
     fade_alpha: f32,
     last_anim: Instant,
+    open_cursor_pt: POINT,
+    mouse_hover_unlocked: bool,
 
     query: String,
     selected: usize,
@@ -77,9 +93,11 @@ pub struct SpotlightWindow {
     recent_apps: Vec<String>,
     open_windows: Vec<OpenWindowInfo>,
     clipboard_history: Vec<String>,
+    calc_tape: Vec<(String, String)>,
     last_clip_seq: u32,
     results: Vec<SpotlightResult>,
     row_rects: Vec<D2D_RECT_F>,
+    pin_btn_rect: Option<D2D_RECT_F>,
     icon_cache: HashMap<String, ID2D1Bitmap>,
 }
 
@@ -134,6 +152,8 @@ impl SpotlightWindow {
                 dirty: true,
                 fade_alpha: 1.0,
                 last_anim: Instant::now(),
+                open_cursor_pt: POINT::default(),
+                mouse_hover_unlocked: false,
                 query: String::new(),
                 selected: 0,
                 apps: Vec::new(),
@@ -141,9 +161,11 @@ impl SpotlightWindow {
                 recent_apps: Vec::new(),
                 open_windows: Vec::new(),
                 clipboard_history: Vec::new(),
+                calc_tape: Vec::new(),
                 last_clip_seq: clipboard_sequence_number(),
                 results: Vec::new(),
                 row_rects: Vec::new(),
+                pin_btn_rect: None,
                 icon_cache: HashMap::new(),
             })
         }
@@ -224,9 +246,15 @@ impl SpotlightWindow {
         self.visible = true;
         self.fade_alpha = 0.08;
         self.last_anim = Instant::now();
+        self.mouse_hover_unlocked = false;
+        unsafe { let _ = GetCursorPos(&mut self.open_cursor_pt); }
         self.dirty = true;
 
-        let mon = get_primary_monitor_rect();
+        let mon = get_cursor_monitor_rect();
+        let dpi = get_dpi_scale(self.hwnd);
+        self.dpi_scale = dpi;
+        self.w_px = ((BAR_W_DIP + SHADOW_PAD * 2.0) * dpi).round() as u32;
+        self.h_px = ((BAR_H_DIP + SHADOW_PAD * 2.0) * dpi).round() as u32;
         let x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
         let y = mon.top + ((mon.bottom - mon.top) as f32 * 0.19).round() as i32;
         unsafe {
@@ -246,12 +274,16 @@ impl SpotlightWindow {
     }
 
     pub fn close(&mut self) {
+        if !self.visible {
+            return;
+        }
         self.visible = false;
         self.surface = None; // 0 MB RAM while closed!
         self.icon_cache.clear();
         self.user_files.clear();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -286,6 +318,34 @@ impl SpotlightWindow {
                 accent: [186, 102, 255],
                 kind: SpotlightKind::Command(AppAction::ExecuteSiriText(siri_cmd.to_string())),
             });
+        }
+
+        // 0a. Instant Emoji & Symbol Search (`:fire`, `:rocket`, `emoji ...`) -> Enter copies emoji!
+        if q_low.starts_with(':') || q_low == "emoji" || q_low.starts_with("emoji ") {
+            let needle = q_low
+                .strip_prefix(':')
+                .or_else(|| q_low.strip_prefix("emoji "))
+                .unwrap_or("")
+                .trim();
+            for (glyph, code, label_es, label_en) in search_emojis(needle) {
+                self.results.push(SpotlightResult {
+                    title: format!("{}  {}", glyph, tr(lang, label_es, label_en)),
+                    subtitle: format!(":{}  ·  {}", code, tr(lang, "Enter para copiar emoji", "Enter to copy emoji")),
+                    badge: "EMOJI".to_string(),
+                    accent: [255, 196, 48],
+                    kind: SpotlightKind::Emoji {
+                        glyph: glyph.to_string(),
+                        shortcode: format!(":{}", code),
+                    },
+                });
+                if self.results.len() >= MAX_RESULTS {
+                    break;
+                }
+            }
+            if !self.results.is_empty() {
+                self.selected = 0;
+                return;
+            }
         }
 
         // 0. Live HEX Color Previewer (e.g. "#0A84FF" or "#FF375F")
@@ -386,6 +446,73 @@ impl SpotlightWindow {
                 accent: [255, 69, 58],
                 kind: SpotlightKind::CalcResult(copy_v),
             });
+        } else if let Some((copy_v, disp, sub)) = eval_dev_tools(q, &q_low, lang) {
+            self.results.push(SpotlightResult {
+                title: disp,
+                subtitle: sub,
+                badge: "DEV".to_string(),
+                accent: [124, 158, 255],
+                kind: SpotlightKind::CalcResult(copy_v),
+            });
+        } else if let Some((copy_v, disp, sub)) = eval_currency_conversion(&q_low, lang) {
+            self.results.push(SpotlightResult {
+                title: disp,
+                subtitle: sub,
+                badge: "FX".to_string(),
+                accent: [48, 209, 88],
+                kind: SpotlightKind::CalcResult(copy_v),
+            });
+        } else if let Some(plan) = parse_spotlight_power_plan(&q_low) {
+            self.results.push(SpotlightResult {
+                title: format!(
+                    "{}: {}",
+                    tr(lang, "Cambiar plan de energía", "Switch Windows power plan"),
+                    plan.label(lang)
+                ),
+                subtitle: tr(lang, "Aplica el esquema de Windows inmediatamente (sin reinicio)", "Applies Windows power scheme instantly (zero stall)").to_string(),
+                badge: "PWR".to_string(),
+                accent: plan.accent_rgb(),
+                kind: SpotlightKind::Command(AppAction::SetPowerPlan(plan)),
+            });
+        } else if let Some(mins) = parse_spotlight_timer_mins(&q_low) {
+            self.results.push(SpotlightResult {
+                title: format!(
+                    "{} {} min",
+                    tr(lang, "Iniciar temporizador de", "Start Dynamic Island timer for"),
+                    mins
+                ),
+                subtitle: tr(lang, "Cuenta atrás en vivo en la Isla Dinámica + Widget", "Live countdown on Dynamic Island + Desktop Widget").to_string(),
+                badge: "TIME".to_string(),
+                accent: [255, 159, 10],
+                kind: SpotlightKind::Command(AppAction::StartQuickTimer(mins)),
+            });
+        } else if matches!(q_low.as_str(), "sys" | "system" | "uptime" | "pc" | "disco" | "disk") {
+            let up = format_uptime_compact(get_system_uptime_secs());
+            let (used_gb, tot_gb) = query_disk_c_usage();
+            let mon = get_primary_monitor_rect();
+            let summary = format!(
+                "Uptime {} · C: {:.0}/{:.0} GB · {}×{}",
+                up,
+                used_gb,
+                tot_gb,
+                mon.right - mon.left,
+                mon.bottom - mon.top
+            );
+            self.results.push(SpotlightResult {
+                title: summary.clone(),
+                subtitle: tr(lang, "Diagnóstico instantáneo del PC · Enter para copiar", "Instant PC System Diagnostics · Enter to copy").to_string(),
+                badge: "SYS".to_string(),
+                accent: [48, 209, 88],
+                kind: SpotlightKind::CalcResult(summary),
+            });
+        } else if let Some(pct) = parse_brightness_shortcut(&q_low) {
+            self.results.push(SpotlightResult {
+                title: format!("{} {}%", tr(lang, "Ajustar brillo al", "Set monitor brightness to"), pct),
+                subtitle: tr(lang, "Brillo hardware DDC/CI + OSD Liquid Glass", "Hardware DDC/CI Brightness + Liquid Glass OSD").to_string(),
+                badge: "SUN".to_string(),
+                accent: [255, 204, 0],
+                kind: SpotlightKind::Command(AppAction::ExecuteSiriText(format!("brillo {}", pct))),
+            });
         } else if let Some((copy_v, disp, sub)) = eval_text_transform(q, lang) {
             self.results.push(SpotlightResult {
                 title: disp,
@@ -449,21 +576,72 @@ impl SpotlightWindow {
             }
         }
 
-        // 1c. Clipboard History Viewer ("clip", "cb", "portapapeles")
+        // 1b. Calculator Tape History ("=" or "hist")
+        if q_low == "=" || q_low == "hist" || q_low == "calc" {
+            for (expr, val) in &self.calc_tape {
+                self.results.push(SpotlightResult {
+                    title: format!("= {}", val),
+                    subtitle: format!("{} · {}", expr, tr(lang, "Historial de cálculos · Enter para copiar", "Calc history · Enter to copy")),
+                    badge: "CALC".to_string(),
+                    accent: [255, 159, 10],
+                    kind: SpotlightKind::CalcResult(val.clone()),
+                });
+                if self.results.len() >= MAX_RESULTS {
+                    break;
+                }
+            }
+            if !self.results.is_empty() {
+                self.selected = 0;
+                return;
+            }
+        }
+
+        // 1c. Clipboard History Viewer + Persistent Pinned Favorites ("clip", "cb", "portapapeles")
         if q_low == "clip" || q_low == "cb" || q_low.starts_with("clip ") || q_low.starts_with("portapap") {
             let filter = q_low
                 .strip_prefix("clip ")
                 .or_else(|| q_low.strip_prefix("portapapeles "))
                 .unwrap_or("")
                 .trim();
+            if matches!(filter, "clear" | "limpiar" | "vaciar" | "borrar") {
+                self.results.push(SpotlightResult {
+                    title: tr(lang, "Limpiar historial del portapapeles", "Clear clipboard history").to_string(),
+                    subtitle: tr(lang, "Borra entradas temporales y conserva tus ★ favoritos fijados", "Clears temporary clips while keeping ★ pinned favorites").to_string(),
+                    badge: "CLR".to_string(),
+                    accent: [255, 69, 58],
+                    kind: SpotlightKind::ClearClipboardHistory,
+                });
+                self.selected = 0;
+                return;
+            }
+            // Pinned favorites always appear FIRST with gold star badge!
+            for item in &cfg.pinned_clips {
+                if !filter.is_empty() && !item.to_lowercase().contains(filter) {
+                    continue;
+                }
+                let one_line = item.replace('\r', "").replace('\n', " ⏎ ");
+                self.results.push(SpotlightResult {
+                    title: format!("★ {}", one_line),
+                    subtitle: tr(lang, "Fijado permanentemente · Enter copiar · Ctrl+P desfijar", "Pinned favorite · Enter copy · Ctrl+P unpin").to_string(),
+                    badge: "PIN".to_string(),
+                    accent: [255, 196, 48],
+                    kind: SpotlightKind::ClipboardItem(item.clone()),
+                });
+                if self.results.len() >= MAX_RESULTS {
+                    break;
+                }
+            }
             for item in &self.clipboard_history {
+                if cfg.pinned_clips.iter().any(|p| p == item) {
+                    continue;
+                }
                 if !filter.is_empty() && !item.to_lowercase().contains(filter) {
                     continue;
                 }
                 let one_line = item.replace('\r', "").replace('\n', " ⏎ ");
                 self.results.push(SpotlightResult {
                     title: one_line,
-                    subtitle: tr(lang, "Historial del portapapeles · Enter para copiar", "Clipboard History · Enter to copy").to_string(),
+                    subtitle: tr(lang, "Portapapeles · Enter copiar · Ctrl+P fijar favorito", "Clipboard · Enter copy · Ctrl+P pin favorite").to_string(),
                     badge: "CLIP".to_string(),
                     accent: [191, 90, 242],
                     kind: SpotlightKind::ClipboardItem(item.clone()),
@@ -487,6 +665,48 @@ impl SpotlightWindow {
 
         // 2. Built-in Aether & Windows Quick Commands
         let commands: Vec<(&str, &str, &str, [u8; 3], AppAction)> = vec![
+            (
+                tr(lang, "Mission Control (Exposé — Todas las ventanas)", "Mission Control (Exposé — All Windows)"),
+                "Ctrl + Alt + M · Vista panorámica en vivo GPU",
+                "EXP",
+                [90, 200, 250],
+                AppAction::ToggleMissionControl,
+            ),
+            (
+                tr(lang, "Centro de Control iOS 26", "iOS 26 Control Center"),
+                "Ctrl + Alt + N · Brillo, Audio, Wi-Fi, Enfoque",
+                "CTRL",
+                [10, 132, 255],
+                AppAction::ToggleControlCenter,
+            ),
+            (
+                tr(lang, "Opciones de Energía (Bloquear / Suspender / Apagar)", "Power Options (Lock / Sleep / Shut Down)"),
+                tr(lang, "Panel Liquid Glass macOS 26", "macOS 26 Liquid Glass Power Sheet"),
+                "PWR",
+                [255, 69, 58],
+                AppAction::OpenPowerDialog,
+            ),
+            (
+                tr(lang, "Modo No Molestar (Enfoque)", "Do Not Disturb Focus Mode"),
+                tr(lang, "Silencia alertas y banners en la Isla Dinámica", "Silences Dynamic Island popups and banners"),
+                "DND",
+                [138, 92, 255],
+                AppAction::ToggleDoNotDisturb,
+            ),
+            (
+                tr(lang, "Luz Nocturna (Night Shift filtro cálido)", "Night Shift (Warm Hardware Filter)"),
+                tr(lang, "Reduce luz azul en todos los monitores (0% CPU)", "Reduces blue light across all displays (0% CPU)"),
+                "WARM",
+                [255, 168, 48],
+                AppAction::ToggleNightShift,
+            ),
+            (
+                tr(lang, "Modo Juego (Bloquear tecla Windows)", "Game Mode (Lock Windows Key)"),
+                tr(lang, "Evita salidas accidentales al escritorio en juegos", "Prevents accidental desktop exit while gaming"),
+                "GAME",
+                [48, 209, 88],
+                AppAction::ToggleGameModeWinLock,
+            ),
             (
                 tr(lang, "Ajustes de Aether Interface", "Aether Interface Settings"),
                 tr(lang, "Personalizar Dock, Isla, Widgets y Fondos 4K", "Customize Dock, Island, Widgets & 4K Wallpapers"),
@@ -528,6 +748,34 @@ impl SpotlightWindow {
                 "25M",
                 [255, 159, 10],
                 AppAction::StartQuickTimer(25),
+            ),
+            (
+                tr(lang, "Iniciar Cronómetro (Precisión 0.1s)", "Start Stopwatch (0.1s Precision)"),
+                tr(lang, "Sincronizado en Isla Dinámica y Widget", "Synced across Dynamic Island & Widget"),
+                "CRON",
+                [56, 189, 248],
+                AppAction::ExecuteSiriText("inicia el cronometro".into()),
+            ),
+            (
+                tr(lang, "Encajar ventana: Tercio Izquierdo (1/3)", "Snap Window: Left Third (1/3)"),
+                tr(lang, "Diseño Studio de 3 columnas", "3-column Studio tiling"),
+                "1/3",
+                [56, 189, 248],
+                AppAction::SnapWindow(4),
+            ),
+            (
+                tr(lang, "Encajar ventana: Tercio Central (2/3)", "Snap Window: Center Third (2/3)"),
+                tr(lang, "Diseño Studio de 3 columnas", "3-column Studio tiling"),
+                "2/3",
+                [56, 189, 248],
+                AppAction::SnapWindow(5),
+            ),
+            (
+                tr(lang, "Encajar ventana: Tercio Derecho (3/3)", "Snap Window: Right Third (3/3)"),
+                tr(lang, "Diseño Studio de 3 columnas", "3-column Studio tiling"),
+                "3/3",
+                [56, 189, 248],
+                AppAction::SnapWindow(6),
             ),
             (
                 tr(lang, "Bloquear equipo", "Lock PC"),
@@ -837,6 +1085,7 @@ impl SpotlightWindow {
         }
         self.dirty = false;
         self.row_rects.clear();
+        self.pin_btn_rect = None;
 
         if self.surface.is_none() {
             if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
@@ -875,7 +1124,12 @@ impl SpotlightWindow {
         let input_h = 62.0;
         let row_h = 52.0;
         let footer_h = 30.0;
-        let list_h = (self.results.len() as f32) * row_h + if self.results.is_empty() { 0.0 } else { 14.0 };
+        let has_preview = !self.results.is_empty();
+        let list_h = if has_preview {
+            (MAX_RESULTS as f32) * row_h + 14.0
+        } else {
+            0.0
+        };
         let card_h = (input_h + list_h + footer_h).min(BAR_H_DIP);
 
         let card = D2D_RECT_F {
@@ -891,58 +1145,24 @@ impl SpotlightWindow {
             s.d2d.clone()
         };
 
-        // 1. Floating macOS Sequoia Spotlight Liquid-Glass Container
-        draw_soft_shadow(&d2d, card, 20.0, 14.0, 7.0, 0.62);
-        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: 20.0, radiusY: 20.0 };
-        if let Some(bg) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: card.left, y: card.top },
-            D2D_POINT_2F { x: card.left, y: card.bottom },
-            rgba(22, 24, 34, 0.96),
-            rgba(12, 13, 20, 0.98),
-        ) {
-            unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
-        }
-        let [ar, ag, ab] = cfg.accent_rgb();
-        draw_soft_glow_ellipse(&d2d, card.right - 90.0, card.top + 32.0, 140.0, 52.0, ar, ag, ab, 0.16);
-        draw_liquid_glass_rim(&d2d, card, 20.0, 0.36, 0.14, 0.22, 1.05);
-        if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.34)) {
-            unsafe {
-                d2d.DrawLine(
-                    D2D_POINT_2F { x: card.left + 22.0, y: card.top + 1.0 },
-                    D2D_POINT_2F { x: card.right - 22.0, y: card.top + 1.0 },
-                    &hl,
-                    0.9,
-                    None,
-                );
-            }
-        }
+        let accent = cfg.accent_rgb();
+        let [ar, ag, ab] = accent;
+        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
+        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.52) };
 
-        // 2. Search Input Bar with Vector Magnifying Glass
+        // 1. Floating macOS 26 Tahoe Spotlight Liquid Glass Container
+        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 24.0, accent, light);
+
+        // 2. Search Input Bar with Pure SF Symbol Magnifying Glass
         let m_cx = card.left + 32.0;
         let m_cy = card.top + input_h * 0.5;
-        if let Some(mb) = solid_brush(&d2d, rgba(255, 255, 255, 0.72)) {
-            unsafe {
-                d2d.DrawEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: m_cx - 2.0, y: m_cy - 2.0 }, radiusX: 7.5, radiusY: 7.5 },
-                    &mb,
-                    2.0,
-                    None,
-                );
-                d2d.DrawLine(
-                    D2D_POINT_2F { x: m_cx + 3.8, y: m_cy + 3.8 },
-                    D2D_POINT_2F { x: m_cx + 9.2, y: m_cy + 9.2 },
-                    &mb,
-                    2.2,
-                    &gfx.round_stroke,
-                );
-            }
-        }
+        draw_sf_search(gfx, &d2d, m_cx, m_cy, 19.5, if light { rgba(22, 26, 38, 0.72) } else { rgba(255, 255, 255, 0.78) });
 
         let placeholder = tr(
             cfg.language,
-            "Buscar apps, calcular (ej. 240*16) o comandos (> barra)...",
-            "Search apps, calculate (e.g. 240*16) or commands (> taskbar)...",
+            "Buscar apps, calcular (240*16), emoji (:fire) o Siri (> abre Spotify)...",
+            "Search apps, math (240*16), emoji (:fire) or Siri (> open Spotify)...",
         );
         let disp = if self.query.is_empty() {
             placeholder.to_string()
@@ -959,9 +1179,9 @@ impl SpotlightWindow {
                 right: card.right - 92.0,
                 bottom: card.top + input_h - 4.0,
             },
-            18.5,
+            18.0,
             if self.query.is_empty() { weight_normal() } else { weight_medium() },
-            if self.query.is_empty() { rgba(255, 255, 255, 0.36) } else { rgba(255, 255, 255, 0.98) },
+            if self.query.is_empty() { fg_sub } else { fg },
         );
 
         // Right-side "Alt+Space" shortcut badge
@@ -971,13 +1191,13 @@ impl SpotlightWindow {
             right: card.right - 16.0,
             bottom: card.top + 43.0,
         };
-        if let Some(kbg) = solid_brush(&d2d, rgba(255, 255, 255, 0.08)) {
+        if let Some(kbg) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.44 } else { 0.08 })) {
             unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: kb_r, radiusX: 7.0, radiusY: 7.0 }, &kbg); }
         }
-        draw_text_center(gfx, &d2d, "Alt+Space", kb_r, 10.2, weight_semibold(), rgba(255, 255, 255, 0.56));
+        draw_text_center(gfx, &d2d, "Alt+Space", kb_r, 10.2, weight_semibold(), fg_sub);
 
         // Divider below input
-        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, 0.09)) {
+        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.28 } else { 0.09 })) {
             unsafe {
                 d2d.DrawLine(
                     D2D_POINT_2F { x: card.left + 14.0, y: card.top + input_h },
@@ -989,13 +1209,15 @@ impl SpotlightWindow {
             }
         }
 
-        // 3. Results List
+        // 3. Split Studio Layout: Left Results List (456px) + Right macOS 26 Quick-Look Preview Pane (276px)!
+        let split_x = card.left + 462.0;
+        let list_right = if has_preview { split_x - 8.0 } else { card.right - 10.0 };
         let mut y = card.top + input_h + 7.0;
         for (i, res) in self.results.iter().enumerate() {
             let row = D2D_RECT_F {
                 left: card.left + 10.0,
                 top: y,
-                right: card.right - 10.0,
+                right: list_right,
                 bottom: y + row_h - 4.0,
             };
             self.row_rects.push(row);
@@ -1011,7 +1233,7 @@ impl SpotlightWindow {
                 ) {
                     unsafe { d2d.FillRoundedRectangle(&srr, &sb); }
                 }
-                if let Some(sbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.50)) {
+                if let Some(sbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.56)) {
                     unsafe { d2d.DrawRoundedRectangle(&srr, &sbd, 1.0, None); }
                 }
             }
@@ -1048,6 +1270,12 @@ impl SpotlightWindow {
                         unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &bd, 1.2, None); }
                     }
                 }
+                SpotlightKind::Emoji { glyph, .. } => {
+                    if let Some(ib) = solid_brush(&d2d, rgba(255, 255, 255, 0.08)) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &ib); }
+                    }
+                    draw_text_center(gfx, &d2d, glyph, icon_r, 18.0, weight_normal(), fg);
+                }
                 _ => {
                     let [r, g, b] = res.accent;
                     if let Some(ib) = solid_brush(&d2d, rgba(r, g, b, 0.24)) {
@@ -1056,7 +1284,7 @@ impl SpotlightWindow {
                     if let Some(ibd) = solid_brush(&d2d, rgba(r, g, b, 0.55)) {
                         unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &ibd, 1.0, None); }
                     }
-                    draw_text_center(gfx, &d2d, &res.badge, icon_r, 9.5, weight_bold(), rgba(r, g, b, 1.0));
+                    draw_text_center(gfx, &d2d, &res.badge, icon_r, 9.2, weight_bold(), rgba(r, g, b, 1.0));
                 }
             }
 
@@ -1064,43 +1292,256 @@ impl SpotlightWindow {
                 gfx,
                 &d2d,
                 &res.title,
-                D2D_RECT_F { left: icon_r.right + 12.0, top: row.top + 5.0, right: row.right - 76.0, bottom: row.top + 27.0 },
-                14.0,
+                D2D_RECT_F { left: icon_r.right + 12.0, top: row.top + 5.0, right: row.right - 64.0, bottom: row.top + 27.0 },
+                13.6,
                 weight_semibold(),
-                rgba(255, 255, 255, 0.98),
+                fg,
             );
             draw_text_left(
                 gfx,
                 &d2d,
                 &res.subtitle,
-                D2D_RECT_F { left: icon_r.right + 12.0, top: row.top + 25.0, right: row.right - 76.0, bottom: row.bottom - 3.0 },
-                11.2,
+                D2D_RECT_F { left: icon_r.right + 12.0, top: row.top + 25.0, right: row.right - 64.0, bottom: row.bottom - 3.0 },
+                10.8,
                 weight_normal(),
-                rgba(255, 255, 255, if sel { 0.72 } else { 0.46 }),
+                if sel { fg } else { fg_sub },
             );
 
             draw_text_right(
                 gfx,
                 &d2d,
-                if sel { "↵ Enter" } else { &res.badge },
-                D2D_RECT_F { left: row.right - 74.0, top: row.top, right: row.right - 12.0, bottom: row.bottom },
-                10.5,
+                if sel { "↵" } else { &res.badge },
+                D2D_RECT_F { left: row.right - 62.0, top: row.top, right: row.right - 10.0, bottom: row.bottom },
+                if sel { 12.5 } else { 10.0 },
                 weight_semibold(),
-                if sel { rgba(142, 202, 255, 0.98) } else { rgba(255, 255, 255, 0.34) },
+                if sel { rgba(142, 202, 255, 0.98) } else { fg_sub },
             );
 
             y += row_h;
+        }
+
+        // 3b. Right-Side Live macOS 26 Quick-Look Preview Pane!
+        if let Some(sel_res) = self.results.get(self.selected) {
+            if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.24 } else { 0.08 })) {
+                unsafe {
+                    d2d.DrawLine(
+                        D2D_POINT_2F { x: split_x, y: card.top + input_h + 10.0 },
+                        D2D_POINT_2F { x: split_x, y: card.bottom - footer_h - 8.0 },
+                        &dv,
+                        0.9,
+                        None,
+                    );
+                }
+            }
+            let pane = D2D_RECT_F {
+                left: split_x + 12.0,
+                top: card.top + input_h + 12.0,
+                right: card.right - 14.0,
+                bottom: card.bottom - footer_h - 10.0,
+            };
+            if let Some(pbg) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.42 } else { 0.045 })) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pane, radiusX: 16.0, radiusY: 16.0 }, &pbg); }
+            }
+            draw_liquid_glass_rim(&d2d, pane, 16.0, 0.22, 0.07, 0.12, 0.85);
+
+            let pcx = (pane.left + pane.right) * 0.5;
+            let [pr, pg, pb] = sel_res.accent;
+            let lang = cfg.language;
+
+            match &sel_res.kind {
+                SpotlightKind::App { launch, icon, .. } => {
+                    let ir = D2D_RECT_F { left: pcx - 36.0, top: pane.top + 22.0, right: pcx + 36.0, bottom: pane.top + 94.0 };
+                    draw_soft_shadow(&d2d, ir, 16.0, 8.0, 4.0, 0.42);
+                    if let Some(bmp) = self.icon_cache.get(icon) {
+                        draw_fast_bitmap(&d2d, bmp, ir, 1.0);
+                    } else {
+                        draw_fallback_app_icon(gfx, &d2d, ir, 16.0, &sel_res.title, rgba(pr, pg, pb, 0.94));
+                    }
+                    draw_text_center(gfx, &d2d, &sel_res.title, D2D_RECT_F { left: pane.left + 10.0, top: ir.bottom + 12.0, right: pane.right - 10.0, bottom: ir.bottom + 36.0 }, 14.6, weight_bold(), fg);
+                    draw_text_center(gfx, &d2d, tr(lang, "Aplicación instalada", "Installed Application"), D2D_RECT_F { left: pane.left + 10.0, top: ir.bottom + 36.0, right: pane.right - 10.0, bottom: ir.bottom + 54.0 }, 10.6, weight_semibold(), rgba(pr, pg, pb, 0.96));
+                    draw_text_aligned(gfx, &d2d, launch, D2D_RECT_F { left: pane.left + 12.0, top: ir.bottom + 64.0, right: pane.right - 12.0, bottom: pane.bottom - 44.0 }, 9.8, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                }
+                SpotlightKind::Window { icon, .. } => {
+                    let ir = D2D_RECT_F { left: pcx - 34.0, top: pane.top + 22.0, right: pcx + 34.0, bottom: pane.top + 90.0 };
+                    draw_soft_shadow(&d2d, ir, 15.0, 8.0, 4.0, 0.42);
+                    if let Some(bmp) = self.icon_cache.get(icon) {
+                        draw_fast_bitmap(&d2d, bmp, ir, 1.0);
+                    } else {
+                        draw_fallback_app_icon(gfx, &d2d, ir, 15.0, &sel_res.title, rgba(48, 209, 88, 0.94));
+                    }
+                    draw_text_center(gfx, &d2d, tr(lang, "Ventana abierta", "Active Open Window"), D2D_RECT_F { left: pane.left + 10.0, top: ir.bottom + 10.0, right: pane.right - 10.0, bottom: ir.bottom + 28.0 }, 10.4, weight_bold(), rgba(48, 209, 88, 0.98));
+                    draw_text_aligned(gfx, &d2d, &sel_res.title, D2D_RECT_F { left: pane.left + 12.0, top: ir.bottom + 34.0, right: pane.right - 12.0, bottom: pane.bottom - 44.0 }, 12.4, weight_semibold(), fg, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                }
+                SpotlightKind::File { path } => {
+                    let ir = D2D_RECT_F { left: pcx - 32.0, top: pane.top + 20.0, right: pcx + 32.0, bottom: pane.top + 84.0 };
+                    if let Some(bmp) = self.icon_cache.get(path) {
+                        draw_fast_bitmap(&d2d, bmp, ir, 1.0);
+                    } else {
+                        draw_fallback_app_icon(gfx, &d2d, ir, 14.0, &sel_res.title, rgba(56, 189, 248, 0.94));
+                    }
+                    draw_text_center(gfx, &d2d, &sel_res.title, D2D_RECT_F { left: pane.left + 10.0, top: ir.bottom + 10.0, right: pane.right - 10.0, bottom: ir.bottom + 34.0 }, 13.6, weight_bold(), fg);
+                    draw_text_aligned(gfx, &d2d, path, D2D_RECT_F { left: pane.left + 12.0, top: ir.bottom + 42.0, right: pane.right - 12.0, bottom: pane.bottom - 44.0 }, 9.8, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                }
+                SpotlightKind::ColorSwatch(hex, rgb) => {
+                    let sw_r = D2D_RECT_F { left: pane.left + 20.0, top: pane.top + 18.0, right: pane.right - 20.0, bottom: pane.top + 128.0 };
+                    draw_soft_shadow(&d2d, sw_r, 16.0, 10.0, 4.0, 0.42);
+                    if let Some(cb) = solid_brush(&d2d, rgba(rgb[0], rgb[1], rgb[2], 1.0)) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sw_r, radiusX: 16.0, radiusY: 16.0 }, &cb); }
+                    }
+                    draw_liquid_glass_rim(&d2d, sw_r, 16.0, 0.56, 0.16, 0.22, 1.1);
+                    let (h, s, l) = crate::color_picker::rgb_to_hsl(rgb[0], rgb[1], rgb[2]);
+                    draw_text_center(gfx, &d2d, hex, D2D_RECT_F { left: pane.left + 10.0, top: sw_r.bottom + 14.0, right: pane.right - 10.0, bottom: sw_r.bottom + 40.0 }, 18.0, weight_bold(), fg);
+                    draw_text_center(gfx, &d2d, &format!("RGB ({}, {}, {})", rgb[0], rgb[1], rgb[2]), D2D_RECT_F { left: pane.left + 10.0, top: sw_r.bottom + 42.0, right: pane.right - 10.0, bottom: sw_r.bottom + 62.0 }, 11.4, weight_medium(), fg_sub);
+                    draw_text_center(gfx, &d2d, &format!("HSL ({}°, {}%, {}%)", h, s, l), D2D_RECT_F { left: pane.left + 10.0, top: sw_r.bottom + 62.0, right: pane.right - 10.0, bottom: sw_r.bottom + 82.0 }, 11.4, weight_medium(), fg_sub);
+                }
+                SpotlightKind::Emoji { glyph, shortcode } => {
+                    draw_text_center(gfx, &d2d, glyph, D2D_RECT_F { left: pane.left + 10.0, top: pane.top + 32.0, right: pane.right - 10.0, bottom: pane.top + 132.0 }, 64.0, weight_normal(), fg);
+                    draw_text_center(gfx, &d2d, &sel_res.title, D2D_RECT_F { left: pane.left + 10.0, top: pane.top + 138.0, right: pane.right - 10.0, bottom: pane.top + 164.0 }, 14.0, weight_bold(), fg);
+                    draw_text_center(gfx, &d2d, shortcode, D2D_RECT_F { left: pane.left + 10.0, top: pane.top + 166.0, right: pane.right - 10.0, bottom: pane.top + 188.0 }, 12.0, weight_semibold(), rgba(255, 196, 48, 0.96));
+                }
+                SpotlightKind::CalcResult(val) => {
+                    draw_text_center(gfx, &d2d, &sel_res.badge, D2D_RECT_F { left: pane.left + 10.0, top: pane.top + 22.0, right: pane.right - 10.0, bottom: pane.top + 42.0 }, 10.8, weight_bold(), rgba(pr, pg, pb, 0.98));
+                    if val.len() > 24 {
+                        draw_text_aligned(gfx, &d2d, val, D2D_RECT_F { left: pane.left + 14.0, top: pane.top + 52.0, right: pane.right - 14.0, bottom: pane.top + 148.0 }, 13.0, weight_semibold(), fg, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                        draw_text_aligned(gfx, &d2d, &sel_res.subtitle, D2D_RECT_F { left: pane.left + 14.0, top: pane.top + 156.0, right: pane.right - 14.0, bottom: pane.bottom - 44.0 }, 10.8, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                    } else {
+                        let fsz = if val.len() > 14 { 20.0 } else if val.len() > 9 { 26.0 } else { 34.0 };
+                        draw_text_center(gfx, &d2d, val, D2D_RECT_F { left: pane.left + 10.0, top: pane.top + 62.0, right: pane.right - 10.0, bottom: pane.top + 136.0 }, fsz, weight_bold(), fg);
+                        draw_text_aligned(gfx, &d2d, &sel_res.subtitle, D2D_RECT_F { left: pane.left + 14.0, top: pane.top + 146.0, right: pane.right - 14.0, bottom: pane.bottom - 44.0 }, 11.0, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                    }
+                }
+                SpotlightKind::ClipboardItem(txt) => {
+                    if txt.is_empty() {
+                        let badge_r = D2D_RECT_F { left: pcx - 32.0, top: pane.top + 38.0, right: pcx + 32.0, bottom: pane.top + 102.0 };
+                        if let Some(bg) = solid_brush(&d2d, rgba(191, 90, 242, 0.22)) {
+                            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 16.0, radiusY: 16.0 }, &bg); }
+                        }
+                        draw_liquid_glass_rim(&d2d, badge_r, 16.0, 0.40, 0.14, 0.20, 1.0);
+                        draw_text_center(gfx, &d2d, "CLIP", badge_r, 14.5, weight_bold(), rgba(214, 142, 255, 0.98));
+                        draw_text_center(
+                            gfx, &d2d,
+                            tr(lang, "Portapapeles listo", "Clipboard Ready"),
+                            D2D_RECT_F { left: pane.left + 12.0, top: badge_r.bottom + 14.0, right: pane.right - 12.0, bottom: badge_r.bottom + 36.0 },
+                            13.8, weight_bold(), fg,
+                        );
+                        draw_text_aligned(
+                            gfx, &d2d,
+                            tr(
+                                lang,
+                                "Copia texto o enlaces con Ctrl+C para guardarlos aquí automáticamente.\n\nUsa Ctrl+P para fijar tus fragmentos favoritos ★",
+                                "Copy any text or URL with Ctrl+C to save it automatically here.\n\nPress Ctrl+P to pin favorite snippets ★",
+                            ),
+                            D2D_RECT_F { left: pane.left + 16.0, top: badge_r.bottom + 42.0, right: pane.right - 16.0, bottom: pane.bottom - 18.0 },
+                            11.0, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_CENTER, false, true,
+                        );
+                    } else {
+                        let is_pinned = cfg.pinned_clips.iter().any(|p| p == txt);
+                        let hdr = format!(
+                            "{} · {} car.",
+                            if is_pinned {
+                                tr(lang, "★ Fijado", "★ Pinned")
+                            } else {
+                                tr(lang, "Portapapeles", "Clipboard")
+                            },
+                            txt.chars().count()
+                        );
+                        draw_text_left(
+                            gfx, &d2d, &hdr,
+                            D2D_RECT_F { left: pane.left + 12.0, top: pane.top + 12.0, right: pane.right - 84.0, bottom: pane.top + 30.0 },
+                            10.4, weight_bold(),
+                            if is_pinned { rgba(255, 196, 48, 0.98) } else { rgba(191, 90, 242, 0.98) },
+                        );
+                        let pin_r = D2D_RECT_F { left: pane.right - 80.0, top: pane.top + 10.0, right: pane.right - 10.0, bottom: pane.top + 32.0 };
+                        let pbg = if is_pinned { rgba(255, 196, 48, 0.28) } else { rgba(255, 255, 255, 0.10) };
+                        if let Some(pb) = solid_brush(&d2d, pbg) {
+                            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pin_r, radiusX: 8.0, radiusY: 8.0 }, &pb); }
+                        }
+                        draw_text_center(
+                            gfx, &d2d,
+                            if is_pinned { tr(lang, "★ Quitar", "★ Unpin") } else { tr(lang, "☆ Fijar", "☆ Pin") },
+                            pin_r, 9.6, weight_bold(),
+                            if is_pinned { rgba(255, 224, 128, 0.98) } else { fg },
+                        );
+                        self.pin_btn_rect = Some(pin_r);
+                        draw_text_aligned(gfx, &d2d, txt, D2D_RECT_F { left: pane.left + 12.0, top: pane.top + 38.0, right: pane.right - 12.0, bottom: pane.bottom - 44.0 }, 11.4, weight_normal(), fg, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                    }
+                }
+                SpotlightKind::ClearClipboardHistory => {
+                    let badge_r = D2D_RECT_F { left: pcx - 32.0, top: pane.top + 34.0, right: pcx + 32.0, bottom: pane.top + 98.0 };
+                    if let Some(bg) = solid_brush(&d2d, rgba(255, 69, 58, 0.24)) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 16.0, radiusY: 16.0 }, &bg); }
+                    }
+                    draw_liquid_glass_rim(&d2d, badge_r, 16.0, 0.42, 0.14, 0.20, 1.0);
+                    draw_text_center(gfx, &d2d, "CLR", badge_r, 14.5, weight_bold(), rgba(255, 138, 128, 0.98));
+                    draw_text_aligned(gfx, &d2d, &sel_res.title, D2D_RECT_F { left: pane.left + 14.0, top: badge_r.bottom + 14.0, right: pane.right - 14.0, bottom: badge_r.bottom + 54.0 }, 13.4, weight_bold(), fg, DWRITE_TEXT_ALIGNMENT_CENTER, false, true);
+                    draw_text_aligned(gfx, &d2d, &sel_res.subtitle, D2D_RECT_F { left: pane.left + 14.0, top: badge_r.bottom + 58.0, right: pane.right - 14.0, bottom: pane.bottom - 44.0 }, 11.0, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_CENTER, false, true);
+                }
+                SpotlightKind::Command(act) => {
+                    let badge_r = D2D_RECT_F { left: pcx - 36.0, top: pane.top + 28.0, right: pcx + 36.0, bottom: pane.top + 100.0 };
+                    if let Some(bg) = solid_brush(&d2d, rgba(pr, pg, pb, 0.24)) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 18.0, radiusY: 18.0 }, &bg); }
+                    }
+                    draw_liquid_glass_rim(&d2d, badge_r, 18.0, 0.42, 0.14, 0.20, 1.0);
+                    let ic = rgba(pr.saturating_add(36), pg.saturating_add(36), pb.saturating_add(36), 1.0);
+                    let icy = (badge_r.top + badge_r.bottom) * 0.5;
+                    match act {
+                        AppAction::ToggleMissionControl => draw_sf_windows_grid(&d2d, pcx, icy, 30.0, ic),
+                        AppAction::ToggleControlCenter => draw_sf_control_center(&d2d, pcx, icy, 30.0, ic),
+                        AppAction::OpenPowerDialog => draw_sf_power(gfx, &d2d, pcx, icy, 30.0, ic),
+                        AppAction::ToggleDoNotDisturb | AppAction::ToggleNightShift => draw_sf_moon(gfx, &d2d, pcx, icy, 28.0, ic),
+                        AppAction::ToggleGameModeWinLock => draw_sf_gamepad(gfx, &d2d, pcx, icy, 30.0, ic),
+                        AppAction::OpenSettings | AppAction::OpenSettingsTab(_) => draw_sf_gear(gfx, &d2d, pcx, icy, 30.0, ic),
+                        AppAction::LockPc => draw_sf_lock(gfx, &d2d, pcx, icy, 28.0, ic),
+                        AppAction::Screenshot => draw_sf_capture(gfx, &d2d, pcx, icy, 30.0, ic),
+                        AppAction::ToggleKeepAwake => draw_sf_caffeine(gfx, &d2d, pcx, icy, 28.0, ic),
+                        AppAction::ExecuteSiriText(_) => draw_sf_sparkle(gfx, &d2d, pcx, icy, 30.0, ic),
+                        _ => draw_text_center(gfx, &d2d, &sel_res.badge, badge_r, 15.0, weight_bold(), ic),
+                    }
+                    draw_text_aligned(gfx, &d2d, &sel_res.title, D2D_RECT_F { left: pane.left + 14.0, top: badge_r.bottom + 14.0, right: pane.right - 14.0, bottom: badge_r.bottom + 58.0 }, 13.4, weight_bold(), fg, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                    draw_text_aligned(gfx, &d2d, &sel_res.subtitle, D2D_RECT_F { left: pane.left + 14.0, top: badge_r.bottom + 62.0, right: pane.right - 14.0, bottom: pane.bottom - 44.0 }, 11.0, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                }
+                SpotlightKind::OpenUrl(_) | SpotlightKind::WebSearch(_) => {
+                    let badge_r = D2D_RECT_F { left: pcx - 36.0, top: pane.top + 28.0, right: pcx + 36.0, bottom: pane.top + 100.0 };
+                    if let Some(bg) = solid_brush(&d2d, rgba(pr, pg, pb, 0.24)) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 18.0, radiusY: 18.0 }, &bg); }
+                    }
+                    draw_liquid_glass_rim(&d2d, badge_r, 18.0, 0.42, 0.14, 0.20, 1.0);
+                    draw_sf_search(gfx, &d2d, pcx, (badge_r.top + badge_r.bottom) * 0.5, 28.0, rgba(pr, pg, pb, 1.0));
+                    draw_text_aligned(gfx, &d2d, &sel_res.title, D2D_RECT_F { left: pane.left + 14.0, top: badge_r.bottom + 14.0, right: pane.right - 14.0, bottom: badge_r.bottom + 58.0 }, 13.4, weight_bold(), fg, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                    draw_text_aligned(gfx, &d2d, &sel_res.subtitle, D2D_RECT_F { left: pane.left + 14.0, top: badge_r.bottom + 62.0, right: pane.right - 14.0, bottom: pane.bottom - 44.0 }, 11.0, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_LEADING, false, true);
+                }
+            }
+
+            // Bottom Quick-Look action pill (skip for empty clipboard placeholder)
+            let hide_bottom_pill = matches!(&sel_res.kind, SpotlightKind::ClipboardItem(t) if t.is_empty());
+            if !hide_bottom_pill {
+                let act_r = D2D_RECT_F { left: pane.left + 14.0, top: pane.bottom - 34.0, right: pane.right - 14.0, bottom: pane.bottom - 10.0 };
+                if let Some(ab) = solid_brush(&d2d, rgba(ar, ag, ab, 0.24)) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: act_r, radiusX: 10.0, radiusY: 10.0 }, &ab); }
+                }
+                let act_lbl = match &sel_res.kind {
+                    SpotlightKind::ClipboardItem(_) => {
+                        tr(lang, "↵ Enter copiar  ·  Ctrl+P fijar ★", "↵ Enter copy  ·  Ctrl+P pin ★")
+                    }
+                    SpotlightKind::CalcResult(_) | SpotlightKind::ColorSwatch(_, _) | SpotlightKind::Emoji { .. } => {
+                        tr(lang, "↵ Enter para copiar", "↵ Enter to copy")
+                    }
+                    SpotlightKind::Window { .. } => tr(lang, "↵ Enter para enfocar ventana", "↵ Enter to focus window"),
+                    _ => tr(lang, "↵ Enter abrir  ·  Ctrl+↵ carpeta", "↵ Enter open  ·  Ctrl+↵ reveal"),
+                };
+                draw_text_center(gfx, &d2d, act_lbl, act_r, 10.2, weight_semibold(), rgba(220, 240, 255, 0.96));
+            }
         }
 
         // 4. Footer Hint Strip
         draw_text_left(
             gfx,
             &d2d,
-            tr(cfg.language, "↑↓ · Enter Abrir · Ctrl+Enter Carpeta · \"fecha\" · \"dias hasta YYYY-MM-DD\" · \"clip\" · \"pass\"", "↑↓ · Enter Open · Ctrl+Enter Reveal · \"date\" · \"days until YYYY-MM-DD\" · \"clip\" · \"pass\""),
+            tr(cfg.language, "↑↓ · Enter · :fire Emojis · > Siri · b64 / sha256 · 100 eur to usd · clip", "↑↓ · Enter · :fire Emojis · > Siri · b64 / sha256 · 100 eur to usd · clip"),
             D2D_RECT_F { left: card.left + 16.0, top: card.bottom - footer_h, right: card.right - 16.0, bottom: card.bottom - 2.0 },
             9.9,
             weight_medium(),
-            rgba(255, 255, 255, 0.38),
+            fg_sub,
         );
 
         if let Some(s) = self.surface.as_ref() {
@@ -1114,7 +1555,7 @@ impl SpotlightWindow {
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
-        cfg: &AppConfig,
+        cfg: &mut AppConfig,
         actions: &mut Vec<AppAction>,
     ) {
         match msg {
@@ -1140,6 +1581,8 @@ impl SpotlightWindow {
                 } else if vk == VK_RETURN.0 {
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
                     self.execute_selected(actions, ctrl);
+                } else if vk == b'P' as u16 && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 } {
+                    self.toggle_selected_clip_pin(cfg, actions);
                 } else if vk == VK_BACK.0 {
                     self.query.pop();
                     self.rebuild_results(cfg);
@@ -1159,6 +1602,14 @@ impl SpotlightWindow {
                 }
             }
             WM_MOUSEMOVE => {
+                if !self.mouse_hover_unlocked {
+                    let mut cur = POINT::default();
+                    unsafe { let _ = GetCursorPos(&mut cur); }
+                    if (cur.x - self.open_cursor_pt.x).abs() < 4 && (cur.y - self.open_cursor_pt.y).abs() < 4 {
+                        return;
+                    }
+                    self.mouse_hover_unlocked = true;
+                }
                 let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 for (i, r) in self.row_rects.iter().enumerate() {
@@ -1174,6 +1625,12 @@ impl SpotlightWindow {
             WM_LBUTTONDOWN => {
                 let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                if let Some(pr) = self.pin_btn_rect {
+                    if lx >= pr.left && lx <= pr.right && ly >= pr.top && ly <= pr.bottom {
+                        self.toggle_selected_clip_pin(cfg, actions);
+                        return;
+                    }
+                }
                 for (i, r) in self.row_rects.iter().enumerate() {
                     if lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom {
                         self.selected = i;
@@ -1184,6 +1641,28 @@ impl SpotlightWindow {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn toggle_selected_clip_pin(&mut self, cfg: &mut AppConfig, actions: &mut Vec<AppAction>) {
+        let Some(res) = self.results.get(self.selected) else {
+            return;
+        };
+        if let SpotlightKind::ClipboardItem(txt) = &res.kind {
+            if !txt.is_empty() {
+                let pinned = toggle_pinned_clip(&mut cfg.pinned_clips, txt);
+                cfg.save();
+                self.rebuild_results(cfg);
+                self.dirty = true;
+                actions.push(AppAction::ShowIslandToast(
+                    if pinned {
+                        tr(cfg.language, "★ Fijado en Portapapeles", "★ Pinned to Clipboard").into()
+                    } else {
+                        tr(cfg.language, "Desfijado del Portapapeles", "Unpinned from Clipboard").into()
+                    },
+                    [255, 196, 48],
+                ));
+            }
         }
     }
 
@@ -1222,6 +1701,12 @@ impl SpotlightWindow {
         }
         match res.kind {
             SpotlightKind::CalcResult(val) => {
+                let expr = self.query.trim().to_string();
+                if !expr.is_empty() && expr != "=" && expr != "hist" && expr != "calc" {
+                    self.calc_tape.retain(|(_, v)| v != &val);
+                    self.calc_tape.insert(0, (expr, val.clone()));
+                    self.calc_tape.truncate(6);
+                }
                 copy_text_to_clipboard(&val);
                 actions.push(AppAction::ShowIslandToast(format!("Copiado: {}", val), [255, 159, 10]));
             }
@@ -1229,11 +1714,19 @@ impl SpotlightWindow {
                 copy_text_to_clipboard(&hex);
                 actions.push(AppAction::ShowIslandToast(format!("Color {}", hex), rgb));
             }
+            SpotlightKind::Emoji { glyph, .. } => {
+                copy_text_to_clipboard(&glyph);
+                actions.push(AppAction::ShowIslandToast(format!("Emoji {} copiado", glyph), [255, 196, 48]));
+            }
             SpotlightKind::ClipboardItem(txt) => {
                 if !txt.is_empty() {
                     copy_text_to_clipboard(&txt);
                     actions.push(AppAction::ShowIslandToast("Texto copiado".into(), [191, 90, 242]));
                 }
+            }
+            SpotlightKind::ClearClipboardHistory => {
+                self.clipboard_history.clear();
+                actions.push(AppAction::ShowIslandToast("Historial de portapapeles limpio".into(), [48, 209, 88]));
             }
             SpotlightKind::Window { hwnd, .. } => focus_window_hwnd(hwnd),
             SpotlightKind::App { launch, args, .. } => {
@@ -1251,6 +1744,108 @@ impl SpotlightWindow {
             }
         }
     }
+}
+
+fn parse_spotlight_power_plan(q_low: &str) -> Option<PowerPlan> {
+    let q = q_low.trim();
+    match q {
+        "power high" | "power perf" | "power max" | "energia alto" | "plan alto" | "alto rendimiento" => {
+            Some(PowerPlan::HighPerformance)
+        }
+        "power balanced" | "power bal" | "energia equilibrado" | "plan equilibrado" | "equilibrado" => {
+            Some(PowerPlan::Balanced)
+        }
+        "power saver" | "power save" | "power eco" | "energia ahorro" | "plan ahorro" | "modo ahorro" => {
+            Some(PowerPlan::PowerSaver)
+        }
+        _ => None,
+    }
+}
+
+fn parse_spotlight_timer_mins(q_low: &str) -> Option<u64> {
+    if q_low == "pomodoro" {
+        return Some(25);
+    }
+    let rest = q_low
+        .strip_prefix("timer ")
+        .or_else(|| q_low.strip_prefix("temporizador "))
+        .or_else(|| q_low.strip_prefix("t "))?;
+    let tok = rest.split_whitespace().next()?;
+    let n: u64 = tok.trim_end_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    if (1..=180).contains(&n) { Some(n) } else { None }
+}
+
+fn format_uptime_compact(secs: u64) -> String {
+    let d = secs / 86400;
+    let h = (secs % 86400) / 3600;
+    let m = (secs % 3600) / 60;
+    if d > 0 {
+        format!("{}d {}h {}m", d, h, m)
+    } else if h > 0 {
+        format!("{}h {}m", h, m)
+    } else {
+        format!("{}m", m.max(1))
+    }
+}
+
+pub fn search_emojis(needle: &str) -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
+    const EMOJIS: &[(&str, &str, &str, &str)] = &[
+        ("🔥", "fire", "Fuego / Top", "Fire"),
+        ("🚀", "rocket", "Cohete / Lanzar", "Rocket"),
+        ("✨", "sparkles", "Destellos / Magia", "Sparkles"),
+        ("❤️", "heart", "Corazón rojo", "Red Heart"),
+        ("😂", "joy", "Risa lágrimas", "Face with Tears of Joy"),
+        ("😎", "cool", "Gafas de sol / Genial", "Cool Sunglasses"),
+        ("👍", "thumbsup", "Pulgar arriba / OK", "Thumbs Up"),
+        ("👏", "clap", "Aplausos", "Clapping Hands"),
+        ("🙏", "pray", "Gracias / Por favor", "Folded Hands"),
+        ("🎉", "party", "Fiesta / Celebrar", "Party Popper"),
+        ("⚡", "zap", "Rayo / Rápido", "Lightning Bolt"),
+        ("⭐", "star", "Estrella", "Star"),
+        ("💯", "100", "Cien por cien", "Hundred Points"),
+        ("✅", "check", "Correcto / Verificado", "Check Mark"),
+        ("❌", "x", "Error / Cancelar", "Cross Mark"),
+        ("⚠️", "warn", "Advertencia", "Warning"),
+        ("💡", "idea", "Bombilla / Idea", "Light Bulb"),
+        ("🎯", "target", "Diana / Objetivo", "Direct Hit"),
+        ("🎮", "game", "Mando / Gaming", "Video Game"),
+        ("🎵", "music", "Música / Nota", "Musical Note"),
+        ("🎧", "headphones", "Auriculares", "Headphones"),
+        ("💻", "laptop", "Portátil / Código", "Laptop"),
+        ("📱", "phone", "iPhone / Móvil", "Mobile Phone"),
+        ("🔒", "lock", "Candado / Bloquear", "Locked"),
+        ("🔔", "bell", "Notificación / Campana", "Bell"),
+        ("📅", "calendar", "Calendario / Fecha", "Calendar"),
+        ("⏰", "clock", "Reloj / Alarma", "Alarm Clock"),
+        ("☀️", "sun", "Sol / Brillo", "Sun"),
+        ("🌙", "moon", "Luna / Noche", "Crescent Moon"),
+        ("🌈", "rainbow", "Arcoíris", "Rainbow"),
+        ("☕", "coffee", "Café / Despierto", "Hot Beverage"),
+        ("🍕", "pizza", "Pizza", "Pizza"),
+        ("🏆", "trophy", "Trofeo / Victoria", "Trophy"),
+        ("💎", "gem", "Diamante / Premium", "Gem Stone"),
+        ("🧠", "brain", "Cerebro / IA", "Brain"),
+        ("👀", "eyes", "Ojos / Mirar", "Eyes"),
+        ("🤔", "think", "Pensando", "Thinking Face"),
+        ("😭", "cry", "Llorando", "Loudly Crying Face"),
+        ("😍", "love", "Enamorado", "Heart Eyes"),
+        ("🥳", "celebrate", "Cumpleaños / Éxito", "Partying Face"),
+        ("🙌", "hands", "Manos arriba", "Raising Hands"),
+        ("🤝", "handshake", "Acuerdo / Trato", "Handshake"),
+        ("💪", "muscle", "Fuerza / Vamos", "Flexed Biceps"),
+        ("🫶", "heart_hands", "Manos corazón", "Heart Hands"),
+    ];
+    let q = needle.trim().to_lowercase();
+    EMOJIS
+        .iter()
+        .copied()
+        .filter(|(_, code, es, en)| {
+            q.is_empty()
+                || code.contains(&q)
+                || es.to_lowercase().contains(&q)
+                || en.to_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
@@ -1394,11 +1989,13 @@ fn format_number(v: f64) -> String {
     }
 }
 
-/// Safe recursive-descent math evaluator for Spotlight (`+ - * / % ^ () sqrt()`).
+/// Safe recursive-descent math evaluator for Spotlight (`+ - * / % ^ () sqrt() pi tau e`).
 fn eval_math_expr(input: &str) -> Option<f64> {
     let clean: String = input
         .to_lowercase()
         .replace("sqrt", "s")
+        .replace("tau", "t")
+        .replace("pi", "p")
         .replace('x', "*")
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -1506,6 +2103,18 @@ fn parse_primary(b: &[u8], pos: &mut usize) -> Option<f64> {
             return Some(v);
         }
         return None;
+    }
+    if b[*pos] == b'p' {
+        *pos += 1;
+        return Some(std::f64::consts::PI);
+    }
+    if b[*pos] == b't' {
+        *pos += 1;
+        return Some(std::f64::consts::TAU);
+    }
+    if b[*pos] == b'e' {
+        *pos += 1;
+        return Some(std::f64::consts::E);
     }
     let start = *pos;
     let mut dot = false;
@@ -1794,6 +2403,312 @@ fn index_recent_user_files() -> Vec<(String, String, String)> {
     out
 }
 
+/// Zero-dependency RFC 4648 Base64 encode/decode, SHA-256 hash & URL encode/decode in Spotlight!
+fn base64_encode(input: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 63) as usize] as char);
+        out.push(TBL[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<String> {
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || clean.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut bytes = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let pad1 = chunk[2] == b'=';
+        let pad2 = chunk[3] == b'=';
+        let c = if pad1 { 0 } else { val(chunk[2])? };
+        let d = if pad2 { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        bytes.push(((n >> 16) & 0xFF) as u8);
+        if !pad1 {
+            bytes.push(((n >> 8) & 0xFF) as u8);
+        }
+        if !pad2 {
+            bytes.push((n & 0xFF) as u8);
+        }
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn url_decode_simple(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = std::str::from_utf8(&b[i + 1..i + 3]).ok()?;
+            let v = u8::from_str_radix(hex, 16).ok()?;
+            out.push(v);
+            i += 3;
+        } else if b[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn eval_dev_tools(q_raw: &str, q_low: &str, lang: crate::config::Language) -> Option<(String, String, String)> {
+    let raw_trim = q_raw.trim();
+    if let Some(pos) = q_low.strip_prefix("b64 ").or_else(|| q_low.strip_prefix("base64 ")) {
+        let payload = raw_trim[raw_trim.len().saturating_sub(pos.len())..].trim();
+        if !payload.is_empty() {
+            let enc = base64_encode(payload.as_bytes());
+            return Some((
+                enc.clone(),
+                enc,
+                tr(lang, "Base64 codificado · Enter para copiar", "Base64 encoded · Enter to copy").to_string(),
+            ));
+        }
+    }
+    if let Some(pos) = q_low.strip_prefix("unb64 ").or_else(|| q_low.strip_prefix("b64dec ")) {
+        let payload = raw_trim[raw_trim.len().saturating_sub(pos.len())..].trim();
+        if let Some(dec) = base64_decode(payload) {
+            return Some((
+                dec.clone(),
+                dec,
+                tr(lang, "Base64 decodificado · Enter para copiar", "Base64 decoded · Enter to copy").to_string(),
+            ));
+        }
+    }
+    if let Some(pos) = q_low.strip_prefix("sha256 ").or_else(|| q_low.strip_prefix("hash ")) {
+        let payload = raw_trim[raw_trim.len().saturating_sub(pos.len())..].trim();
+        if !payload.is_empty() {
+            let digest = crate::updater::sha256_hex(payload.as_bytes());
+            let short = format!("{}…{}", &digest[..12], &digest[digest.len() - 8..]);
+            return Some((
+                digest,
+                format!("SHA-256: {}", short),
+                tr(lang, "Hash criptográfico completo (64 hex) · Enter para copiar", "Full SHA-256 hex digest · Enter to copy").to_string(),
+            ));
+        }
+    }
+    if let Some(pos) = q_low.strip_prefix("urlenc ") {
+        let payload = raw_trim[raw_trim.len().saturating_sub(pos.len())..].trim();
+        if !payload.is_empty() {
+            let enc = url_enc(payload);
+            return Some((
+                enc.clone(),
+                enc,
+                tr(lang, "URL percent-encoded · Enter para copiar", "URL percent-encoded · Enter to copy").to_string(),
+            ));
+        }
+    }
+    if let Some(pos) = q_low.strip_prefix("urldec ") {
+        let payload = raw_trim[raw_trim.len().saturating_sub(pos.len())..].trim();
+        if let Some(dec) = url_decode_simple(payload) {
+            return Some((
+                dec.clone(),
+                dec,
+                tr(lang, "URL decodificada · Enter para copiar", "URL decoded · Enter to copy").to_string(),
+            ));
+        }
+    }
+    if let Some(pos) = q_low.strip_prefix("slug ") {
+        let payload = raw_trim[raw_trim.len().saturating_sub(pos.len())..].trim();
+        let slug = slugify_text(payload);
+        if !slug.is_empty() {
+            return Some((
+                slug.clone(),
+                slug,
+                tr(lang, "URL slug limpio · Enter para copiar", "Clean URL slug · Enter to copy").to_string(),
+            ));
+        }
+    }
+    if matches!(q_low, "unix" | "epoch" | "timestamp") {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let iso = format_unix_epoch_utc(secs);
+        return Some((
+            secs.to_string(),
+            format!("{}  ·  {}", secs, iso),
+            tr(lang, "Timestamp Unix actual (UTC) · Enter para copiar", "Current Unix timestamp (UTC) · Enter to copy").to_string(),
+        ));
+    }
+    if let Some(rest) = q_low.strip_prefix("unix ").or_else(|| q_low.strip_prefix("epoch ")) {
+        if let Ok(ts) = rest.trim().parse::<u64>() {
+            let secs = if ts > 10_000_000_000 { ts / 1000 } else { ts };
+            let iso = format_unix_epoch_utc(secs);
+            return Some((
+                iso.clone(),
+                format!("UTC: {}", iso),
+                tr(lang, "Epoch decodificado (UTC) · Enter para copiar", "Decoded Unix epoch (UTC) · Enter to copy").to_string(),
+            ));
+        }
+    }
+    if q_low == "lorem" || q_low.starts_with("lorem ") {
+        let n = q_low
+            .strip_prefix("lorem ")
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1)
+            .clamp(1, 5);
+        let text = generate_lorem_sentences(n);
+        let preview = if text.chars().count() > 54 {
+            format!("{}…", text.chars().take(53).collect::<String>())
+        } else {
+            text.clone()
+        };
+        return Some((
+            text,
+            preview,
+            format!(
+                "Lorem Ipsum ({} {}) · {}",
+                n,
+                if n == 1 { tr(lang, "frase", "sentence") } else { tr(lang, "frases", "sentences") },
+                tr(lang, "Enter para copiar", "Enter to copy")
+            ),
+        ));
+    }
+    None
+}
+
+/// Converts arbitrary UTF-8 text into a clean kebab-case URL slug.
+fn slugify_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = true;
+    for ch in input.to_lowercase().chars() {
+        let mapped = match ch {
+            'á' | 'à' | 'ä' | 'â' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            'a'..='z' | '0'..='9' => ch,
+            _ => '-',
+        };
+        if mapped == '-' {
+            if !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else {
+            out.push(mapped);
+            prev_dash = false;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Formats a Unix epoch seconds count into `YYYY-MM-DD HH:MM:SS UTC` using Howard Hinnant's civil algorithm.
+fn format_unix_epoch_utc(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let hh = sod / 3600;
+    let mm = (sod % 3600) / 60;
+    let ss = sod % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC", year, m, d, hh, mm, ss)
+}
+
+fn generate_lorem_sentences(count: usize) -> String {
+    const SENTENCES: [&str; 5] = [
+        "Lorem ipsum dolor sit amet, consectetur adipiscing elit.",
+        "Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.",
+        "Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris.",
+        "Duis aute irure dolor in reprehenderit in voluptate velit esse cillum.",
+        "Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia.",
+    ];
+    SENTENCES[..count.clamp(1, SENTENCES.len())].join(" ")
+}
+
+/// Offline quick reference currency estimator (e.g. "100 eur to usd", "50 usd a eur", "200 gbp to mxn")
+fn eval_currency_conversion(q_low: &str, lang: crate::config::Language) -> Option<(String, String, String)> {
+    let parts: Vec<&str> = q_low.split_whitespace().collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    let val: f64 = parts[0].replace(',', ".").parse().ok()?;
+    let from = parts[1];
+    let to = if parts.len() == 4 {
+        if !matches!(parts[2], "to" | "a" | "in" | "en" | "->") {
+            return None;
+        }
+        parts[3]
+    } else {
+        parts[2]
+    };
+    let to_usd = |code: &str| -> Option<(f64, &'static str)> {
+        match code {
+            "usd" | "$" | "dolar" | "dolares" => Some((1.0, "USD")),
+            "eur" | "€" | "euro" | "euros" => Some((1.085, "EUR")),
+            "gbp" | "£" | "libra" | "libras" => Some((1.275, "GBP")),
+            "chf" => Some((1.135, "CHF")),
+            "cad" => Some((0.725, "CAD")),
+            "aud" => Some((0.655, "AUD")),
+            "jpy" | "¥" => Some((0.0066, "JPY")),
+            "mxn" => Some((0.052, "MXN")),
+            "brl" => Some((0.175, "BRL")),
+            _ => None,
+        }
+    };
+    let (r_from, c_from) = to_usd(from)?;
+    let (r_to, c_to) = to_usd(to)?;
+    if c_from == c_to {
+        return None;
+    }
+    let out = (val * r_from) / r_to;
+    let formatted = format!("{:.2}", out);
+    let disp = format!("≈ {} {}", formatted, c_to);
+    let sub = match lang {
+        crate::config::Language::Es => format!("{} {} → {} (tasa ref. offline) · Enter para copiar", format_number(val), c_from, c_to),
+        crate::config::Language::En => format!("{} {} → {} (offline ref. rate) · Enter to copy", format_number(val), c_from, c_to),
+    };
+    Some((formatted, disp, sub))
+}
+
+fn parse_brightness_shortcut(q_low: &str) -> Option<u8> {
+    let rest = q_low
+        .strip_prefix("brillo ")
+        .or_else(|| q_low.strip_prefix("brightness "))?
+        .trim()
+        .trim_end_matches('%');
+    let n: i32 = rest.parse().ok()?;
+    Some(n.clamp(5, 100) as u8)
+}
+
 unsafe extern "system" fn spotlight_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1890,5 +2805,142 @@ mod tests {
         let (cnt, disp2, _) = eval_date_countdown_from("days until 2026-12-31", 2026, 12, 20, 0, crate::config::Language::En).unwrap();
         assert_eq!(cnt, "11");
         assert!(disp2.contains("11 days"));
+    }
+
+    #[test]
+    fn emoji_picker_matches_bilingual_queries() {
+        let fires = search_emojis("fire");
+        assert!(!fires.is_empty());
+        assert_eq!(fires[0].0, "🔥");
+
+        let es_rocket = search_emojis("cohete");
+        assert!(es_rocket.iter().any(|(e, _, _, _)| *e == "🚀"));
+
+        let empty = search_emojis("xyz_nonexistent_token");
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn spotlight_dev_tools_and_currency_work() {
+        let enc = base64_encode(b"Aether 26");
+        assert_eq!(enc, "QWV0aGVyIDI2");
+        assert_eq!(base64_decode(&enc).as_deref(), Some("Aether 26"));
+
+        let (sha, disp, _) = eval_dev_tools("sha256 abc", "sha256 abc", crate::config::Language::Es).unwrap();
+        assert_eq!(sha, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(disp.starts_with("SHA-256: ba7816bf8f01"));
+
+        let (uenc, _, _) = eval_dev_tools("urlenc hola mundo", "urlenc hola mundo", crate::config::Language::Es).unwrap();
+        assert_eq!(uenc, "hola+mundo");
+        assert_eq!(url_decode_simple(&uenc).as_deref(), Some("hola mundo"));
+        let (udec, _, _) = eval_dev_tools("urldec hola%20mundo", "urldec hola%20mundo", crate::config::Language::Es).unwrap();
+        assert_eq!(udec, "hola mundo");
+
+        let (fx, fx_disp, _) = eval_currency_conversion("100 eur to usd", crate::config::Language::Es).unwrap();
+        assert!(fx.parse::<f64>().unwrap() > 100.0);
+        assert!(fx_disp.contains("USD"));
+
+        assert_eq!(parse_brightness_shortcut("brillo 70%"), Some(70));
+        assert_eq!(parse_brightness_shortcut("brightness 5"), Some(5));
+        assert_eq!(parse_brightness_shortcut("brillo 250%"), Some(100));
+        assert_eq!(parse_brightness_shortcut("brillo 0"), Some(5));
+        assert!(base64_decode("!!!invalid!!!").is_none());
+        assert_eq!(url_decode_simple("a+b%21").as_deref(), Some("a b!"));
+    }
+
+    #[test]
+    fn pinned_clipboard_favorites_toggle_dedupe_and_cap_at_10() {
+        let mut pins: Vec<String> = Vec::new();
+        assert!(toggle_pinned_clip(&mut pins, "API_KEY=123"));
+        assert_eq!(pins.len(), 1);
+        assert!(!toggle_pinned_clip(&mut pins, "API_KEY=123"));
+        assert!(pins.is_empty());
+
+        for i in 0..14 {
+            assert!(toggle_pinned_clip(&mut pins, &format!("snippet_{}", i)));
+        }
+        assert_eq!(pins.len(), 10);
+        assert_eq!(pins[0], "snippet_13");
+    }
+
+    #[test]
+    fn spotlight_timer_parser_and_uptime_formatter_work() {
+        assert_eq!(parse_spotlight_timer_mins("pomodoro"), Some(25));
+        assert_eq!(parse_spotlight_timer_mins("timer 10"), Some(10));
+        assert_eq!(parse_spotlight_timer_mins("temporizador 45m"), Some(45));
+        assert_eq!(parse_spotlight_timer_mins("t 5"), Some(5));
+        assert_eq!(parse_spotlight_timer_mins("timer 0"), None);
+        assert_eq!(parse_spotlight_timer_mins("timer 999"), None);
+
+        assert_eq!(format_uptime_compact(30), "1m");
+        assert_eq!(format_uptime_compact(3720), "1h 2m");
+        assert_eq!(format_uptime_compact(90060), "1d 1h 1m");
+    }
+
+    #[test]
+    fn spotlight_math_handles_negatives_decimals_and_division_by_zero() {
+        assert!((eval_math_expr("10.5 * 2 - 1").unwrap() - 20.0).abs() < 1e-6);
+        assert!((eval_math_expr("(5 + 5) / 4").unwrap() - 2.5).abs() < 1e-6);
+        assert!(eval_math_expr("10 / 0").is_none());
+        assert!(eval_math_expr("not math").is_none());
+    }
+
+    #[test]
+    fn spotlight_unit_conversions_cover_distance_and_weight() {
+        let (mi, _) = eval_unit_conversion("10 km to mi").unwrap();
+        assert!(mi.starts_with("6.21"));
+        let (lb, _) = eval_unit_conversion("10 kg to lb").unwrap();
+        assert!(lb.starts_with("22.04"));
+    }
+
+    #[test]
+    fn spotlight_base64_and_url_helpers_roundtrip_safely() {
+        let enc = base64_encode(b"Aether 2.0");
+        assert_eq!(base64_decode(&enc).as_deref(), Some("Aether 2.0"));
+        assert_eq!(url_decode_simple("hola%20mundo%21").as_deref(), Some("hola mundo!"));
+    }
+
+    #[test]
+    fn spotlight_math_supports_pi_tau_and_euler_e() {
+        assert!((eval_math_expr("2 * pi").unwrap() - std::f64::consts::TAU).abs() < 1e-6);
+        assert!((eval_math_expr("tau / 2").unwrap() - std::f64::consts::PI).abs() < 1e-6);
+        assert!((eval_math_expr("e ^ 2").unwrap() - std::f64::consts::E.powi(2)).abs() < 1e-6);
+        assert!((eval_math_expr("pi * 10^2").unwrap() - 314.159265).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spotlight_power_plan_parser_matches_bilingual_queries() {
+        assert_eq!(parse_spotlight_power_plan("power high"), Some(PowerPlan::HighPerformance));
+        assert_eq!(parse_spotlight_power_plan("energia alto"), Some(PowerPlan::HighPerformance));
+        assert_eq!(parse_spotlight_power_plan("power balanced"), Some(PowerPlan::Balanced));
+        assert_eq!(parse_spotlight_power_plan("energia ahorro"), Some(PowerPlan::PowerSaver));
+        assert_eq!(parse_spotlight_power_plan("power saver"), Some(PowerPlan::PowerSaver));
+        assert_eq!(parse_spotlight_power_plan("random text"), None);
+    }
+
+    #[test]
+    fn spotlight_slug_epoch_utc_and_lorem_work_accurately() {
+        assert_eq!(slugify_text("¡Hola Mundo Pro 2026!"), "hola-mundo-pro-2026");
+        assert_eq!(slugify_text("  Aether---Interface  "), "aether-interface");
+        assert_eq!(format_unix_epoch_utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(format_unix_epoch_utc(1_700_000_000), "2023-11-14 22:13:20 UTC");
+        let (iso, _, _) = eval_dev_tools("unix 1700000000", "unix 1700000000", crate::config::Language::En).unwrap();
+        assert_eq!(iso, "2023-11-14 22:13:20 UTC");
+        let (ms_iso, _, _) = eval_dev_tools("epoch 1700000000000", "epoch 1700000000000", crate::config::Language::Es).unwrap();
+        assert_eq!(ms_iso, "2023-11-14 22:13:20 UTC");
+        let (lorem, _, _) = eval_dev_tools("lorem 2", "lorem 2", crate::config::Language::En).unwrap();
+        assert!(lorem.starts_with("Lorem ipsum") && lorem.contains("Sed do eiusmod"));
+    }
+}
+
+/// Toggles a snippet in the persistent pinned clipboard favorites list (newest first, capped at 10).
+pub fn toggle_pinned_clip(pinned: &mut Vec<String>, text: &str) -> bool {
+    if let Some(pos) = pinned.iter().position(|p| p == text) {
+        pinned.remove(pos);
+        false
+    } else {
+        pinned.insert(0, text.to_string());
+        pinned.truncate(10);
+        true
     }
 }

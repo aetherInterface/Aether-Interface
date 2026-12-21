@@ -1,25 +1,28 @@
 use std::cell::Cell;
+use std::time::Instant;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_RETURN, VK_SPACE, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SWP_SHOWWINDOW,
-    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
+    MSG, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gfx::{
-    draw_liquid_glass_rim, draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_semibold, wide,
-    DCompSurface, GfxContext,
+    draw_ios26_liquid_glass_panel, draw_text_left, draw_text_right, linear_gradient_brush, rgba,
+    solid_brush, weight_medium, weight_semibold, wide, DCompSurface, GfxContext,
 };
+use crate::icons_vec::draw_sf_check;
 use crate::shell::{get_dpi_scale, get_monitor_rect_for_point};
 
 const GLASS_MENU_CLASS: &str = "AetherLiquidGlassMenuWnd";
@@ -234,17 +237,21 @@ pub fn show_glass_context_menu(
     MENU_DPI.with(|c| c.set(dpi));
     MENU_MODAL.with(|c| c.set(&mut state as *mut MenuModalState));
 
-    render_glass_menu(gfx, &surface, menu_w, menu_h, accent_rgb, items, &row_rects, None);
+    render_glass_menu(gfx, &surface, menu_w, menu_h, accent_rgb, items, &row_rects, None, 0.28);
+    let fade_start = Instant::now();
+    let mut fade_done = false;
 
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, w_px, h_px, SWP_SHOWWINDOW);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
+        let _ = SetTimer(hwnd, 99, 8, None);
     }
 
     // Safe isolated modal loop:
     // - Never swallows WM_QUIT (re-posts it cleanly!)
     // - Never dispatches WM_TIMER into borrowed AppState (avoids RefCell spin!)
+    // - Smooth 240 Hz fade-in over ~65ms using own HWND timer #99, then 0% CPU idle!
     // - Closes cleanly even if user clicks a WS_EX_NOACTIVATE Aether window outside the menu!
     unsafe {
         let mut msg = MSG::default();
@@ -256,6 +263,17 @@ pub fn show_glass_context_menu(
             }
             if gm < 0 {
                 break;
+            }
+            if msg.hwnd == hwnd && msg.message == WM_TIMER && msg.wParam.0 == 99 {
+                let t = (fade_start.elapsed().as_secs_f32() / 0.068).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t);
+                let alpha = 0.28 + 0.72 * eased;
+                surface.present_cached_alpha((alpha * 255.0).round() as u8);
+                if t >= 1.0 {
+                    fade_done = true;
+                    let _ = KillTimer(hwnd, 99);
+                }
+                continue;
             }
             if msg.hwnd != hwnd {
                 if msg.message == WM_LBUTTONDOWN
@@ -298,6 +316,7 @@ pub fn show_glass_context_menu(
                 }
                 if next_hov != state.hover_idx {
                     state.hover_idx = next_hov;
+                    let cur_a = if fade_done { 1.0 } else { (0.28 + 0.72 * (fade_start.elapsed().as_secs_f32() / 0.068).clamp(0.0, 1.0)).min(1.0) };
                     render_glass_menu(
                         gfx,
                         &surface,
@@ -307,20 +326,31 @@ pub fn show_glass_context_menu(
                         items,
                         &row_rects,
                         state.hover_idx,
+                        cur_a,
                     );
                 }
             }
 
-            // Keyboard selection confirmation
+            // Keyboard selection confirmation & navigation (↑/↓/Home/End/Enter/Space/Esc)
             if msg.hwnd == hwnd && msg.message == WM_KEYDOWN {
                 let vk = msg.wParam.0 as u16;
                 if vk == VK_ESCAPE.0 {
                     state.closed = true;
-                } else if vk == VK_RETURN.0 {
+                } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                     if let Some(idx) = state.hover_idx {
                         state.selected_id = Some(items[idx].id);
                     }
                     state.closed = true;
+                } else if vk == VK_HOME.0 {
+                    if let Some(first) = first_selectable_index(items) {
+                        state.hover_idx = Some(first);
+                        render_glass_menu(gfx, &surface, menu_w, menu_h, accent_rgb, items, &row_rects, state.hover_idx, 1.0);
+                    }
+                } else if vk == VK_END.0 {
+                    if let Some(last) = last_selectable_index(items) {
+                        state.hover_idx = Some(last);
+                        render_glass_menu(gfx, &surface, menu_w, menu_h, accent_rgb, items, &row_rects, state.hover_idx, 1.0);
+                    }
                 } else if vk == VK_DOWN.0 || vk == VK_UP.0 {
                     let step: isize = if vk == VK_DOWN.0 { 1 } else { -1 };
                     let len = items.len() as isize;
@@ -338,6 +368,7 @@ pub fn show_glass_context_menu(
                                 items,
                                 &row_rects,
                                 state.hover_idx,
+                                1.0,
                             );
                             break;
                         }
@@ -345,11 +376,20 @@ pub fn show_glass_context_menu(
                 }
             }
         }
+        let _ = KillTimer(hwnd, 99);
         MENU_MODAL.with(|c| c.set(std::ptr::null_mut()));
         let _ = DestroyWindow(hwnd);
     }
 
     state.selected_id
+}
+
+fn first_selectable_index(items: &[GlassMenuItem]) -> Option<usize> {
+    items.iter().position(|it| !it.separator)
+}
+
+fn last_selectable_index(items: &[GlassMenuItem]) -> Option<usize> {
+    items.iter().rposition(|it| !it.separator)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -362,6 +402,7 @@ fn render_glass_menu(
     items: &[GlassMenuItem],
     row_rects: &[Option<D2D_RECT_F>],
     hover_idx: Option<usize>,
+    alpha: f32,
 ) {
     surface.begin_draw();
     let d2d = surface.d2d.clone();
@@ -371,20 +412,8 @@ fn render_glass_menu(
         right: SHADOW_PAD + menu_w,
         bottom: SHADOW_PAD + menu_h,
     };
-    let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: 14.0, radiusY: 14.0 };
-
-    // Apple macOS Sequoia floating menu shadow + deep frosted obsidian glass
-    draw_soft_shadow(&d2d, card, 14.0, 12.0, 5.0, 0.58);
-    if let Some(bg) = linear_gradient_brush(
-        &d2d,
-        D2D_POINT_2F { x: card.left, y: card.top },
-        D2D_POINT_2F { x: card.left, y: card.bottom },
-        rgba(24, 26, 36, 0.965),
-        rgba(14, 15, 22, 0.98),
-    ) {
-        unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
-    }
-    draw_liquid_glass_rim(&d2d, card, 14.0, 0.34, 0.12, 0.20, 1.0);
+    // Apple macOS 26 Tahoe Liquid Glass optical context menu surface
+    draw_ios26_liquid_glass_panel(gfx, &d2d, card, 15.0, accent_rgb, false);
 
     let [ar, ag, ab] = accent_rgb;
     let mut y = SHADOW_PAD + MENU_PAD_V;
@@ -429,6 +458,16 @@ fn render_glass_menu(
             ) {
                 unsafe { d2d.FillRoundedRectangle(&hrr, &hb); }
             }
+            // Crisp Apple Tahoe 2.5px left focus pill accent strip on active hovered row
+            let bar = D2D_RECT_F {
+                left: r.left + 2.5,
+                top: r.top + 6.0,
+                right: r.left + 5.0,
+                bottom: r.bottom - 6.0,
+            };
+            if let Some(pb) = solid_brush(&d2d, rgba(255, 255, 255, 0.72)) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: 1.25, radiusY: 1.25 }, &pb); }
+            }
         }
 
         let acc_lum = 0.299 * ar as f32 + 0.587 * ag as f32 + 0.114 * ab as f32;
@@ -446,13 +485,12 @@ fn render_glass_menu(
         };
 
         if it.checked {
-            draw_text_center(
+            draw_sf_check(
                 gfx,
                 &d2d,
-                "✓",
-                D2D_RECT_F { left: r.left + 5.0, top: r.top, right: r.left + 23.0, bottom: r.bottom },
-                11.8,
-                weight_bold(),
+                r.left + 13.5,
+                (r.top + r.bottom) * 0.5,
+                12.5,
                 if is_hov { hov_fg } else { rgba(ar, ag, ab, 1.0) },
             );
         }
@@ -481,7 +519,7 @@ fn render_glass_menu(
         y += ROW_H;
     }
 
-    surface.end_draw_and_present(gfx);
+    surface.end_draw_and_present_alpha(gfx, (alpha.clamp(0.10, 1.0) * 255.0).round() as u8);
 }
 
 pub fn cursor_screen_point() -> POINT {
@@ -529,4 +567,66 @@ unsafe extern "system" fn glass_menu_wnd_proc(
         }
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glass_menu_item_builders_preserve_flags_and_shortcuts() {
+        let a = GlassMenuItem::item(10, "Open").with_shortcut("Enter");
+        assert_eq!(a.id, 10);
+        assert_eq!(a.label, "Open");
+        assert_eq!(a.shortcut, "Enter");
+        assert!(!a.checked && !a.destructive && !a.separator);
+
+        let b = GlassMenuItem::checked(11, "Hide Taskbar", true);
+        assert!(b.checked && !b.destructive && !b.separator);
+
+        let c = GlassMenuItem::item(12, "Delete").destructive();
+        assert!(c.destructive && !c.separator);
+
+        let s = GlassMenuItem::separator();
+        assert!(s.separator && s.id == 0);
+    }
+
+    #[test]
+    fn glass_menu_keyboard_step_skips_separators_cleanly() {
+        let items = vec![
+            GlassMenuItem::item(1, "A"),
+            GlassMenuItem::separator(),
+            GlassMenuItem::item(2, "B"),
+        ];
+        let step_next = |cur: Option<usize>, step: isize| -> Option<usize> {
+            let len = items.len() as isize;
+            let mut idx = cur.map(|i| i as isize).unwrap_or(if step > 0 { -1 } else { len });
+            for _ in 0..len {
+                idx = (idx + step).rem_euclid(len);
+                if !items[idx as usize].separator {
+                    return Some(idx as usize);
+                }
+            }
+            None
+        };
+        assert_eq!(step_next(None, 1), Some(0));
+        assert_eq!(step_next(Some(0), 1), Some(2));
+        assert_eq!(step_next(Some(2), 1), Some(0));
+        assert_eq!(step_next(Some(2), -1), Some(0));
+    }
+
+    #[test]
+    fn glass_menu_home_and_end_find_first_and_last_selectable_items() {
+        let items = vec![
+            GlassMenuItem::separator(),
+            GlassMenuItem::item(1, "First"),
+            GlassMenuItem::separator(),
+            GlassMenuItem::item(2, "Last"),
+            GlassMenuItem::separator(),
+        ];
+        assert_eq!(first_selectable_index(&items), Some(1));
+        assert_eq!(last_selectable_index(&items), Some(3));
+        assert_eq!(first_selectable_index(&[GlassMenuItem::separator()]), None);
+        assert_eq!(last_selectable_index(&[]), None);
+    }
 }

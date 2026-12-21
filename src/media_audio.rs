@@ -1518,4 +1518,19 @@ mod tests {
         assert_eq!(short_audio_device_label("Auriculares (BW06-BT)"), "BW06-BT");
         assert_eq!(short_audio_device_label("LG ULTRAGEAR (NVIDIA High Definition Audio)"), "LG ULTRAGEAR");
     }
+
+    #[test]
+    fn format_net_speed_handles_gbps_and_negative_clamping() {
+        assert_eq!(format_net_speed(-5.0), "0.0 KB/s");
+        assert_eq!(format_net_speed(999.0), "999 KB/s");
+        assert!(format_net_speed(10240.0).contains("MB/s"));
+    }
+
+    #[test]
+    fn live_system_state_default_is_clean_and_muted_safe() {
+        let st = LiveSystemState::default();
+        assert!(!st.media.has_session);
+        assert!(st.audio_sessions.is_empty());
+        assert!(!st.mic_muted);
+    }
 }

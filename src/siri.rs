@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{tr, Language};
 use crate::net_data::{url_encode_simple, winhttp_get};
+use crate::shared::PowerPlan;
 use crate::shell::launch_path;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -475,13 +476,18 @@ pub enum SiriIntent {
     OpenApp(String),
     CloseApp(String),
     SnapWindow(u8), // 0=left, 1=right, 2=max, 3=center
+    MinimizeActiveWindow,
     ShowDesktop,
 
-    // ⏱️ Timers, Clock & Date
+    // ⏱️ Timers, Stopwatch, Clock & Date
     StartTimer(u64),
     PauseTimer,
     CancelTimer,
     QueryTimer,
+    StopwatchStart,
+    StopwatchStop,
+    StopwatchLap,
+    StopwatchReset,
     TellTime,
     TellDate,
 
@@ -501,11 +507,24 @@ pub enum SiriIntent {
     ToggleTaskbar(Option<bool>),
     ToggleZenMode(Option<bool>),
     ToggleCaffeine(Option<bool>),
+    ToggleDoNotDisturb(Option<bool>),
+    ToggleNightShift(Option<bool>),
+    ToggleGameMode(Option<bool>),
+    OpenControlCenter,
+    OpenMissionControl,
+    ToggleTrayPopover,
+    SetPowerPlan(PowerPlan),
+    BrightnessSet(u8),
+    BrightnessDelta(i8),
     TakeScreenshot,
     OpenSpotlight,
+    OpenLaunchpad,
     OpenSettings,
     OpenColorPicker,
     OpenClipboard,
+    ToggleTempUnit(Option<bool>),
+    TileSideBySide,
+    ToggleHotCorners(Option<bool>),
     SystemStatus,
     BatteryStatus,
     EmptyRecycleBin,
@@ -744,6 +763,95 @@ pub fn parse_siri_command(raw: &str) -> SiriIntent {
         }
     }
 
+    // 1b. Hardware Monitor Brightness ("sube el brillo", "baja el brillo", "pon el brillo al 60%", "brightness 80%")
+    //     Checked BEFORE per-app volume so "pon el brillo al 75%" never treats "brillo" as an app name!
+    if s.contains("brillo") || s.contains("brightness") {
+        if s.contains("maximo") || s.contains("tope") || s.contains("full") {
+            return SiriIntent::BrightnessSet(100);
+        }
+        if s.contains("minimo") || s.contains("low") {
+            return SiriIntent::BrightnessSet(15);
+        }
+        if s.contains("mitad") || s.contains("half") {
+            return SiriIntent::BrightnessSet(50);
+        }
+        if let Some(pct) = extract_first_number(&s) {
+            return SiriIntent::BrightnessSet(pct.round().clamp(5.0, 100.0) as u8);
+        }
+        if s.contains("sube") || s.contains("mas") || s.contains("up") || s.contains("increase") {
+            return SiriIntent::BrightnessDelta(15);
+        }
+        if s.contains("baja") || s.contains("menos") || s.contains("down") || s.contains("decrease") {
+            return SiriIntent::BrightnessDelta(-15);
+        }
+    }
+
+    // 1c. iOS 26 Control Center, Mission Control, Focus DND & Game Mode
+    if s.contains("centro de control") || s.contains("control center") {
+        return SiriIntent::OpenControlCenter;
+    }
+    if s.contains("mission control") || s.contains("expose") || s.contains("todas las ventanas") || s.contains("all windows") {
+        return SiriIntent::OpenMissionControl;
+    }
+    if s.contains("procesos en segundo plano") || s.contains("apps en segundo plano") || s.contains("aplicaciones en segundo plano") || s.contains("background processes") || s.contains("background apps") {
+        return SiriIntent::ToggleTrayPopover;
+    }
+    if s.contains("alto rendimiento") || s.contains("maximo rendimiento") || s.contains("high performance") || s.contains("ultimate performance") {
+        return SiriIntent::SetPowerPlan(PowerPlan::HighPerformance);
+    }
+    if s.contains("modo ahorro") || s.contains("ahorro de energia") || s.contains("ahorro de bateria") || s.contains("economizador") || s.contains("power saver") {
+        return SiriIntent::SetPowerPlan(PowerPlan::PowerSaver);
+    }
+    if s.contains("modo equilibrado") || s.contains("plan equilibrado") || s.contains("energia equilibrada") || s.contains("balanced mode") || s.contains("balanced power") {
+        return SiriIntent::SetPowerPlan(PowerPlan::Balanced);
+    }
+    if s.contains("no molestar") || s.contains("do not disturb") || s == "dnd" {
+        let on = if s.contains("desactiva") || s.contains("quita") || s.contains("apaga") || s.contains("off") {
+            Some(false)
+        } else if s.contains("activa") || s.contains("pon") || s.contains("on") {
+            Some(true)
+        } else {
+            None
+        };
+        return SiriIntent::ToggleDoNotDisturb(on);
+    }
+    if s.contains("modo juego") || s.contains("game mode") {
+        let on = if s.contains("desactiva") || s.contains("quita") || s.contains("apaga") || s.contains("off") {
+            Some(false)
+        } else if s.contains("activa") || s.contains("pon") || s.contains("on") {
+            Some(true)
+        } else {
+            None
+        };
+        return SiriIntent::ToggleGameMode(on);
+    }
+    if s.contains("luz nocturna") || s.contains("night shift") || s.contains("filtro azul") || s.contains("modo noche") {
+        let on = if s.contains("desactiva") || s.contains("quita") || s.contains("apaga") || s.contains("off") {
+            Some(false)
+        } else if s.contains("activa") || s.contains("pon") || s.contains("on") {
+            Some(true)
+        } else {
+            None
+        };
+        return SiriIntent::ToggleNightShift(on);
+    }
+    if s.contains("cronometro") || s.contains("stopwatch") {
+        let sw_clean = s.replace("stopwatch", "").replace("cronometro", "");
+        if sw_clean.contains("reinicia") || sw_clean.contains("borra") || sw_clean.contains("cero") || sw_clean.contains("reset") {
+            return SiriIntent::StopwatchReset;
+        }
+        if sw_clean.contains("vuelta") || sw_clean.contains("parcial") || sw_clean.contains("lap") {
+            return SiriIntent::StopwatchLap;
+        }
+        if sw_clean.contains("para") || sw_clean.contains("deten") || sw_clean.contains("pausa") || sw_clean.contains("stop") || sw_clean.contains("pause") {
+            return SiriIntent::StopwatchStop;
+        }
+        return SiriIntent::StopwatchStart;
+    }
+    if s.contains("minimiza esta ventana") || s.contains("minimiza la ventana") || s == "minimiza" || s.contains("minimize window") || s.contains("minimize this") {
+        return SiriIntent::MinimizeActiveWindow;
+    }
+
     // 2. Per-App Volume & Mute ("baja el volumen de Spotify", "pon Discord al 30%", "silencia Chrome")
     //    Check BEFORE master volume so app-targeted commands always win!
     if let Some(intent) = try_parse_app_volume(&s) {
@@ -967,8 +1075,42 @@ pub fn parse_siri_command(raw: &str) -> SiriIntent {
     if s.contains("portapapeles") || s.contains("clipboard") {
         return SiriIntent::OpenClipboard;
     }
+    if s.contains("launchpad") || s.contains("abre las aplicaciones") || s.contains("muestra las aplicaciones") || s.contains("open apps") {
+        return SiriIntent::OpenLaunchpad;
+    }
+    if s.contains("fahrenheit") {
+        return SiriIntent::ToggleTempUnit(Some(true));
+    }
+    if s.contains("celsius") || s.contains("centigrados") {
+        return SiriIntent::ToggleTempUnit(Some(false));
+    }
+    if s.contains("divide las ventanas") || s.contains("dos ventanas") || s.contains("tile windows") || s.contains("side by side") {
+        return SiriIntent::TileSideBySide;
+    }
+    if s.contains("esquinas activas") || s.contains("hot corners") {
+        let on = if s.contains("desactiva") || s.contains("quita") || s.contains("apaga") || s.contains("off") || s.contains("disable") {
+            Some(false)
+        } else if s.contains("activa") || s.contains("pon") || s.contains("enciende") || s.contains("on") || s.contains("enable") {
+            Some(true)
+        } else {
+            None
+        };
+        return SiriIntent::ToggleHotCorners(on);
+    }
     if s.contains("abre ajustes") || s.contains("abre configuracion") || s.contains("open settings") {
         return SiriIntent::OpenSettings;
+    }
+    if s.contains("arriba izquierda") || s.contains("arriba a la izquierda") || s.contains("esquina superior izquierda") || s.contains("top left") {
+        return SiriIntent::SnapWindow(7);
+    }
+    if s.contains("arriba derecha") || s.contains("arriba a la derecha") || s.contains("esquina superior derecha") || s.contains("top right") {
+        return SiriIntent::SnapWindow(8);
+    }
+    if s.contains("abajo izquierda") || s.contains("abajo a la izquierda") || s.contains("esquina inferior izquierda") || s.contains("bottom left") {
+        return SiriIntent::SnapWindow(9);
+    }
+    if s.contains("abajo derecha") || s.contains("abajo a la derecha") || s.contains("esquina inferior derecha") || s.contains("bottom right") {
+        return SiriIntent::SnapWindow(10);
     }
     if s.contains("ventana a la izquierda") || s.contains("snap left") {
         return SiriIntent::SnapWindow(0);
@@ -1012,6 +1154,29 @@ pub fn parse_siri_command(raw: &str) -> SiriIntent {
     // 11. Spoken Math
     if let Some((val, expr)) = try_eval_spoken_math(&s) {
         return SiriIntent::MathCalc(val, expr);
+    }
+
+    // 11b. Classic iPhone Siri Fun & Smalltalk (checked BEFORE "lanza <app>" so "lanza una moneda / dado" never opens an app!)
+    if s.contains("moneda") || s.contains("cara o cruz") || s.contains("flip a coin") {
+        return SiriIntent::FlipCoin;
+    }
+    if s.contains("dado") || s.contains("dice") {
+        return SiriIntent::RollDice;
+    }
+    if s.contains("numero aleatorio") || s.contains("numero al azar") || s.contains("random number") {
+        return SiriIntent::RandomNumber(1, 100);
+    }
+    if s.contains("chiste") || s.contains("joke") {
+        return SiriIntent::TellJoke;
+    }
+    if s.contains("que puedes hacer") || s == "ayuda" || s == "help" {
+        return SiriIntent::HelpCapabilities;
+    }
+    if s.contains("gracias") || s.contains("thank") {
+        return SiriIntent::Thanks;
+    }
+    if s == "hola" || s == "hola siri" || s == "hey" || s == "hello" || s == "buenos dias" || s == "buenas tardes" || s == "buenas noches" {
+        return SiriIntent::Greeting;
     }
 
     // 12. Open / Close Apps ("abre Spotify", "cierra Discord")
@@ -1071,29 +1236,6 @@ pub fn parse_siri_command(raw: &str) -> SiriIntent {
                 return SiriIntent::WebSearch { query: clean.to_string(), engine: SearchEngine::Google };
             }
         }
-    }
-
-    // 14. Classic iPhone Siri Fun & Smalltalk
-    if s.contains("moneda") || s.contains("cara o cruz") || s.contains("flip a coin") {
-        return SiriIntent::FlipCoin;
-    }
-    if s.contains("dado") || s.contains("dice") {
-        return SiriIntent::RollDice;
-    }
-    if s.contains("numero aleatorio") || s.contains("numero al azar") || s.contains("random number") {
-        return SiriIntent::RandomNumber(1, 100);
-    }
-    if s.contains("chiste") || s.contains("joke") {
-        return SiriIntent::TellJoke;
-    }
-    if s.contains("que puedes hacer") || s == "ayuda" || s == "help" {
-        return SiriIntent::HelpCapabilities;
-    }
-    if s.contains("gracias") || s.contains("thank") {
-        return SiriIntent::Thanks;
-    }
-    if s == "hola" || s == "hola siri" || s == "hey" || s == "hello" || s == "buenos dias" || s == "buenas tardes" || s == "buenas noches" {
-        return SiriIntent::Greeting;
     }
 
     // Direct "pon <song>" fallback (when not matched by app/volume/timer)
@@ -1250,7 +1392,14 @@ pub fn resolve_builtin_app_alias(query: &str) -> Option<(&'static str, &'static 
 /// ONLY when BOTH halves independently resolve to valid non-Unknown intents (so song titles or
 /// reminders containing `" y "` like `"cambia la canción a café y ron"` NEVER break!).
 pub fn parse_siri_chain(raw: &str) -> Vec<SiriIntent> {
+    parse_siri_chain_depth(raw, 3)
+}
+
+fn parse_siri_chain_depth(raw: &str, max_parts: usize) -> Vec<SiriIntent> {
     let single = parse_siri_command(raw);
+    if max_parts <= 1 {
+        return vec![single];
+    }
     let norm = normalize_voice(raw);
 
     // Protect free-text payload commands whose content legitimately contains "y"/"and"
@@ -1280,11 +1429,15 @@ pub fn parse_siri_chain(raw: &str) -> Vec<SiriIntent> {
                 let right = norm[pos + conn.len()..].trim();
                 if left.len() >= 3 && right.len() >= 3 {
                     let i_left = parse_siri_command(left);
-                    let i_right = parse_siri_command(right);
-                    if !matches!(i_left, SiriIntent::Unknown(_))
-                        && !matches!(i_right, SiriIntent::Unknown(_))
-                    {
-                        return vec![i_left, i_right];
+                    if !matches!(i_left, SiriIntent::Unknown(_)) {
+                        let right_chain = parse_siri_chain_depth(right, max_parts - 1);
+                        if !right_chain.is_empty()
+                            && right_chain.iter().all(|i| !matches!(i, SiriIntent::Unknown(_)))
+                        {
+                            let mut out = vec![i_left];
+                            out.extend(right_chain);
+                            return out;
+                        }
                     }
                 }
             }
@@ -1416,5 +1569,137 @@ mod tests {
         let rem = parse_siri_chain("recuérdame comprar pan y leche");
         assert_eq!(rem.len(), 1);
         assert_eq!(rem[0], SiriIntent::AddReminder("comprar pan y leche".into()));
+    }
+
+    #[test]
+    fn parses_ios26_brightness_control_center_and_mission_control_intents() {
+        assert_eq!(parse_siri_command("pon el brillo al 75 por ciento"), SiriIntent::BrightnessSet(75));
+        assert_eq!(parse_siri_command("sube el brillo"), SiriIntent::BrightnessDelta(15));
+        assert_eq!(parse_siri_command("baja el brillo"), SiriIntent::BrightnessDelta(-15));
+        assert_eq!(parse_siri_command("abre el centro de control"), SiriIntent::OpenControlCenter);
+        assert_eq!(parse_siri_command("abre mission control"), SiriIntent::OpenMissionControl);
+        assert_eq!(parse_siri_command("activa modo juego"), SiriIntent::ToggleGameMode(Some(true)));
+        assert_eq!(parse_siri_command("desactiva no molestar"), SiriIntent::ToggleDoNotDisturb(Some(false)));
+        assert_eq!(parse_siri_command("open control center"), SiriIntent::OpenControlCenter);
+        assert_eq!(parse_siri_command("open mission control"), SiriIntent::OpenMissionControl);
+        assert_eq!(parse_siri_command("brightness 60%"), SiriIntent::BrightnessSet(60));
+
+        let chain = parse_siri_chain("pon el brillo al 50 por ciento y activa modo juego");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], SiriIntent::BrightnessSet(50));
+        assert_eq!(chain[1], SiriIntent::ToggleGameMode(Some(true)));
+    }
+
+    #[test]
+    fn parses_siri_3_night_shift_stopwatch_and_window_intents() {
+        assert_eq!(parse_siri_command("Oye Siri, activa luz nocturna"), SiriIntent::ToggleNightShift(Some(true)));
+        assert_eq!(parse_siri_command("quita el filtro azul"), SiriIntent::ToggleNightShift(Some(false)));
+        assert_eq!(parse_siri_command("night shift"), SiriIntent::ToggleNightShift(None));
+        assert_eq!(parse_siri_command("inicia el cronómetro"), SiriIntent::StopwatchStart);
+        assert_eq!(parse_siri_command("para el cronómetro"), SiriIntent::StopwatchStop);
+        assert_eq!(parse_siri_command("vuelta cronómetro"), SiriIntent::StopwatchLap);
+        assert_eq!(parse_siri_command("reinicia el cronómetro"), SiriIntent::StopwatchReset);
+        assert_eq!(parse_siri_command("start stopwatch"), SiriIntent::StopwatchStart);
+        assert_eq!(parse_siri_command("stop stopwatch"), SiriIntent::StopwatchStop);
+        assert_eq!(parse_siri_command("lap stopwatch"), SiriIntent::StopwatchLap);
+        assert_eq!(parse_siri_command("reset stopwatch"), SiriIntent::StopwatchReset);
+        assert_eq!(parse_siri_command("minimiza esta ventana"), SiriIntent::MinimizeActiveWindow);
+        assert_eq!(parse_siri_command("minimize window"), SiriIntent::MinimizeActiveWindow);
+
+        let chain = parse_siri_chain("activa luz nocturna y inicia el cronómetro");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], SiriIntent::ToggleNightShift(Some(true)));
+        assert_eq!(chain[1], SiriIntent::StopwatchStart);
+    }
+
+    #[test]
+    fn parses_spoken_numbers_and_math_edge_cases() {
+        assert_eq!(parse_spoken_number("cuarenta y cinco"), Some(45.0));
+        assert_eq!(parse_spoken_number("setenta y cinco"), Some(75.0));
+        assert_eq!(parse_spoken_number("mitad"), Some(50.0));
+        assert_eq!(parse_spoken_number("maximo"), Some(100.0));
+        if let SiriIntent::MathCalc(v, _) = parse_siri_command("calcula la raíz cuadrada de 144") {
+            assert!((v - 12.0).abs() < 1e-6);
+        } else {
+            panic!("Expected sqrt MathCalc");
+        }
+        // Division by zero must gracefully fall back without panicking
+        assert!(!matches!(parse_siri_command("cuánto es 10 entre 0"), SiriIntent::MathCalc(_, _)));
+    }
+
+    #[test]
+    fn resolves_builtin_app_aliases_and_youtube_id() {
+        assert_eq!(resolve_builtin_app_alias("Spotify").map(|a| a.1), Some("spotify:"));
+        assert_eq!(resolve_builtin_app_alias("Calculadora").map(|a| a.1), Some("calc.exe"));
+        assert_eq!(resolve_builtin_app_alias("Finder").map(|a| a.1), Some("explorer.exe"));
+        assert_eq!(
+            extract_first_youtube_video_id(r#"{"videoId":"dQw4w9WgXcQ","title":"ok"}"#),
+            Some("dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(extract_first_youtube_video_id(r#"{"videoId":"short"}"#), None);
+    }
+
+    #[test]
+    fn normalize_voice_strips_spanish_accents_and_punctuation() {
+        assert_eq!(normalize_voice("¡Oye Siri, ¿qué hora es?!"), "oye siri que hora es");
+        assert_eq!(normalize_voice("Pon  el  niño   en   acción."), "pon el nino en accion");
+    }
+
+    #[test]
+    fn siri_fun_and_smalltalk_intents_parse_bilingually() {
+        assert_eq!(parse_siri_command("lanza una moneda"), SiriIntent::FlipCoin);
+        assert_eq!(parse_siri_command("flip a coin"), SiriIntent::FlipCoin);
+        assert_eq!(parse_siri_command("tira un dado"), SiriIntent::RollDice);
+        assert_eq!(parse_siri_command("cuéntame un chiste"), SiriIntent::TellJoke);
+        assert_eq!(parse_siri_command("tell me a joke"), SiriIntent::TellJoke);
+        assert_eq!(parse_siri_command("gracias"), SiriIntent::Thanks);
+        assert_eq!(parse_siri_command("buenos días"), SiriIntent::Greeting);
+    }
+
+    #[test]
+    fn parses_siri_35_mic_launchpad_temp_tile_and_hot_corners() {
+        assert_eq!(parse_siri_command("silencia el micrófono"), SiriIntent::MicMute);
+        assert_eq!(parse_siri_command("activa el micro"), SiriIntent::MicMute);
+        assert_eq!(parse_siri_command("unmute mic"), SiriIntent::MicMute);
+        assert_eq!(parse_siri_command("abre launchpad"), SiriIntent::OpenLaunchpad);
+        assert_eq!(parse_siri_command("cambia a fahrenheit"), SiriIntent::ToggleTempUnit(Some(true)));
+        assert_eq!(parse_siri_command("switch to celsius"), SiriIntent::ToggleTempUnit(Some(false)));
+        assert_eq!(parse_siri_command("divide las ventanas"), SiriIntent::TileSideBySide);
+        assert_eq!(parse_siri_command("tile windows side by side"), SiriIntent::TileSideBySide);
+        assert_eq!(parse_siri_command("activa las esquinas activas"), SiriIntent::ToggleHotCorners(Some(true)));
+        assert_eq!(parse_siri_command("disable hot corners"), SiriIntent::ToggleHotCorners(Some(false)));
+    }
+
+    #[test]
+    fn siri_chained_commands_support_three_mixed_actions() {
+        let chain = parse_siri_chain("silencia el micrófono y activa luz nocturna y sube el brillo");
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0], SiriIntent::MicMute);
+        assert_eq!(chain[1], SiriIntent::ToggleNightShift(Some(true)));
+        assert!(matches!(chain[2], SiriIntent::BrightnessDelta(d) if d > 0));
+    }
+
+    #[test]
+    fn parses_siri_40_power_plans_quarter_snaps_and_tray_processes() {
+        assert_eq!(parse_siri_command("pon modo alto rendimiento"), SiriIntent::SetPowerPlan(PowerPlan::HighPerformance));
+        assert_eq!(parse_siri_command("high performance mode"), SiriIntent::SetPowerPlan(PowerPlan::HighPerformance));
+        assert_eq!(parse_siri_command("activa modo ahorro de energía"), SiriIntent::SetPowerPlan(PowerPlan::PowerSaver));
+        assert_eq!(parse_siri_command("power saver"), SiriIntent::SetPowerPlan(PowerPlan::PowerSaver));
+        assert_eq!(parse_siri_command("modo equilibrado"), SiriIntent::SetPowerPlan(PowerPlan::Balanced));
+        assert_eq!(parse_siri_command("balanced power"), SiriIntent::SetPowerPlan(PowerPlan::Balanced));
+        assert_eq!(parse_siri_command("ventana arriba izquierda"), SiriIntent::SnapWindow(7));
+        assert_eq!(parse_siri_command("snap top right"), SiriIntent::SnapWindow(8));
+        assert_eq!(parse_siri_command("ventana abajo izquierda"), SiriIntent::SnapWindow(9));
+        assert_eq!(parse_siri_command("snap bottom right"), SiriIntent::SnapWindow(10));
+        assert_eq!(parse_siri_command("ver procesos en segundo plano"), SiriIntent::ToggleTrayPopover);
+        assert_eq!(parse_siri_command("show background apps"), SiriIntent::ToggleTrayPopover);
+    }
+
+    #[test]
+    fn siri_40_chained_power_and_quarter_snap_commands() {
+        let chain = parse_siri_chain("pon modo alto rendimiento y ventana arriba derecha");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0], SiriIntent::SetPowerPlan(PowerPlan::HighPerformance));
+        assert_eq!(chain[1], SiriIntent::SnapWindow(8));
     }
 }

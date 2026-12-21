@@ -7,20 +7,28 @@ mod context_menu;
 mod control_center;
 mod desktop_icons;
 mod dock;
+mod dock_preview;
+mod gamma_filter;
 mod gfx;
 mod hooks;
+mod icons_vec;
 mod island;
 mod launchpad;
 mod lock_screen;
 mod macos_cursor;
 mod media_audio;
+mod menu_bar;
+mod mission_control;
 mod net_data;
+mod osd_hud;
 mod power_dialog;
+mod quick_look;
 mod settings;
 mod shared;
 mod shell;
 mod siri;
 mod snap_preview;
+mod snap_zones;
 mod spotlight;
 mod stack_popup;
 mod tray;
@@ -71,6 +79,7 @@ use crate::context_menu::{show_glass_context_menu, GlassMenuItem};
 use crate::control_center::ControlCenterWindow;
 use crate::desktop_icons::DesktopIconManager;
 use crate::dock::DockWindow;
+use crate::dock_preview::DockHoverPreview;
 use crate::gfx::{open_file_dialog, save_file_dialog, wide, GfxContext};
 use crate::hooks::{
     ShellHooks, WM_ALTTAB_CANCEL, WM_ALTTAB_CLOSE_SEL, WM_ALTTAB_COMMIT, WM_ALTTAB_STEP,
@@ -80,23 +89,30 @@ use crate::island::IslandWindow;
 use crate::launchpad::LaunchpadWindow;
 use crate::lock_screen::{format_iphone_date, LockScreenWindow};
 use crate::media_audio::{format_net_speed, AudioCommand, MediaAudioService};
+use crate::menu_bar::MenuBarWindow;
+use crate::mission_control::MissionControlWindow;
 use crate::net_data::{default_stocks, fetch_stock_quote, fetch_weather, url_encode_simple};
+use crate::osd_hud::{OsdHudWindow, OsdKind};
 use crate::power_dialog::PowerDialogWindow;
+use crate::quick_look::QuickLookWindow;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
     collect_open_windows, copy_text_to_clipboard, empty_recycle_bin,
-    enforce_taskbar_hidden_if_enabled, get_primary_monitor_rect, hide_windows_taskbar,
-    idle_time_secs, is_foreground_true_fullscreen, launch_path, launch_snipping_tool,
-    lock_workstation, open_recycle_bin, restore_all_windows_ui, restore_windows_taskbar,
-    set_desktop_icons_visible, set_keep_awake, set_start_with_windows, should_dock_auto_hide,
-    snap_foreground_window, unclip_cursor_if_stuck,
+    enforce_taskbar_hidden_if_enabled, focus_window_hwnd, foreground_top_bar_info,
+    get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
+    is_foreground_true_fullscreen, launch_path, launch_snipping_tool, lock_workstation,
+    open_recycle_bin, query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
+    set_desktop_icons_visible,
+    set_keep_awake, set_start_with_windows, set_windows_power_plan, should_dock_auto_hide,
+    snap_foreground_window, snap_window_hwnd, unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
     SiriIntent, SiriService,
 };
 use crate::snap_preview::SnapGhostOverlay;
+use crate::snap_zones::{snap_mode_label, SnapZonesBar};
 use crate::spotlight::SpotlightWindow;
 use crate::stack_popup::DownloadsStackPopup;
 use crate::tray::{TrayIcon, WM_TRAY_ICON};
@@ -131,11 +147,13 @@ const HK_SNAP_DOWN: i32 = 11;
 const HK_LOCK_SCREEN: i32 = 12;
 const HK_SIRI: i32 = 13;
 const HK_CONTROL_CENTER: i32 = 14;
+const HK_MISSION_CONTROL: i32 = 15;
 
 struct RestoreGuard;
 impl Drop for RestoreGuard {
     fn drop(&mut self) {
         set_keep_awake(false);
+        gamma_filter::restore_neutral_gamma();
         restore_all_windows_ui();
     }
 }
@@ -146,7 +164,11 @@ struct AppState {
     gfx: GfxContext,
     cfg: AppConfig,
     dock: DockWindow,
+    dock_preview: DockHoverPreview,
     island: IslandWindow,
+    menu_bar: MenuBarWindow,
+    mission_control: MissionControlWindow,
+    osd_hud: OsdHudWindow,
     widgets: WidgetManager,
     desktop_icons: DesktopIconManager,
     settings: SettingsWindow,
@@ -155,7 +177,9 @@ struct AppState {
     alt_tab: AltTabSwitcher,
     control_center: ControlCenterWindow,
     power_dialog: PowerDialogWindow,
+    quick_look: QuickLookWindow,
     snap_ghost: SnapGhostOverlay,
+    snap_zones: SnapZonesBar,
     tray_capsule: TrayCapsuleWindow,
     downloads_stack: DownloadsStackPopup,
     color_picker: ColorPickerLoupe,
@@ -178,9 +202,12 @@ struct AppState {
     last_net_refresh: Instant,
     hot_corner_state: Option<(u8, Instant, bool)>,
     should_dodge_dock: bool,
+    active_app_name: String,
+    overlap_top_bar: bool,
     is_true_fullscreen: bool,
     prev_true_fullscreen: bool,
     keep_awake: bool,
+    last_mic_muted: Option<bool>,
 
     benchmark_until: Option<Instant>,
     bench_frames: u32,
@@ -189,6 +216,55 @@ struct AppState {
 
 thread_local! {
     static APP: RefCell<Option<Box<AppState>>> = const { RefCell::new(None) };
+}
+
+pub fn dispatch_dock_preview_message(msg: u32, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                app.dock_preview.handle_message(msg, lparam);
+            }
+        }
+    });
+}
+
+pub fn dispatch_mission_control_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                app.mission_control.handle_message(msg, wparam, lparam);
+            }
+        }
+    });
+}
+
+pub fn dispatch_menu_bar_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                let mut actions = Vec::new();
+                let live = app
+                    .media_svc
+                    .state
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                app.menu_bar.handle_message(
+                    &mut app.gfx,
+                    hwnd,
+                    msg,
+                    wparam,
+                    lparam,
+                    &app.cfg,
+                    &live,
+                    &app.media_svc,
+                    &mut actions,
+                );
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
+            }
+        }
+    });
 }
 
 pub fn dispatch_dock_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -238,6 +314,7 @@ pub fn dispatch_island_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
                         app.island
                             .handle_wheel(wparam, &app.cfg, &live, &app.media_svc);
                     }
+                    WM_DROPFILES => app.island.handle_drop_files(wparam, &app.cfg),
                     _ => {}
                 }
                 app.pending_actions.extend(actions);
@@ -309,8 +386,18 @@ pub fn dispatch_lock_screen_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
     APP.with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(app) = opt.as_deref_mut() {
-                app.lock_screen
-                    .handle_message(hwnd, msg, wparam, lparam, &app.media_svc);
+                let mut actions = Vec::new();
+                app.lock_screen.handle_message(
+                    hwnd,
+                    msg,
+                    wparam,
+                    lparam,
+                    &mut app.cfg,
+                    &app.media_svc,
+                    &mut actions,
+                );
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
             }
         }
     });
@@ -336,7 +423,7 @@ pub fn dispatch_spotlight_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Some(app) = opt.as_deref_mut() {
                 let mut actions = Vec::new();
                 app.spotlight
-                    .handle_message(msg, wparam, lparam, &app.cfg, &mut actions);
+                    .handle_message(msg, wparam, lparam, &mut app.cfg, &mut actions);
                 app.pending_actions.extend(actions);
                 process_actions_inner(app);
             }
@@ -348,7 +435,10 @@ pub fn dispatch_stack_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
     APP.with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(app) = opt.as_deref_mut() {
-                app.downloads_stack.handle_message(msg, wparam, lparam);
+                let mut actions = Vec::new();
+                app.downloads_stack.handle_message(msg, wparam, lparam, &mut actions);
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
             }
         }
     });
@@ -360,7 +450,7 @@ pub fn dispatch_launchpad_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
             if let Some(app) = opt.as_deref_mut() {
                 let mut actions = Vec::new();
                 app.launchpad
-                    .handle_message(&mut app.gfx, msg, wparam, lparam, &app.cfg, &mut actions);
+                    .handle_message(&mut app.gfx, msg, wparam, lparam, &mut app.cfg, &mut actions);
                 app.pending_actions.extend(actions);
                 process_actions_inner(app);
             }
@@ -410,6 +500,19 @@ pub fn dispatch_power_dialog_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
             if let Some(app) = opt.as_deref_mut() {
                 let mut actions = Vec::new();
                 app.power_dialog.handle_message(msg, wparam, lparam, &mut actions);
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
+            }
+        }
+    });
+}
+
+pub fn dispatch_quick_look_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                let mut actions = Vec::new();
+                app.quick_look.handle_message(msg, wparam, lparam, &mut actions);
                 app.pending_actions.extend(actions);
                 process_actions_inner(app);
             }
@@ -496,9 +599,21 @@ fn process_actions_inner(app: &mut AppState) {
     for act in actions {
         match act {
             AppAction::OpenSettings => {
+                if app.lock_screen.is_open() { continue; }
+                app.power_dialog.close();
+                app.control_center.close();
+                app.mission_control.close();
+                app.launchpad.close();
+                app.dock_preview.close();
                 app.settings.open(&app.cfg, None);
             }
             AppAction::OpenSettingsTab(idx) => {
+                if app.lock_screen.is_open() { continue; }
+                app.power_dialog.close();
+                app.control_center.close();
+                app.mission_control.close();
+                app.launchpad.close();
+                app.dock_preview.close();
                 let tab = match idx {
                     1 => SettingsTab::Dock,
                     2 => SettingsTab::Island,
@@ -510,20 +625,81 @@ fn process_actions_inner(app: &mut AppState) {
                 app.settings.open(&app.cfg, Some(tab));
             }
             AppAction::OpenSpotlight => {
+                if app.lock_screen.is_open() { continue; }
+                app.power_dialog.close();
+                app.control_center.close();
+                app.mission_control.close();
+                app.launchpad.close();
+                app.dock_preview.close();
                 app.spotlight.toggle(&app.cfg, app.own_pid);
             }
             AppAction::OpenSpotlightClipboard => {
+                if app.lock_screen.is_open() { continue; }
+                app.power_dialog.close();
+                app.control_center.close();
+                app.mission_control.close();
+                app.launchpad.close();
+                app.dock_preview.close();
                 app.spotlight.open_with_query(&app.cfg, app.own_pid, "clip ");
             }
             AppAction::ToggleControlCenter => {
+                if app.lock_screen.is_open() { continue; }
                 app.launchpad.close();
+                app.mission_control.close();
                 app.power_dialog.close();
+                app.dock_preview.close();
                 app.tray_capsule.close_popover();
                 app.control_center.toggle(&app.cfg);
             }
+            AppAction::ToggleTrayPopover => {
+                if app.lock_screen.is_open() { continue; }
+                app.control_center.close();
+                app.spotlight.close();
+                app.tray_capsule.toggle_popover(app.own_pid);
+            }
+            AppAction::SetPowerPlan(plan) => {
+                set_windows_power_plan(plan);
+                app.widgets.set_active_power_plan(plan);
+                app.island.active_power_plan = plan;
+                app.island.mark_dirty();
+                app.osd_hud.trigger(OsdKind::PowerPlan(plan), &app.cfg, false);
+                app.island.show_toast(
+                    format!("{}: {}", tr(app.cfg.language, "Plan", "Power"), plan.label(app.cfg.language)),
+                    plan.accent_rgb(),
+                );
+            }
+            AppAction::ResetAllDefaults => {
+                let lang_keep = app.cfg.language;
+                app.cfg = AppConfig::default();
+                app.cfg.language = lang_keep;
+                app.cfg.save();
+                app.pending_actions.push(AppAction::ApplyConfigChanges);
+                app.pending_actions.push(AppAction::SyncWidgetsVisibility);
+                app.pending_actions.push(AppAction::ApplyNightShiftStrength);
+                app.pending_actions.push(AppAction::ApplyMacosCursorScale);
+                app.pending_actions.push(AppAction::SyncSiriConfig);
+                app.settings.dirty = true;
+                app.island.show_toast(
+                    tr(app.cfg.language, "Ajustes restablecidos de fábrica", "All defaults restored").into(),
+                    [48, 209, 88],
+                );
+            }
+            AppAction::ToggleMissionControl => {
+                if app.lock_screen.is_open() { continue; }
+                app.launchpad.close();
+                app.spotlight.close();
+                app.alt_tab.cancel();
+                app.control_center.close();
+                app.power_dialog.close();
+                app.dock_preview.close();
+                app.tray_capsule.close_popover();
+                app.mission_control.toggle(app.own_pid);
+            }
             AppAction::OpenPowerDialog => {
                 app.launchpad.close();
+                app.mission_control.close();
                 app.control_center.close();
+                app.dock_preview.close();
                 app.tray_capsule.close_popover();
                 app.power_dialog.open();
             }
@@ -542,14 +718,62 @@ fn process_actions_inner(app: &mut AppState) {
                 app.cfg.dnd_enabled = !app.cfg.dnd_enabled;
                 app.cfg.save();
                 app.control_center.dirty = true;
+                app.menu_bar.mark_dirty();
+                app.osd_hud
+                    .trigger(OsdKind::FocusDnd(app.cfg.dnd_enabled), &app.cfg, app.is_true_fullscreen);
                 app.island.show_toast(
                     if app.cfg.dnd_enabled {
-                        tr(app.cfg.language, "☾ No Molestar activado", "☾ Do Not Disturb ON").into()
+                        tr(app.cfg.language, "No Molestar activado", "Do Not Disturb ON").into()
                     } else {
-                        tr(app.cfg.language, "☾ No Molestar desactivado", "☾ Do Not Disturb OFF").into()
+                        tr(app.cfg.language, "No Molestar desactivado", "Do Not Disturb OFF").into()
                     },
                     [138, 92, 255],
                 );
+            }
+            AppAction::ToggleNightShift => {
+                app.cfg.night_shift_enabled = !app.cfg.night_shift_enabled;
+                app.cfg.save();
+                gamma_filter::apply_night_shift(app.cfg.night_shift_enabled, app.cfg.night_shift_strength);
+                app.control_center.dirty = true;
+                app.settings.dirty = true;
+                app.menu_bar.mark_dirty();
+                app.widgets.mark_dirty(WidgetKind::GamingHub);
+                app.osd_hud.trigger(
+                    OsdKind::NightShift(app.cfg.night_shift_enabled),
+                    &app.cfg,
+                    app.is_true_fullscreen,
+                );
+                app.island.show_toast(
+                    if app.cfg.night_shift_enabled {
+                        tr(app.cfg.language, "Luz Nocturna activada (filtro cálido)", "Night Shift enabled (warm filter)").into()
+                    } else {
+                        tr(app.cfg.language, "Luz Nocturna desactivada", "Night Shift OFF").into()
+                    },
+                    [255, 168, 48],
+                );
+            }
+            AppAction::ToggleTempUnit => {
+                app.cfg.use_fahrenheit = !app.cfg.use_fahrenheit;
+                app.cfg.save();
+                app.widgets.mark_dirty(WidgetKind::Weather);
+                app.island.mark_dirty();
+                app.island.show_toast(
+                    if app.cfg.use_fahrenheit {
+                        tr(app.cfg.language, "Temperatura en Fahrenheit (°F)", "Temperature in Fahrenheit (°F)").into()
+                    } else {
+                        tr(app.cfg.language, "Temperatura en Celsius (°C)", "Temperature in Celsius (°C)").into()
+                    },
+                    [56, 189, 248],
+                );
+            }
+            AppAction::ApplyNightShiftStrength => {
+                if app.cfg.night_shift_enabled {
+                    gamma_filter::apply_night_shift(true, app.cfg.night_shift_strength);
+                }
+                app.control_center.dirty = true;
+                app.settings.dirty = true;
+                app.menu_bar.mark_dirty();
+                app.widgets.mark_dirty(WidgetKind::GamingHub);
             }
             AppAction::ToggleGameModeWinLock => {
                 app.cfg.block_win_key_in_games = !app.cfg.block_win_key_in_games;
@@ -563,12 +787,18 @@ fn process_actions_inner(app: &mut AppState) {
                 );
                 app.widgets.mark_dirty(WidgetKind::GamingHub);
                 app.control_center.dirty = true;
+                app.menu_bar.mark_dirty();
                 app.settings.dirty = true;
+                app.osd_hud.trigger(
+                    OsdKind::GameMode(app.cfg.block_win_key_in_games),
+                    &app.cfg,
+                    app.is_true_fullscreen,
+                );
                 app.island.show_toast(
                     if app.cfg.block_win_key_in_games {
-                        tr(app.cfg.language, "🎮 Modo Juego ON (Win bloqueada)", "🎮 Game Mode ON (Win Locked)").into()
+                        tr(app.cfg.language, "Modo Juego ON (Win bloqueada)", "Game Mode ON (Win Locked)").into()
                     } else {
-                        tr(app.cfg.language, "🎮 Modo Juego desactivado", "🎮 Game Mode OFF").into()
+                        tr(app.cfg.language, "Modo Juego desactivado", "Game Mode OFF").into()
                     },
                     if app.cfg.block_win_key_in_games { [48, 209, 88] } else { [142, 152, 174] },
                 );
@@ -592,9 +822,11 @@ fn process_actions_inner(app: &mut AppState) {
                         app.cfg.dock_auto_hide_fullscreen = true;
                         app.cfg.dock_dodge_windows = true;
                         app.cfg.show_widgets = false;
+                        app.cfg.show_menu_bar = false;
+                        app.cfg.show_osd_hud = false;
                         app.cfg.alttab_live_previews = true;
                         app.island.show_toast(
-                            tr(app.cfg.language, "Perfil 🎮 Gaming 0% aplicado", "🎮 Gaming 0% profile applied").into(),
+                            tr(app.cfg.language, "Perfil Gaming 0% aplicado", "Gaming 0% profile applied").into(),
                             [48, 209, 88],
                         );
                     }
@@ -605,7 +837,10 @@ fn process_actions_inner(app: &mut AppState) {
                         app.cfg.macos_desktop_icons = true;
                         app.cfg.show_dock = true;
                         app.cfg.dock_always_auto_hide = false;
+                        app.cfg.dock_hover_previews = true;
                         app.cfg.show_island = true;
+                        app.cfg.show_menu_bar = true;
+                        app.cfg.show_osd_hud = true;
                         app.cfg.show_widgets = true;
                         app.cfg.macos_start_menu = true;
                         app.cfg.macos_alt_tab = true;
@@ -661,12 +896,7 @@ fn process_actions_inner(app: &mut AppState) {
             }
             AppAction::SnapWindow(mode) => {
                 if let Some(target_rc) = snap_foreground_window(app.own_pid, mode) {
-                    let msg = match mode {
-                        0 => tr(app.cfg.language, "Ventana: Mitad Izquierda", "Snap: Left Half"),
-                        1 => tr(app.cfg.language, "Ventana: Mitad Derecha", "Snap: Right Half"),
-                        2 => tr(app.cfg.language, "Ventana: Maximizada", "Snap: Maximized"),
-                        _ => tr(app.cfg.language, "Ventana: Estudio Centrada", "Snap: Centered Studio"),
-                    };
+                    let msg = snap_mode_label(app.cfg.language, mode);
                     app.snap_ghost.flash(&mut app.gfx, target_rc, app.cfg.accent_rgb(), msg);
                     app.island.show_toast(msg.into(), app.cfg.accent_rgb());
                 }
@@ -735,6 +965,27 @@ fn process_actions_inner(app: &mut AppState) {
                     app.cfg.accent_rgb(),
                 );
             }
+            AppAction::SetDesktopIconScale(scale) => {
+                app.cfg.desktop_icon_scale = scale.clamp(0.80, 1.25);
+                app.cfg.save();
+                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
+                app.island.show_toast(
+                    format!(
+                        "{}: {:.0}%",
+                        tr(app.cfg.language, "Tamaño de iconos", "Icon size"),
+                        app.cfg.desktop_icon_scale * 100.0
+                    ),
+                    app.cfg.accent_rgb(),
+                );
+            }
+            AppAction::OpenQuickLook(path) => {
+                app.power_dialog.close();
+                app.control_center.close();
+                app.mission_control.close();
+                app.launchpad.close();
+                app.spotlight.close();
+                app.quick_look.toggle_path(&path);
+            }
             AppAction::PinDesktopAppToDock { name, target_path, args } => {
                 app.cfg
                     .hidden_pin_paths
@@ -779,6 +1030,13 @@ fn process_actions_inner(app: &mut AppState) {
                 app.cfg.save();
                 app.island.set_visible(app.cfg.show_island);
                 app.settings.dirty = true;
+            }
+            AppAction::ToggleExpandIsland => {
+                if app.lock_screen.is_open() { continue; }
+                app.power_dialog.close();
+                app.spotlight.close();
+                app.control_center.close();
+                app.island.toggle_expanded();
             }
             AppAction::ToggleMacosCursor => {
                 app.cfg.macos_cursor = !app.cfg.macos_cursor;
@@ -847,6 +1105,7 @@ fn process_actions_inner(app: &mut AppState) {
                 }
                 app.island.reposition(&app.cfg);
                 app.island.mark_dirty();
+                app.menu_bar.sync_config(&app.cfg);
                 set_start_with_windows(app.cfg.start_with_windows);
                 app.dock.sync_layout(&app.cfg);
                 app.dock.refresh_apps(&app.gfx, &app.cfg);
@@ -879,6 +1138,7 @@ fn process_actions_inner(app: &mut AppState) {
                     app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
                     app.widgets.mark_all_dirty();
                     app.island.mark_dirty();
+                    app.menu_bar.mark_dirty();
                     app.tray_capsule.mark_dirty();
                     app.island.show_toast(
                         tr(app.cfg.language, "Fondo 4K aplicado", "4K Wallpaper applied").into(),
@@ -1003,15 +1263,22 @@ fn process_actions_inner(app: &mut AppState) {
             }
             AppAction::LockPc => {
                 if app.cfg.iphone_lock_screen {
-                    app.settings.close();
-                    app.spotlight.close();
-                    app.launchpad.close();
-                    app.alt_tab.cancel();
-                    app.control_center.close();
-                    app.power_dialog.close();
-                    app.tray_capsule.close_popover();
-                    app.downloads_stack.close();
-                    app.lock_screen.lock(&app.gfx, &app.cfg);
+                    if app.lock_screen.is_open() {
+                        app.lock_screen.begin_unlock();
+                    } else {
+                        app.settings.close();
+                        app.spotlight.close();
+                        app.launchpad.close();
+                        app.mission_control.close();
+                        app.alt_tab.cancel();
+                        app.control_center.close();
+                        app.power_dialog.close();
+                        app.dock_preview.close();
+                        app.tray_capsule.close_popover();
+                        app.downloads_stack.close();
+                        app.osd_hud.hide();
+                        app.lock_screen.lock(&app.gfx, &app.cfg);
+                    }
                 } else {
                     lock_workstation();
                 }
@@ -1084,6 +1351,7 @@ fn process_actions_inner(app: &mut AppState) {
                             app.dock.refresh_apps(&app.gfx, &app.cfg);
                             app.island.reposition(&app.cfg);
                             app.island.mark_dirty();
+                            app.menu_bar.sync_config(&app.cfg);
                             app.tray_capsule.sync_config(&app.cfg);
                             app.tray_capsule.mark_dirty();
                             app.settings.dirty = true;
@@ -1231,6 +1499,13 @@ fn tick_frame(app: &mut AppState) -> bool {
                 app.cfg.dock_auto_hide_fullscreen,
             )
         };
+        if app.is_true_fullscreen {
+            app.overlap_top_bar = true;
+        } else {
+            let (aname, ov_top) = foreground_top_bar_info(app.own_pid);
+            app.active_app_name = aname;
+            app.overlap_top_bar = ov_top;
+        }
     }
 
     if now.duration_since(app.last_housekeeping) >= Duration::from_millis(900) {
@@ -1304,15 +1579,35 @@ fn tick_frame(app: &mut AppState) -> bool {
         .map(|g| g.clone())
         .unwrap_or_default();
 
+    if let Some(prev_mm) = app.last_mic_muted {
+        if prev_mm != live_snap.mic_muted {
+            app.osd_hud
+                .trigger(OsdKind::MicMute(live_snap.mic_muted), &app.cfg, app.is_true_fullscreen);
+        }
+    }
+    app.last_mic_muted = Some(live_snap.mic_muted);
+
     let t0 = Instant::now();
 
     app.dock.update_cursor_and_physics(
         &app.cfg,
         app.should_dodge_dock,
-        app.downloads_stack.visible,
+        app.downloads_stack.visible || app.dock_preview.visible,
         app.is_true_fullscreen,
     );
     app.dock.render_if_dirty(&mut app.gfx, &app.cfg);
+    let hover_anchor = app.dock.hovered_running_anchor();
+    let preview_blocked = app.is_true_fullscreen
+        || app.downloads_stack.visible
+        || app.alt_tab.visible
+        || app.launchpad.visible
+        || app.mission_control.visible
+        || app.spotlight.visible
+        || app.control_center.visible
+        || app.power_dialog.visible
+        || app.lock_screen.is_open();
+    app.dock_preview
+        .update_and_render(&mut app.gfx, &app.cfg, hover_anchor, preview_blocked);
 
     app.island.update_physics(
         &app.cfg,
@@ -1331,11 +1626,23 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.timer,
         &app.siri.ui,
     );
+    app.menu_bar.tick_and_render(
+        &mut app.gfx,
+        &app.cfg,
+        &live_snap,
+        &app.active_app_name,
+        app.overlap_top_bar || app.mission_control.visible || app.launchpad.visible || app.lock_screen.is_open(),
+        app.is_true_fullscreen,
+    );
 
     app.widgets
         .tick_and_render(&mut app.gfx, &app.cfg, &net_snap, &live_snap, &app.timer);
-    app.desktop_icons
-        .tick_and_render(&mut app.gfx, &mut app.cfg, app.is_true_fullscreen);
+    if let Some(ql_path) = app
+        .desktop_icons
+        .tick_and_render(&mut app.gfx, &mut app.cfg, app.is_true_fullscreen)
+    {
+        app.quick_look.toggle_path(&ql_path);
+    }
     let upd_status = app
         .updater
         .lock()
@@ -1345,10 +1652,23 @@ fn tick_frame(app: &mut AppState) -> bool {
         .render_if_dirty(&mut app.gfx, &app.cfg, &live_snap, &upd_status);
     app.spotlight.render_if_dirty(&mut app.gfx, &app.cfg);
     app.launchpad.render_if_dirty(&mut app.gfx, &app.cfg);
+    app.mission_control.tick_and_render(&mut app.gfx, &app.cfg);
     app.alt_tab.tick_and_render(&mut app.gfx, &app.cfg);
     app.control_center
         .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, app.keep_awake);
     app.power_dialog.tick_and_render(&mut app.gfx, &app.cfg);
+    app.quick_look.tick_and_render(&mut app.gfx, &app.cfg);
+    app.osd_hud
+        .tick_and_render(&mut app.gfx, &app.cfg, app.is_true_fullscreen);
+    if let Some((_dst, lbl)) = app.snap_zones.tick_and_render(
+        &mut app.gfx,
+        &app.cfg,
+        app.own_pid,
+        app.is_true_fullscreen || app.lock_screen.is_open() || app.mission_control.visible,
+        &mut app.snap_ghost,
+    ) {
+        app.island.show_toast(lbl, app.cfg.accent_rgb());
+    }
     app.snap_ghost.tick();
     app.tray_capsule.tick_and_render(
         &mut app.gfx,
@@ -1370,19 +1690,19 @@ fn tick_frame(app: &mut AppState) -> bool {
         process_actions_inner(app);
     }
 
-    // Optional macOS Hot Corners (180ms corner dwell, disabled in true fullscreen)
+    // Configurable Multi-Monitor macOS Hot Corners (180ms corner dwell, disabled in true fullscreen)
     if app.cfg.hot_corners_enabled && !app.is_true_fullscreen && !app.color_picker.active {
         let mut pt = POINT::default();
         unsafe { let _ = GetCursorPos(&mut pt); }
-        let mon = get_primary_monitor_rect();
+        let mon = get_cursor_monitor_rect();
         let corner = if pt.x <= mon.left + 4 && pt.y <= mon.top + 4 {
-            Some(0u8) // Top-Left -> Spotlight
+            Some(0u8)
         } else if pt.x >= mon.right - 5 && pt.y <= mon.top + 4 {
-            Some(1u8) // Top-Right -> Dynamic Island
-        } else if pt.x >= mon.right - 5 && pt.y >= mon.bottom - 5 {
-            Some(2u8) // Bottom-Right -> Toggle Widgets
+            Some(1u8)
         } else if pt.x <= mon.left + 4 && pt.y >= mon.bottom - 5 {
-            Some(3u8) // Bottom-Left -> Color Picker Loupe
+            Some(2u8)
+        } else if pt.x >= mon.right - 5 && pt.y >= mon.bottom - 5 {
+            Some(3u8)
         } else {
             None
         };
@@ -1390,12 +1710,41 @@ fn tick_frame(app: &mut AppState) -> bool {
             (Some(c), Some((prev_c, since, fired))) if prev_c == c => {
                 if !fired && now.duration_since(since) >= Duration::from_millis(180) {
                     app.hot_corner_state = Some((c, since, true));
-                    match c {
-                        0 => app.pending_actions.push(AppAction::OpenSpotlight),
-                        1 => app.island.toggle_expanded(),
-                        2 => app.pending_actions.push(AppAction::ToggleWidgets),
-                        3 => app.pending_actions.push(AppAction::StartColorPicker),
-                        _ => {}
+                    let hc_act = match c {
+                        0 => app.cfg.hot_corner_tl,
+                        1 => app.cfg.hot_corner_tr,
+                        2 => app.cfg.hot_corner_bl,
+                        _ => app.cfg.hot_corner_br,
+                    };
+                    match hc_act {
+                        config::HotCornerAction::None => {}
+                        config::HotCornerAction::MissionControl => {
+                            app.pending_actions.push(AppAction::ToggleMissionControl);
+                        }
+                        config::HotCornerAction::ControlCenter => {
+                            app.pending_actions.push(AppAction::ToggleControlCenter);
+                        }
+                        config::HotCornerAction::Spotlight => {
+                            app.pending_actions.push(AppAction::OpenSpotlight);
+                        }
+                        config::HotCornerAction::DynamicIsland => {
+                            app.island.toggle_expanded();
+                        }
+                        config::HotCornerAction::Launchpad => {
+                            app.launchpad.toggle(&app.cfg);
+                        }
+                        config::HotCornerAction::ToggleWidgets => {
+                            app.pending_actions.push(AppAction::ToggleWidgets);
+                        }
+                        config::HotCornerAction::ColorPicker => {
+                            app.pending_actions.push(AppAction::StartColorPicker);
+                        }
+                        config::HotCornerAction::LockScreen => {
+                            app.pending_actions.push(AppAction::LockPc);
+                        }
+                        config::HotCornerAction::NightShift => {
+                            app.pending_actions.push(AppAction::ToggleNightShift);
+                        }
                     }
                     process_actions_inner(app);
                 }
@@ -1417,14 +1766,20 @@ fn tick_frame(app: &mut AppState) -> bool {
     }
 
     app.dock.is_animating()
+        || app.dock_preview.is_animating()
         || app.island.is_animating()
+        || app.menu_bar.is_animating()
+        || app.mission_control.is_animating()
+        || app.osd_hud.is_animating()
         || app.settings.is_animating()
         || app.spotlight.is_animating()
         || app.launchpad.is_animating()
         || app.alt_tab.is_animating()
         || app.control_center.is_animating()
         || app.power_dialog.is_animating()
+        || app.quick_look.is_animating()
         || app.snap_ghost.is_animating()
+        || app.snap_zones.is_animating()
         || app.tray_capsule.is_animating()
         || app.downloads_stack.is_animating()
         || app.color_picker.is_animating()
@@ -1439,14 +1794,20 @@ fn is_any_animating() -> bool {
             .and_then(|o| {
                 o.as_ref().map(|a| {
                     a.dock.is_animating()
+                        || a.dock_preview.is_animating()
                         || a.island.is_animating()
+                        || a.menu_bar.is_animating()
+                        || a.mission_control.is_animating()
+                        || a.osd_hud.is_animating()
                         || a.settings.is_animating()
                         || a.spotlight.is_animating()
                         || a.launchpad.is_animating()
                         || a.alt_tab.is_animating()
                         || a.control_center.is_animating()
                         || a.power_dialog.is_animating()
+                        || a.quick_look.is_animating()
                         || a.snap_ghost.is_animating()
+                        || a.snap_zones.is_animating()
                         || a.tray_capsule.is_animating()
                         || a.downloads_stack.is_animating()
                         || a.color_picker.is_animating()
@@ -1481,6 +1842,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.desktop_icons.reanchor_all();
                     app.dock.sync_layout(&app.cfg);
                     app.island.reposition(&app.cfg);
+                    app.menu_bar.sync_config(&app.cfg);
                     app.tray_capsule.sync_config(&app.cfg);
                 }
             }
@@ -1520,6 +1882,7 @@ unsafe extern "system" fn host_wnd_proc(
                             HK_LOCK_SCREEN => app.pending_actions.push(AppAction::LockPc),
                             HK_SIRI => app.pending_actions.push(AppAction::TriggerSiri),
                             HK_CONTROL_CENTER => app.pending_actions.push(AppAction::ToggleControlCenter),
+                            HK_MISSION_CONTROL => app.pending_actions.push(AppAction::ToggleMissionControl),
                             _ => {}
                         }
                         process_actions_inner(app);
@@ -1532,7 +1895,8 @@ unsafe extern "system" fn host_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
-                        app.settings.open(&app.cfg, None);
+                        app.pending_actions.push(AppAction::OpenSettings);
+                        process_actions_inner(app);
                     }
                 }
             });
@@ -1562,7 +1926,44 @@ unsafe extern "system" fn host_wnd_proc(
                                 }
                             }
                             13 => app.pending_actions.push(AppAction::ToggleControlCenter),
-                            14 => app.pending_actions.push(AppAction::OpenPowerDialog),
+                            14 => {
+                                app.launchpad.close();
+                                app.mission_control.close();
+                                app.control_center.close();
+                                app.dock_preview.close();
+                                app.tray_capsule.close_popover();
+                                app.power_dialog.toggle();
+                            }
+                            15 => app.pending_actions.push(AppAction::ToggleMissionControl),
+                            16 => app.osd_hud.trigger(OsdKind::Brightness(78), &app.cfg, false),
+                            17 => app.settings.close(),
+                            18 => app.pending_actions.push(AppAction::OpenSettingsTab(1)),
+                            19 => app.pending_actions.push(AppAction::OpenSettingsTab(2)),
+                            20 => app.pending_actions.push(AppAction::OpenSettingsTab(3)),
+                            21 => app.snap_zones.show_demo(&app.cfg),
+                            22 => {
+                                let cfg_file = config::config_path().to_string_lossy().to_string();
+                                app.quick_look.toggle_path(&cfg_file);
+                            }
+                            23 => app.pending_actions.push(AppAction::OpenSettingsTab(4)),
+                            24 => {
+                                if app.timer.sw_elapsed_secs > 0.0 && !app.timer.sw_running {
+                                    app.timer.sw_reset();
+                                    app.timer.stopwatch_mode = false;
+                                    app.island.expanded = false;
+                                    app.island.mark_dirty();
+                                } else {
+                                    app.timer.stopwatch_mode = true;
+                                    app.timer.sw_elapsed_secs = 42.7;
+                                    if app.timer.sw_laps.is_empty() {
+                                        app.timer.sw_laps = vec![31.4, 15.2];
+                                    }
+                                    app.island.active_tab = island::IslandTab::Timer;
+                                    app.island.expanded = true;
+                                    app.island.mark_dirty();
+                                }
+                            }
+                            25 => app.pending_actions.push(AppAction::OpenSettingsTab(0)),
                             _ => app.pending_actions.push(AppAction::OpenSettings),
                         }
                         process_actions_inner(app);
@@ -1631,9 +2032,11 @@ unsafe extern "system" fn host_wnd_proc(
                     if let Some(app) = opt.as_deref_mut() {
                         unclip_cursor_if_stuck();
                         app.spotlight.close();
+                        app.mission_control.close();
                         app.alt_tab.cancel();
                         app.control_center.close();
                         app.power_dialog.close();
+                        app.dock_preview.close();
                         app.tray_capsule.close_popover();
                         app.launchpad.toggle(&app.cfg);
                     }
@@ -1646,9 +2049,11 @@ unsafe extern "system" fn host_wnd_proc(
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
                         app.launchpad.close();
+                        app.mission_control.close();
                         app.spotlight.close();
                         app.control_center.close();
                         app.power_dialog.close();
+                        app.dock_preview.close();
                         app.tray_capsule.close_popover();
                         app.alt_tab
                             .step(app.own_pid, wparam.0 != 0, false, app.cfg.alttab_live_previews);
@@ -1721,6 +2126,7 @@ unsafe extern "system" fn host_wnd_proc(
                         }
                         app.dock.sync_layout(&app.cfg);
                         app.island.reposition(&app.cfg);
+                        app.menu_bar.sync_config(&app.cfg);
                         app.tray_capsule.sync_config(&app.cfg);
                         app.widgets.clamp_all_to_monitor(&mut app.cfg);
                         app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
@@ -1788,6 +2194,28 @@ fn main() {
             13
         } else if args.iter().any(|a| a == "--power") {
             14
+        } else if args.iter().any(|a| a == "--mission-control") {
+            15
+        } else if args.iter().any(|a| a == "--osd-test") {
+            16
+        } else if args.iter().any(|a| a == "--close-settings") {
+            17
+        } else if args.iter().any(|a| a == "--settings-dock") {
+            18
+        } else if args.iter().any(|a| a == "--settings-island") {
+            19
+        } else if args.iter().any(|a| a == "--settings-widgets") {
+            20
+        } else if args.iter().any(|a| a == "--snap-zones-demo") {
+            21
+        } else if args.iter().any(|a| a == "--quicklook-demo") {
+            22
+        } else if args.iter().any(|a| a == "--settings-wallpapers") {
+            23
+        } else if args.iter().any(|a| a == "--island-stopwatch") {
+            24
+        } else if args.iter().any(|a| a == "--settings-general") {
+            25
         } else {
             0
         };
@@ -1799,6 +2227,10 @@ fn main() {
                 }
             }
         }
+        return;
+    }
+    // If `--quit` was passed when no instance is running, exit cleanly instead of launching a new instance!
+    if args.iter().any(|a| a == "--quit") {
         return;
     }
 
@@ -1869,12 +2301,20 @@ fn main() {
         let _ = RegisterHotKey(host_hwnd, HK_LOCK_SCREEN, mods, b'L' as u32);
         let _ = RegisterHotKey(host_hwnd, HK_SIRI, mods, 0x20); // Ctrl + Alt + Space -> Siri!
         let _ = RegisterHotKey(host_hwnd, HK_CONTROL_CENTER, mods, b'N' as u32); // Ctrl + Alt + N -> iOS 26 Control Center!
+        let _ = RegisterHotKey(host_hwnd, HK_MISSION_CONTROL, mods, b'M' as u32); // Ctrl + Alt + M -> macOS 26 Mission Control!
     }
 
     let gfx = GfxContext::new().expect("Direct2D init failed");
     let dock = DockWindow::new(&gfx, &cfg).expect("DockWindow init failed");
-    let island = IslandWindow::new(&gfx, &cfg).expect("IslandWindow init failed");
+    let dock_preview = DockHoverPreview::new().expect("DockHoverPreview init failed");
+    let mut island = IslandWindow::new(&gfx, &cfg).expect("IslandWindow init failed");
+    let menu_bar = MenuBarWindow::new(&cfg).expect("MenuBarWindow init failed");
+    let mission_control = MissionControlWindow::new().expect("MissionControlWindow init failed");
+    let osd_hud = OsdHudWindow::new().expect("OsdHudWindow init failed");
     let mut widgets = WidgetManager::new();
+    let init_power_plan = query_active_power_plan();
+    widgets.set_active_power_plan(init_power_plan);
+    island.active_power_plan = init_power_plan;
     widgets.sync_with_config(&gfx, &cfg);
     let mut desktop_icons = DesktopIconManager::new();
     desktop_icons.sync_with_config(&gfx, &mut cfg);
@@ -1884,7 +2324,9 @@ fn main() {
     let alt_tab = AltTabSwitcher::new().expect("AltTabSwitcher init failed");
     let control_center = ControlCenterWindow::new().expect("ControlCenterWindow init failed");
     let power_dialog = PowerDialogWindow::new().expect("PowerDialogWindow init failed");
+    let quick_look = QuickLookWindow::new().expect("QuickLookWindow init failed");
     let snap_ghost = SnapGhostOverlay::new().expect("SnapGhostOverlay init failed");
+    let snap_zones = SnapZonesBar::new().expect("SnapZonesBar init failed");
     let tray_capsule = TrayCapsuleWindow::new(&cfg).expect("TrayCapsuleWindow init failed");
     let downloads_stack = DownloadsStackPopup::new().expect("DownloadsStackPopup init failed");
     let color_picker = ColorPickerLoupe::new().expect("ColorPickerLoupe init failed");
@@ -1926,6 +2368,9 @@ fn main() {
     if cfg.macos_cursor && !benchmark_mode {
         macos_cursor::apply_macos_cursors(cfg.cursor_scale);
     }
+    if cfg.night_shift_enabled && !benchmark_mode {
+        gamma_filter::apply_night_shift(true, cfg.night_shift_strength);
+    }
 
     let net = Arc::new(Mutex::new(SharedNetState {
         weather: net_data::WeatherData {
@@ -1962,7 +2407,11 @@ fn main() {
         gfx,
         cfg,
         dock,
+        dock_preview,
         island,
+        menu_bar,
+        mission_control,
+        osd_hud,
         widgets,
         desktop_icons,
         settings,
@@ -1971,7 +2420,9 @@ fn main() {
         alt_tab,
         control_center,
         power_dialog,
+        quick_look,
         snap_ghost,
+        snap_zones,
         tray_capsule,
         downloads_stack,
         color_picker,
@@ -1993,9 +2444,12 @@ fn main() {
         last_net_refresh: now,
         hot_corner_state: None,
         should_dodge_dock: false,
+        active_app_name: "Finder".to_string(),
+        overlap_top_bar: false,
         is_true_fullscreen: false,
         prev_true_fullscreen: false,
         keep_awake: false,
+        last_mic_muted: None,
         benchmark_until: if benchmark_mode {
             Some(now + Duration::from_secs(4))
         } else {
@@ -2074,6 +2528,7 @@ fn main() {
         let _ = UnregisterHotKey(host_hwnd, HK_LOCK_SCREEN);
         let _ = UnregisterHotKey(host_hwnd, HK_SIRI);
         let _ = UnregisterHotKey(host_hwnd, HK_CONTROL_CENTER);
+        let _ = UnregisterHotKey(host_hwnd, HK_MISSION_CONTROL);
     }
 
     APP.with(|cell| {
@@ -2392,6 +2847,18 @@ fn execute_single_siri_intent(
             app.pending_actions.push(AppAction::SnapWindow(dir));
             (tr(lang, "Ventana encajada", "Window snapped").into(), false, accent)
         }
+        SiriIntent::MinimizeActiveWindow => {
+            unsafe {
+                let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
+                if !fg.0.is_null() {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                        fg,
+                        windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
+                    );
+                }
+            }
+            (tr(lang, "Ventana minimizada", "Window minimized").into(), false, accent)
+        }
         SiriIntent::ShowDesktop => {
             launch_path("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"(New-Object -ComObject Shell.Application).MinimizeAll()\"");
             (tr(lang, "Mostrando el escritorio", "Showing desktop").into(), false, accent)
@@ -2446,6 +2913,38 @@ fn execute_single_siri_intent(
                 tr(lang, "No hay ningún temporizador activo", "No active timer").into()
             };
             (msg, true, [255, 159, 10])
+        }
+        SiriIntent::StopwatchStart => {
+            app.timer.sw_start();
+            app.widgets.mark_dirty(WidgetKind::Timer);
+            app.island.mark_dirty();
+            (tr(lang, "Cronómetro iniciado", "Stopwatch started").into(), true, [56, 189, 248])
+        }
+        SiriIntent::StopwatchStop => {
+            app.timer.sw_stop();
+            app.widgets.mark_dirty(WidgetKind::Timer);
+            app.island.mark_dirty();
+            let msg = match lang {
+                Language::Es => format!("Cronómetro en pausa ({})", app.timer.formatted_stopwatch()),
+                Language::En => format!("Stopwatch paused ({})", app.timer.formatted_stopwatch()),
+            };
+            (msg, true, [56, 189, 248])
+        }
+        SiriIntent::StopwatchLap => {
+            app.timer.sw_record_lap();
+            app.widgets.mark_dirty(WidgetKind::Timer);
+            app.island.mark_dirty();
+            let msg = match lang {
+                Language::Es => format!("Vuelta {} registrada ({})", app.timer.sw_laps.len(), app.timer.formatted_stopwatch()),
+                Language::En => format!("Lap {} recorded ({})", app.timer.sw_laps.len(), app.timer.formatted_stopwatch()),
+            };
+            (msg, true, [56, 189, 248])
+        }
+        SiriIntent::StopwatchReset => {
+            app.timer.sw_reset();
+            app.widgets.mark_dirty(WidgetKind::Timer);
+            app.island.mark_dirty();
+            (tr(lang, "Cronómetro reiniciado", "Stopwatch reset").into(), true, [56, 189, 248])
         }
         SiriIntent::TellTime => {
             let lt = unsafe { GetLocalTime() };
@@ -2641,6 +3140,77 @@ fn execute_single_siri_intent(
             };
             (msg.into(), true, [255, 159, 10])
         }
+        SiriIntent::ToggleDoNotDisturb(on_opt) => {
+            let next = on_opt.unwrap_or(!app.cfg.dnd_enabled);
+            if next != app.cfg.dnd_enabled {
+                app.pending_actions.push(AppAction::ToggleDoNotDisturb);
+            }
+            let msg = if next {
+                tr(lang, "Modo No Molestar activado", "Do Not Disturb enabled")
+            } else {
+                tr(lang, "Modo No Molestar desactivado", "Do Not Disturb disabled")
+            };
+            (msg.into(), true, [138, 92, 255])
+        }
+        SiriIntent::ToggleNightShift(on_opt) => {
+            let next = on_opt.unwrap_or(!app.cfg.night_shift_enabled);
+            if next != app.cfg.night_shift_enabled {
+                app.pending_actions.push(AppAction::ToggleNightShift);
+            }
+            let msg = if next {
+                tr(lang, "Luz Nocturna activada", "Night Shift enabled")
+            } else {
+                tr(lang, "Luz Nocturna desactivada", "Night Shift disabled")
+            };
+            (msg.into(), true, [255, 168, 52])
+        }
+        SiriIntent::ToggleGameMode(on_opt) => {
+            let next = on_opt.unwrap_or(!app.cfg.block_win_key_in_games);
+            if next != app.cfg.block_win_key_in_games {
+                app.pending_actions.push(AppAction::ToggleGameModeWinLock);
+            }
+            let msg = if next {
+                tr(lang, "Modo Juego activado", "Game Mode enabled")
+            } else {
+                tr(lang, "Modo Juego desactivado", "Game Mode disabled")
+            };
+            (msg.into(), true, [48, 209, 88])
+        }
+        SiriIntent::OpenControlCenter => {
+            app.siri.cancel();
+            app.pending_actions.push(AppAction::ToggleControlCenter);
+            process_actions_inner(app);
+            return None;
+        }
+        SiriIntent::OpenMissionControl => {
+            app.siri.cancel();
+            app.pending_actions.push(AppAction::ToggleMissionControl);
+            process_actions_inner(app);
+            return None;
+        }
+        SiriIntent::BrightnessSet(pct) => {
+            let clamped = pct.clamp(5, 100);
+            app.control_center.set_brightness_pct(clamped);
+            app.osd_hud
+                .trigger(OsdKind::Brightness(clamped), &app.cfg, app.is_true_fullscreen);
+            let msg = match lang {
+                Language::Es => format!("Brillo al {}%", clamped),
+                Language::En => format!("Brightness set to {}%", clamped),
+            };
+            (msg, true, [255, 204, 0])
+        }
+        SiriIntent::BrightnessDelta(delta) => {
+            let cur = app.control_center.current_brightness_pct() as i32;
+            let next = (cur + delta as i32).clamp(5, 100) as u8;
+            app.control_center.set_brightness_pct(next);
+            app.osd_hud
+                .trigger(OsdKind::Brightness(next), &app.cfg, app.is_true_fullscreen);
+            let msg = match lang {
+                Language::Es => format!("Brillo al {}%", next),
+                Language::En => format!("Brightness at {}%", next),
+            };
+            (msg, true, [255, 204, 0])
+        }
         SiriIntent::TakeScreenshot => {
             app.siri.cancel();
             app.pending_actions.push(AppAction::Screenshot);
@@ -2653,9 +3223,66 @@ fn execute_single_siri_intent(
             process_actions_inner(app);
             return None;
         }
+        SiriIntent::OpenLaunchpad => {
+            app.siri.cancel();
+            if !app.lock_screen.is_open() {
+                app.launchpad.open(&app.cfg);
+            }
+            return None;
+        }
+        SiriIntent::ToggleTempUnit(f_opt) => {
+            let want_f = f_opt.unwrap_or(!app.cfg.use_fahrenheit);
+            if want_f != app.cfg.use_fahrenheit {
+                app.pending_actions.push(AppAction::ToggleTempUnit);
+            }
+            let msg = if want_f {
+                tr(lang, "Temperatura en Fahrenheit", "Switched to Fahrenheit")
+            } else {
+                tr(lang, "Temperatura en Celsius", "Switched to Celsius")
+            };
+            (msg.into(), true, [56, 189, 248])
+        }
+        SiriIntent::TileSideBySide => {
+            let wins = collect_open_windows(app.own_pid);
+            if wins.len() >= 2 {
+                let h0 = wins[0].hwnd;
+                let h1 = wins[1].hwnd;
+                focus_window_hwnd(h1);
+                let _ = snap_window_hwnd(HWND(h1 as *mut _), app.own_pid, 1, None);
+                focus_window_hwnd(h0);
+                let _ = snap_window_hwnd(HWND(h0 as *mut _), app.own_pid, 0, None);
+                (tr(lang, "Ventanas divididas 50/50", "Tiled two windows side-by-side").into(), true, [48, 209, 88])
+            } else {
+                (tr(lang, "Necesitas al menos dos ventanas abiertas", "Open at least two windows to tile").into(), true, [255, 159, 10])
+            }
+        }
+        SiriIntent::ToggleHotCorners(on_opt) => {
+            let next = on_opt.unwrap_or(!app.cfg.hot_corners_enabled);
+            app.cfg.hot_corners_enabled = next;
+            app.cfg.save();
+            app.settings.dirty = true;
+            let msg = if next {
+                tr(lang, "Esquinas activas macOS activadas", "macOS Hot Corners enabled")
+            } else {
+                tr(lang, "Esquinas activas macOS desactivadas", "macOS Hot Corners disabled")
+            };
+            (msg.into(), true, [48, 209, 88])
+        }
         SiriIntent::OpenSettings => {
             app.pending_actions.push(AppAction::OpenSettings);
             (tr(lang, "Abriendo Ajustes de Aether", "Opening Aether Settings").into(), false, accent)
+        }
+        SiriIntent::ToggleTrayPopover => {
+            app.pending_actions.push(AppAction::ToggleTrayPopover);
+            (tr(lang, "Mostrando procesos en segundo plano", "Showing background processes").into(), false, accent)
+        }
+        SiriIntent::SetPowerPlan(plan) => {
+            app.pending_actions.push(AppAction::SetPowerPlan(plan));
+            (
+                format!("{}: {}", tr(lang, "Plan de energía", "Power plan"), plan.label(lang)),
+                true,
+                plan.accent_rgb(),
+            )
         }
         SiriIntent::OpenColorPicker => {
             app.siri.cancel();
@@ -2818,6 +3445,9 @@ fn show_desktop_glass_context_menu(app: &mut AppState, pt: POINT) {
         GlassMenuItem::separator(),
         GlassMenuItem::item(3, tr(lang, "Ordenar iconos (macOS)", "Clean Up Icons (macOS)")),
         GlassMenuItem::item(4, tr(lang, "Actualizar escritorio", "Refresh Desktop")),
+        GlassMenuItem::checked(15, tr(lang, "Iconos pequeños (84%)", "Small Icons (84%)"), app.cfg.desktop_icon_scale < 0.92),
+        GlassMenuItem::checked(16, tr(lang, "Iconos medianos (100%)", "Medium Icons (100%)"), (app.cfg.desktop_icon_scale - 1.0).abs() <= 0.08),
+        GlassMenuItem::checked(17, tr(lang, "Iconos grandes (120%)", "Large Icons (120%)"), app.cfg.desktop_icon_scale > 1.08),
         GlassMenuItem::checked(
             5,
             tr(lang, "Mostrar iconos del escritorio", "Show Desktop Icons"),
@@ -2836,8 +3466,10 @@ fn show_desktop_glass_context_menu(app: &mut AppState, pt: POINT) {
         GlassMenuItem::separator(),
         GlassMenuItem::item(10, tr(lang, "✦ Activar «Oye Siri»", "✦ Activate «Hey Siri»"))
             .with_shortcut("Ctrl+Alt+Space"),
-        GlassMenuItem::item(13, tr(lang, "🎛 Centro de Control iOS 26", "🎛 iOS 26 Control Center"))
+        GlassMenuItem::item(13, tr(lang, "Centro de Control iOS 26", "iOS 26 Control Center"))
             .with_shortcut("Ctrl+Alt+N"),
+        GlassMenuItem::item(14, "Mission Control (Exposé)")
+            .with_shortcut("Ctrl+Alt+M"),
         GlassMenuItem::item(11, tr(lang, "Abrir Launchpad (Aplicaciones)", "Open Launchpad (Apps)"))
             .with_shortcut("Win"),
         GlassMenuItem::item(12, tr(lang, "Ajustes de Aether...", "Aether Settings..."))
@@ -2911,6 +3543,10 @@ fn show_desktop_glass_context_menu(app: &mut AppState, pt: POINT) {
         11 => app.launchpad.open(&app.cfg),
         12 => app.pending_actions.push(AppAction::OpenSettings),
         13 => app.pending_actions.push(AppAction::ToggleControlCenter),
+        14 => app.pending_actions.push(AppAction::ToggleMissionControl),
+        15 => app.pending_actions.push(AppAction::SetDesktopIconScale(0.84)),
+        16 => app.pending_actions.push(AppAction::SetDesktopIconScale(1.0)),
+        17 => app.pending_actions.push(AppAction::SetDesktopIconScale(1.20)),
         _ => {}
     }
     process_actions_inner(app);

@@ -278,6 +278,27 @@ impl DockWindow {
         mon.bottom - pill_h.round() as i32
     }
 
+    /// Returns `(app_id, app_name, hwnds, screen_cx_px, dock_top_y_px)` if cursor is hovering a running app icon.
+    pub fn hovered_running_anchor(&self) -> Option<(String, String, Vec<isize>, i32, i32)> {
+        if !self.visible || self.hidden_for_fs || self.hide_progress > 0.20 || self.dragging_reorder {
+            return None;
+        }
+        let idx = self.hovered_idx?;
+        let slot = self.slots.get(idx)?;
+        if !slot.entry.is_running || slot.entry.hwnds.is_empty() {
+            return None;
+        }
+        let screen_cx = self.win_x + (slot.cx * self.dpi_scale).round() as i32;
+        let dock_top_y = self.win_y + ((self.pill_rect.top - 18.0) * self.dpi_scale).round() as i32;
+        Some((
+            slot.entry.id.clone(),
+            slot.entry.name.clone(),
+            slot.entry.hwnds.clone(),
+            screen_cx,
+            dock_top_y,
+        ))
+    }
+
     /// Synchronizes pinned + running apps while preserving current animation states smoothly.
     pub fn refresh_apps(&mut self, gfx: &GfxContext, cfg: &AppConfig) {
         let tint_changed = self.cached_tint != cfg.icon_tint
@@ -658,7 +679,7 @@ impl DockWindow {
             }
 
             if let Some(p) = slot.bounce_phase {
-                let next_p = p + dt * 1.45;
+                let next_p = p + dt * 0.88;
                 if next_p >= 1.0 {
                     slot.bounce_phase = None;
                 } else {
@@ -1051,26 +1072,26 @@ impl DockWindow {
                 };
                 let draw_sz = sz * press_mul;
                 let draw_off_x = (sz - draw_sz) * 0.5;
-                let bounce_y = self.slots[i]
+                let (bounce_y, squash_x, squash_y) = self.slots[i]
                     .bounce_phase
-                    .map(|p| {
-                        // Two smooth damped hops
-                        let hop = (p * std::f32::consts::PI * 2.0).sin().abs();
-                        hop * (1.0 - p * 0.45) * 18.0
-                    })
-                    .unwrap_or(0.0);
+                    .map(compute_dock_bounce_physics)
+                    .unwrap_or((0.0, 1.0, 1.0));
 
                 // Magnified icons rise slightly above the dock baseline just like macOS!
                 let is_dragged = self.dragging_reorder && self.drag_idx == Some(i);
                 let press_drop = if press_mul < 1.0 { 2.5 } else { 0.0 };
                 let drag_lift = if is_dragged { 8.5 } else { 0.0 };
                 let lift = ((self.slots[i].scale - 1.0) * icon_base * 0.45 + bounce_y + drag_lift - press_drop).max(0.0);
+                let draw_w = draw_sz * squash_x;
+                let draw_h = draw_sz * squash_y;
+                let draw_off_x_s = (sz - draw_w) * 0.5;
                 let icon_rect = D2D_RECT_F {
-                    left: x + draw_off_x,
-                    top: icon_baseline - draw_sz - lift,
-                    right: x + draw_off_x + draw_sz,
+                    left: x + draw_off_x_s,
+                    top: icon_baseline - draw_h - lift,
+                    right: x + draw_off_x_s + draw_w,
                     bottom: icon_baseline - lift,
                 };
+                let _ = draw_off_x;
                 self.slots[i].cx = x + sz * 0.5;
                 self.slots[i].size = sz;
 
@@ -1087,6 +1108,19 @@ impl DockWindow {
                         wg,
                         wb,
                         0.42,
+                    );
+                } else if Some(i) == self.hovered_idx {
+                    // Authentic macOS 26 Tahoe magnetic optical deck reflection beneath hovered icon!
+                    draw_soft_glow_ellipse(
+                        &d2d,
+                        (icon_rect.left + icon_rect.right) * 0.5,
+                        icon_baseline - 2.0,
+                        draw_sz * 0.64,
+                        14.0,
+                        wr,
+                        wg,
+                        wb,
+                        0.32,
                     );
                 }
 
@@ -1628,7 +1662,7 @@ impl DockWindow {
             let entry = self.slots[idx].entry.clone();
             let mut items: Vec<GlassMenuItem> = Vec::new();
             let mut win_items: Vec<(u32, isize)> = Vec::new();
-            if entry.hwnds.len() >= 2 {
+            if !entry.hwnds.is_empty() {
                 for (wi, &hw) in entry.hwnds.iter().take(8).enumerate() {
                     let title = get_window_title_short(hw);
                     if !title.is_empty() {
@@ -1644,6 +1678,11 @@ impl DockWindow {
             items.push(GlassMenuItem::item(101, tr(lang, "Abrir / Enfocar", "Open / Focus")));
             if entry.is_running {
                 items.push(GlassMenuItem::item(105, tr(lang, "Nueva ventana", "New window")));
+                if let Some(&first_hw) = entry.hwnds.first() {
+                    let _ = first_hw;
+                    items.push(GlassMenuItem::item(106, tr(lang, "Encajar a la izquierda", "Snap window left")));
+                    items.push(GlassMenuItem::item(107, tr(lang, "Encajar a la derecha", "Snap window right")));
+                }
             }
             items.push(GlassMenuItem::item(
                 102,
@@ -1691,6 +1730,18 @@ impl DockWindow {
                             slot.bounce_phase = Some(0.0);
                             self.animating = true;
                             self.dirty = true;
+                        }
+                    }
+                    106 => {
+                        if let Some(&hw) = entry.hwnds.first() {
+                            focus_window_hwnd(hw);
+                            actions.push(AppAction::SnapWindow(0));
+                        }
+                    }
+                    107 => {
+                        if let Some(&hw) = entry.hwnds.first() {
+                            focus_window_hwnd(hw);
+                            actions.push(AppAction::SnapWindow(1));
                         }
                     }
                     102 => {
@@ -1754,12 +1805,15 @@ impl DockWindow {
         } else {
             let items = vec![
                 GlassMenuItem::item(200, tr(lang, "Buscar con Spotlight", "Search with Spotlight")).with_shortcut("Alt+Space"),
+                GlassMenuItem::item(208, tr(lang, "Centro de Control", "Control Center")).with_shortcut("Ctrl+Alt+C"),
+                GlassMenuItem::item(209, "Mission Control").with_shortcut("Ctrl+Alt+M"),
                 GlassMenuItem::item(201, tr(lang, "Ajustes de Aether...", "Aether Settings...")).with_shortcut("Ctrl+Alt+S"),
                 GlassMenuItem::separator(),
                 GlassMenuItem::checked(202, tr(lang, "Ocultar barra de Windows", "Hide Windows Taskbar"), cfg.hide_taskbar).with_shortcut("Ctrl+Alt+T"),
                 GlassMenuItem::checked(203, tr(lang, "Ocultar iconos del escritorio", "Hide Desktop Icons"), cfg.hide_desktop_icons),
                 GlassMenuItem::checked(204, tr(lang, "Mostrar Widgets iPhone", "Show iPhone Widgets"), cfg.show_widgets).with_shortcut("Ctrl+Alt+W"),
                 GlassMenuItem::checked(205, tr(lang, "Mostrar Isla Dinámica", "Show Dynamic Island"), cfg.show_island),
+                GlassMenuItem::checked(213, tr(lang, "Luz Nocturna (Night Shift)", "Night Shift (Warm Display)"), cfg.night_shift_enabled),
                 GlassMenuItem::separator(),
                 GlassMenuItem::item(206, tr(lang, "Iniciar temporizador (25 min)", "Start 25 min timer")),
                 GlassMenuItem::separator(),
@@ -1778,11 +1832,14 @@ impl DockWindow {
             };
             match cmd {
                 200 => actions.push(AppAction::OpenSpotlight),
+                208 => actions.push(AppAction::ToggleControlCenter),
+                209 => actions.push(AppAction::ToggleMissionControl),
                 201 => actions.push(AppAction::OpenSettings),
                 202 => actions.push(AppAction::ToggleTaskbar),
                 203 => actions.push(AppAction::ToggleDesktopIcons),
                 204 => actions.push(AppAction::ToggleWidgets),
                 205 => actions.push(AppAction::ToggleIsland),
+                213 => actions.push(AppAction::ToggleNightShift),
                 206 => actions.push(AppAction::StartQuickTimer(25)),
                 210 => {
                     cfg.dock_material = DockMaterial::LiquidGlass;
@@ -2082,5 +2139,66 @@ unsafe extern "system" fn dock_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Authentic macOS 3-hop parabolic gravity bounce with subtle landing squash-and-stretch (`p` in `0.0..=1.0`).
+/// Returns `(lift_y_dip, squash_x, squash_y)`.
+pub fn compute_dock_bounce_physics(p: f32) -> (f32, f32, f32) {
+    let p = p.clamp(0.0, 1.0);
+    // 3 gravity parabolas: [0.00..0.46] high hop, [0.46..0.80] medium hop, [0.80..1.00] micro settle hop
+    let (lift, impact_near) = if p < 0.46 {
+        let t = p / 0.46;
+        let arc = 4.0 * t * (1.0 - t);
+        let imp = if t > 0.88 { (t - 0.88) / 0.12 } else { 0.0 };
+        (arc * 21.0, imp * 0.055)
+    } else if p < 0.80 {
+        let t = (p - 0.46) / 0.34;
+        let arc = 4.0 * t * (1.0 - t);
+        let imp = if t < 0.14 { 1.0 - t / 0.14 } else if t > 0.86 { (t - 0.86) / 0.14 } else { 0.0 };
+        (arc * 11.5, imp * 0.036)
+    } else {
+        let t = (p - 0.80) / 0.20;
+        let arc = 4.0 * t * (1.0 - t);
+        let imp = if t < 0.20 { 1.0 - t / 0.20 } else { 0.0 };
+        (arc * 4.2, imp * 0.018)
+    };
+    (lift, 1.0 + impact_near, 1.0 - impact_near)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dock_bounce_physics_arcs_and_settles_cleanly() {
+        let (y0, _, _) = compute_dock_bounce_physics(0.0);
+        let (y_peak1, sx1, sy1) = compute_dock_bounce_physics(0.23);
+        let (y_peak2, _, _) = compute_dock_bounce_physics(0.63);
+        let (y_peak3, _, _) = compute_dock_bounce_physics(0.90);
+        let (y_end, sx_end, sy_end) = compute_dock_bounce_physics(1.0);
+
+        assert!(y0.abs() < 0.01);
+        assert!(y_peak1 > 19.0 && y_peak1 <= 21.1);
+        assert!((sx1 - 1.0).abs() < 0.001 && (sy1 - 1.0).abs() < 0.001);
+        assert!(y_peak2 > 10.0 && y_peak2 < y_peak1);
+        assert!(y_peak3 > 3.5 && y_peak3 < y_peak2);
+        assert!(y_end.abs() < 0.01);
+        assert!((sx_end - 1.0).abs() < 0.001 && (sy_end - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn dock_bounce_physics_clamps_out_of_range_progress() {
+        let (y_neg, sx_neg, sy_neg) = compute_dock_bounce_physics(-0.5);
+        let (y_over, sx_over, sy_over) = compute_dock_bounce_physics(2.5);
+        assert!(y_neg.abs() < 0.01 && (sx_neg - 1.0).abs() < 0.01 && (sy_neg - 1.0).abs() < 0.01);
+        assert!(y_over.abs() < 0.01 && (sx_over - 1.0).abs() < 0.01 && (sy_over - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn dock_bounce_landing_introduces_subtle_squash_stretch() {
+        let (_, sx, sy) = compute_dock_bounce_physics(0.45);
+        assert!(sx > 1.01 && sy < 0.99);
+        assert!((sx + sy - 2.0).abs() < 0.001);
     }
 }

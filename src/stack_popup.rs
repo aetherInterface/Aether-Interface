@@ -6,7 +6,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_SPACE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
@@ -21,6 +21,7 @@ use crate::gfx::{
     linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
     weight_semibold, wide, DCompSurface, GfxContext,
 };
+use crate::shared::AppAction;
 use crate::shell::{
     get_dpi_scale, get_primary_monitor_rect, launch_path, list_recent_in_dir, open_file_location,
     user_folder_path, DownloadFileEntry,
@@ -48,6 +49,31 @@ impl StackFolder {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StackSortMode {
+    Recent,
+    Name,
+    Size,
+}
+
+impl StackSortMode {
+    fn next(self) -> Self {
+        match self {
+            StackSortMode::Recent => StackSortMode::Name,
+            StackSortMode::Name => StackSortMode::Size,
+            StackSortMode::Size => StackSortMode::Recent,
+        }
+    }
+
+    fn label(self, lang: crate::config::Language) -> &'static str {
+        match self {
+            StackSortMode::Recent => tr(lang, "Recientes ▾", "Recent ▾"),
+            StackSortMode::Name => tr(lang, "Nombre ▾", "Name ▾"),
+            StackSortMode::Size => tr(lang, "Tamaño ▾", "Size ▾"),
+        }
+    }
+}
+
 pub struct DownloadsStackPopup {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
@@ -60,11 +86,16 @@ pub struct DownloadsStackPopup {
     last_anim: Instant,
 
     active_folder: StackFolder,
+    sort_mode: StackSortMode,
+    sort_rect: D2D_RECT_F,
+    hovered_sort: bool,
     tab_rects: [(D2D_RECT_F, StackFolder); 3],
     items: Vec<DownloadFileEntry>,
     row_rects: Vec<D2D_RECT_F>,
+    ql_rects: Vec<D2D_RECT_F>,
     footer_rect: D2D_RECT_F,
     hovered_row: Option<usize>,
+    hovered_ql: Option<usize>,
     hovered_footer: bool,
     hovered_tab: Option<StackFolder>,
     icon_cache: HashMap<String, ID2D1Bitmap>,
@@ -116,6 +147,9 @@ impl DownloadsStackPopup {
                 fade_alpha: 1.0,
                 last_anim: Instant::now(),
                 active_folder: StackFolder::Downloads,
+                sort_mode: StackSortMode::Recent,
+                sort_rect: D2D_RECT_F::default(),
+                hovered_sort: false,
                 tab_rects: [
                     (D2D_RECT_F::default(), StackFolder::Downloads),
                     (D2D_RECT_F::default(), StackFolder::Desktop),
@@ -123,8 +157,10 @@ impl DownloadsStackPopup {
                 ],
                 items: Vec::new(),
                 row_rects: Vec::new(),
+                ql_rects: Vec::new(),
                 footer_rect: D2D_RECT_F::default(),
                 hovered_row: None,
+                hovered_ql: None,
                 hovered_footer: false,
                 hovered_tab: None,
                 icon_cache: HashMap::new(),
@@ -142,7 +178,10 @@ impl DownloadsStackPopup {
             return;
         }
         self.items = list_recent_in_dir(&self.active_folder.dir_path(), 7);
+        sort_stack_items(&mut self.items, self.sort_mode);
         self.hovered_row = None;
+        self.hovered_ql = None;
+        self.hovered_sort = false;
         self.hovered_footer = false;
         self.hovered_tab = None;
         self.visible = true;
@@ -207,6 +246,7 @@ impl DownloadsStackPopup {
         }
         self.dirty = false;
         self.row_rects.clear();
+        self.ql_rects.clear();
 
         if self.surface.is_none() {
             if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
@@ -299,7 +339,7 @@ impl DownloadsStackPopup {
             );
         }
 
-        // Subheader count + divider
+        // Subheader count + interactive 3-mode Sort cycle pill!
         draw_text_left(
             gfx, &d2d,
             match self.active_folder {
@@ -307,17 +347,23 @@ impl DownloadsStackPopup {
                 StackFolder::Desktop => tr(lang, "EN TU ESCRITORIO", "ON YOUR DESKTOP"),
                 StackFolder::Documents => tr(lang, "DOCUMENTOS RECIENTES", "RECENT DOCUMENTS"),
             },
-            D2D_RECT_F { left: card.left + 16.0, top: card.top + 48.0, right: card.right - 88.0, bottom: card.top + 64.0 },
+            D2D_RECT_F { left: card.left + 16.0, top: card.top + 48.0, right: card.right - 138.0, bottom: card.top + 64.0 },
             9.6, weight_bold(), rgba(255, 255, 255, 0.42),
         );
+        let sr = D2D_RECT_F { left: card.right - 90.0, top: card.top + 47.0, right: card.right - 14.0, bottom: card.top + 64.0 };
+        self.sort_rect = sr;
+        if let Some(sb) = solid_brush(&d2d, rgba(255, 255, 255, if self.hovered_sort { 0.16 } else { 0.075 })) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 6.5, radiusY: 6.5 }, &sb); }
+        }
+        draw_text_center(gfx, &d2d, self.sort_mode.label(lang), sr, 9.2, weight_semibold(), rgba(214, 232, 255, 0.90));
         draw_text_right(
             gfx,
             &d2d,
-            &format!("{} {}", self.items.len(), tr(lang, "elem.", "items")),
-            D2D_RECT_F { left: card.right - 92.0, top: card.top + 48.0, right: card.right - 16.0, bottom: card.top + 64.0 },
-            9.8,
-            weight_medium(),
-            rgba(255, 255, 255, 0.46),
+            &format!("{}", self.items.len()),
+            D2D_RECT_F { left: sr.left - 34.0, top: card.top + 48.0, right: sr.left - 6.0, bottom: card.top + 64.0 },
+            9.6,
+            weight_semibold(),
+            rgba(255, 255, 255, 0.44),
         );
 
         let mut y = card.top + 68.0;
@@ -340,8 +386,16 @@ impl DownloadsStackPopup {
                     right: card.right - 10.0,
                     bottom: y + row_h - 4.0,
                 };
+                let ql_r = D2D_RECT_F {
+                    left: row.right - 52.0,
+                    top: row.top + 10.0,
+                    right: row.right - 8.0,
+                    bottom: row.bottom - 10.0,
+                };
                 self.row_rects.push(row);
-                if self.hovered_row == Some(i) {
+                self.ql_rects.push(ql_r);
+                let row_hov = self.hovered_row == Some(i);
+                if row_hov {
                     if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.10)) {
                         unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 10.0, radiusY: 10.0 }, &hb); }
                     }
@@ -352,12 +406,13 @@ impl DownloadsStackPopup {
                 } else {
                     draw_fallback_app_icon(gfx, &d2d, ir, 7.0, &item.name, rgba(56, 152, 255, 0.92));
                 }
+                let txt_right = if row_hov { ql_r.left - 6.0 } else { row.right - 48.0 };
                 draw_text_left(
                     gfx,
                     &d2d,
                     &item.name,
-                    D2D_RECT_F { left: ir.right + 10.0, top: row.top + 4.0, right: row.right - 10.0, bottom: row.top + 23.0 },
-                    12.5,
+                    D2D_RECT_F { left: ir.right + 10.0, top: row.top + 4.0, right: txt_right, bottom: row.top + 23.0 },
+                    12.4,
                     weight_semibold(),
                     rgba(255, 255, 255, 0.95),
                 );
@@ -371,11 +426,25 @@ impl DownloadsStackPopup {
                     gfx,
                     &d2d,
                     &format!("{}  ·  {}", sz_str, ago_str),
-                    D2D_RECT_F { left: ir.right + 10.0, top: row.top + 22.0, right: row.right - 10.0, bottom: row.bottom - 2.0 },
-                    10.6,
+                    D2D_RECT_F { left: ir.right + 10.0, top: row.top + 22.0, right: txt_right, bottom: row.bottom - 2.0 },
+                    10.5,
                     weight_normal(),
                     rgba(255, 255, 255, 0.48),
                 );
+                if row_hov {
+                    let ql_hov = self.hovered_ql == Some(i);
+                    if let Some(qb) = solid_brush(&d2d, rgba(ar, ag, ab, if ql_hov { 0.48 } else { 0.24 })) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ql_r, radiusX: 7.5, radiusY: 7.5 }, &qb); }
+                    }
+                    draw_text_center(gfx, &d2d, tr(lang, "Vista", "Look"), ql_r, 9.4, weight_bold(), rgba(235, 245, 255, 0.98));
+                } else {
+                    let (tag, [tr_, tg_, tb_]) = stack_ext_badge(&item.name, item.is_dir);
+                    let br = D2D_RECT_F { left: row.right - 44.0, top: row.top + 12.0, right: row.right - 8.0, bottom: row.bottom - 12.0 };
+                    if let Some(bb) = solid_brush(&d2d, rgba(tr_, tg_, tb_, 0.18)) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 6.0, radiusY: 6.0 }, &bb); }
+                    }
+                    draw_text_center(gfx, &d2d, &tag, br, 8.6, weight_bold(), rgba(tr_, tg_, tb_, 0.96));
+                }
                 y += row_h;
             }
         }
@@ -417,7 +486,7 @@ impl DownloadsStackPopup {
         }
     }
 
-    pub fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    pub fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM, actions: &mut Vec<AppAction>) {
         match msg {
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && self.visible {
@@ -425,8 +494,16 @@ impl DownloadsStackPopup {
                 }
             }
             WM_KEYDOWN => {
-                if wparam.0 as u16 == VK_ESCAPE.0 {
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
                     self.close();
+                } else if vk == VK_SPACE.0 {
+                    if let Some(idx) = self.hovered_row {
+                        if let Some(item) = self.items.get(idx).cloned() {
+                            self.close();
+                            actions.push(AppAction::OpenQuickLook(item.path));
+                        }
+                    }
                 }
             }
             WM_MOUSEMOVE => {
@@ -439,6 +516,17 @@ impl DownloadsStackPopup {
                         break;
                     }
                 }
+                let mut next_ql = None;
+                for (i, r) in self.ql_rects.iter().enumerate() {
+                    if lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom {
+                        next_ql = Some(i);
+                        break;
+                    }
+                }
+                let next_sort = lx >= self.sort_rect.left
+                    && lx <= self.sort_rect.right
+                    && ly >= self.sort_rect.top
+                    && ly <= self.sort_rect.bottom;
                 let next_foot = lx >= self.footer_rect.left
                     && lx <= self.footer_rect.right
                     && ly >= self.footer_rect.top
@@ -451,27 +539,42 @@ impl DownloadsStackPopup {
                     }
                 }
                 if next_row != self.hovered_row
+                    || next_ql != self.hovered_ql
+                    || next_sort != self.hovered_sort
                     || next_foot != self.hovered_footer
                     || next_tab != self.hovered_tab
                 {
                     self.hovered_row = next_row;
+                    self.hovered_ql = next_ql;
+                    self.hovered_sort = next_sort;
                     self.hovered_footer = next_foot;
                     self.hovered_tab = next_tab;
                     self.dirty = true;
                 }
             }
             WM_LBUTTONDOWN => {
-                if let Some(f) = self.hovered_tab {
+                if self.hovered_sort {
+                    self.sort_mode = self.sort_mode.next();
+                    sort_stack_items(&mut self.items, self.sort_mode);
+                    self.dirty = true;
+                } else if let Some(f) = self.hovered_tab {
                     if f != self.active_folder {
                         self.active_folder = f;
                         self.items = list_recent_in_dir(&f.dir_path(), 7);
+                        sort_stack_items(&mut self.items, self.sort_mode);
                         self.hovered_row = None;
+                        self.hovered_ql = None;
                         self.dirty = true;
                     }
                 } else if self.hovered_footer {
                     let dir = self.active_folder.dir_path();
                     self.close();
                     launch_path(&dir.to_string_lossy(), "");
+                } else if let Some(idx) = self.hovered_ql {
+                    if let Some(item) = self.items.get(idx).cloned() {
+                        self.close();
+                        actions.push(AppAction::OpenQuickLook(item.path));
+                    }
                 } else if let Some(idx) = self.hovered_row {
                     if let Some(item) = self.items.get(idx).cloned() {
                         self.close();
@@ -528,6 +631,33 @@ fn format_relative_time(secs: u64, lang: crate::config::Language) -> String {
     }
 }
 
+fn sort_stack_items(items: &mut [DownloadFileEntry], mode: StackSortMode) {
+    match mode {
+        StackSortMode::Recent => items.sort_by_key(|e| e.modified_secs_ago),
+        StackSortMode::Name => items.sort_by_key(|e| e.name.to_lowercase()),
+        StackSortMode::Size => items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes)),
+    }
+}
+
+fn stack_ext_badge(name: &str, is_dir: bool) -> (String, [u8; 3]) {
+    if is_dir {
+        return ("DIR".into(), [56, 189, 248]);
+    }
+    let ext = std::path::Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => (ext.to_uppercase(), [191, 90, 242]),
+        "pdf" => ("PDF".into(), [255, 69, 58]),
+        "zip" | "rar" | "7z" | "tar" | "gz" => (ext.to_uppercase(), [255, 159, 10]),
+        "msi" | "exe" => (ext.to_uppercase(), [48, 209, 88]),
+        "mp4" | "mkv" | "mov" | "mp3" | "wav" => (ext.to_uppercase(), [255, 55, 95]),
+        "" => ("DOC".into(), [152, 162, 184]),
+        other => (other.chars().take(4).collect::<String>().to_uppercase(), [100, 210, 255]),
+    }
+}
+
 unsafe extern "system" fn stack_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -540,5 +670,40 @@ unsafe extern "system" fn stack_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Language;
+
+    #[test]
+    fn stack_sort_modes_and_extension_badges_work() {
+        let mut items = vec![
+            DownloadFileEntry { name: "zeta.pdf".into(), path: "".into(), size_bytes: 500, is_dir: false, modified_secs_ago: 10 },
+            DownloadFileEntry { name: "alpha.png".into(), path: "".into(), size_bytes: 9000, is_dir: false, modified_secs_ago: 60 },
+            DownloadFileEntry { name: "installer.msi".into(), path: "".into(), size_bytes: 2000, is_dir: false, modified_secs_ago: 30 },
+        ];
+        sort_stack_items(&mut items, StackSortMode::Name);
+        assert_eq!(items[0].name, "alpha.png");
+        sort_stack_items(&mut items, StackSortMode::Size);
+        assert_eq!(items[0].name, "alpha.png");
+        assert_eq!(items[1].name, "installer.msi");
+        sort_stack_items(&mut items, StackSortMode::Recent);
+        assert_eq!(items[0].name, "zeta.pdf");
+
+        assert_eq!(stack_ext_badge("doc.pdf", false).0, "PDF");
+        assert_eq!(stack_ext_badge("Folder", true).0, "DIR");
+        assert_eq!(stack_ext_badge("photo.webp", false).0, "WEBP");
+    }
+
+    #[test]
+    fn stack_relative_time_and_file_size_format_bilingually() {
+        assert_eq!(format_relative_time(12, Language::Es), "ahora");
+        assert_eq!(format_relative_time(12, Language::En), "just now");
+        assert_eq!(format_relative_time(300, Language::Es), "hace 5 min");
+        assert_eq!(format_relative_time(7200, Language::En), "2h ago");
+        assert_eq!(format_file_size(1536), "1.5 KB");
     }
 }

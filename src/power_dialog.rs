@@ -5,7 +5,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
@@ -19,8 +21,9 @@ use crate::gfx::{
     linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_semibold, wide,
     DCompSurface, GfxContext,
 };
+use crate::icons_vec::{draw_sf_lock, draw_sf_moon, draw_sf_power, draw_sf_restart};
 use crate::shared::AppAction;
-use crate::shell::{get_dpi_scale, get_primary_monitor_rect};
+use crate::shell::{get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect};
 
 const POWER_CLASS: &str = "AetherPowerDialog26Wnd";
 const PANEL_W: f32 = 476.0;
@@ -44,10 +47,13 @@ pub struct PowerDialogWindow {
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
+    anchor_x: i32,
+    anchor_y: i32,
 
     pub visible: bool,
     pub dirty: bool,
     fade_alpha: f32,
+    slide_y: f32,
     last_anim: Instant,
     mouse_local: Option<(f32, f32)>,
     hits: Vec<(D2D_RECT_F, PowerHit)>,
@@ -95,9 +101,12 @@ impl PowerDialogWindow {
                 dpi_scale: dpi,
                 w_px,
                 h_px,
+                anchor_x: mon.left + 300,
+                anchor_y: mon.top + 300,
                 visible: false,
                 dirty: false,
                 fade_alpha: 1.0,
+                slide_y: 0.0,
                 last_anim: Instant::now(),
                 mouse_local: None,
                 hits: Vec::new(),
@@ -106,20 +115,31 @@ impl PowerDialogWindow {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && self.fade_alpha < 0.995
+        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35)
+    }
+
+    pub fn toggle(&mut self) {
+        if self.visible {
+            self.close();
+        } else {
+            self.open();
+        }
     }
 
     pub fn open(&mut self) {
-        let mon = get_primary_monitor_rect();
+        let mon = get_cursor_monitor_rect();
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
         self.w_px = ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32;
         self.h_px = ((PANEL_H + SHADOW_PAD * 2.0) * dpi).round() as u32;
         let x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
         let y = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2 - (12.0 * dpi) as i32;
+        self.anchor_x = x;
+        self.anchor_y = y;
 
         self.visible = true;
         self.fade_alpha = 0.08;
+        self.slide_y = 14.0;
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.dirty = true;
@@ -129,13 +149,14 @@ impl PowerDialogWindow {
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y,
+                y + (self.slide_y * dpi).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.hwnd);
         }
     }
 
@@ -149,6 +170,7 @@ impl PowerDialogWindow {
         self.surface = None; // 0.00 MB RAM!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -169,20 +191,29 @@ impl PowerDialogWindow {
             .clamp(0.001, 0.033);
         self.last_anim = now;
 
-        let mut fade_moved = false;
+        let mut anim_moved = false;
+        let k = 1.0 - (-26.0 * dt).exp();
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-26.0 * dt).exp());
+            self.fade_alpha += (1.0 - self.fade_alpha) * k;
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
             }
-            fade_moved = true;
+            anim_moved = true;
+        }
+        if self.slide_y.abs() > 0.25 {
+            self.slide_y += (0.0 - self.slide_y) * k;
+            if self.slide_y.abs() <= 0.25 {
+                self.slide_y = 0.0;
+            }
+            anim_moved = true;
         }
 
         if !self.dirty {
-            if fade_moved {
+            if anim_moved {
                 if let Some(s) = self.surface.as_ref() {
                     let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-                    s.present_cached_alpha(a);
+                    let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    s.present_cached_pos_alpha(self.anchor_x, dy, a);
                 }
             }
             return;
@@ -231,19 +262,19 @@ impl PowerDialogWindow {
         draw_text_center(
             gfx,
             &d2d,
-            tr(lang, "Elige una acción para tu equipo · Pulsa Esc para cancelar", "Choose an action for your PC · Press Esc to cancel"),
+            tr(lang, "Atajos: L Bloquear · S Suspender · R Reiniciar · Esc Cancelar", "Shortcuts: L Lock · S Sleep · R Restart · Esc Cancel"),
             D2D_RECT_F { left: card.left + 20.0, top: card.top + 38.0, right: card.right - 20.0, bottom: card.top + 56.0 },
-            10.8,
+            10.5,
             weight_medium(),
             fg_sub,
         );
 
-        // 4 Circular iOS 26 Liquid Glass Power Orbs
-        let items: [(&str, &str, [u8; 3], PowerHit); 4] = [
-            ("🔒", tr(lang, "Bloquear", "Lock iOS"), accent, PowerHit::Lock),
-            ("☾", tr(lang, "Suspender", "Sleep"), [152, 96, 255], PowerHit::Sleep),
-            ("↻", tr(lang, "Reiniciar", "Restart"), [255, 159, 10], PowerHit::Restart),
-            ("⏻", tr(lang, "Apagar", "Shut Down"), [255, 69, 58], PowerHit::Shutdown),
+        // 4 Circular iOS 26 Liquid Glass Power Orbs with Pure SF Symbols Vectors!
+        let items: [(&str, [u8; 3], PowerHit); 4] = [
+            (tr(lang, "Bloquear", "Lock iOS"), accent, PowerHit::Lock),
+            (tr(lang, "Suspender", "Sleep"), [152, 96, 255], PowerHit::Sleep),
+            (tr(lang, "Reiniciar", "Restart"), [255, 159, 10], PowerHit::Restart),
+            (tr(lang, "Apagar", "Shut Down"), [255, 69, 58], PowerHit::Shutdown),
         ];
 
         let cols = 4;
@@ -253,7 +284,7 @@ impl PowerDialogWindow {
         let row_y = card.top + 68.0;
         let slot_h = 104.0;
 
-        for (i, (glyph, label, [cr, cg, cb], act)) in items.iter().enumerate() {
+        for (i, (label, [cr, cg, cb], act)) in items.iter().enumerate() {
             let x = card.left + pad_x + i as f32 * (slot_w + gap);
             let r = D2D_RECT_F { left: x, top: row_y, right: x + slot_w, bottom: row_y + slot_h };
             let hov = self.is_hov(r);
@@ -303,15 +334,14 @@ impl PowerDialogWindow {
                     );
                 }
             }
-            draw_text_center(
-                gfx,
-                &d2d,
-                glyph,
-                D2D_RECT_F { left: ocx - 24.0, top: ocy - 24.0, right: ocx + 24.0, bottom: ocy + 24.0 },
-                21.0,
-                weight_bold(),
-                rgba(255, 255, 255, 0.98),
-            );
+            let icon_col = rgba(255, 255, 255, 0.98);
+            match act {
+                PowerHit::Lock => draw_sf_lock(gfx, &d2d, ocx, ocy, 22.0, icon_col),
+                PowerHit::Sleep => draw_sf_moon(gfx, &d2d, ocx, ocy, 22.0, icon_col),
+                PowerHit::Restart => draw_sf_restart(gfx, &d2d, ocx, ocy, 22.0, icon_col),
+                PowerHit::Shutdown => draw_sf_power(gfx, &d2d, ocx, ocy, 22.0, icon_col),
+                PowerHit::Cancel => {}
+            }
             draw_text_center(
                 gfx,
                 &d2d,
@@ -358,7 +388,11 @@ impl PowerDialogWindow {
 
         if let Some(s) = self.surface.as_ref() {
             let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-            s.end_draw_and_present_alpha(gfx, a);
+            let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+            unsafe {
+                let _ = s.d2d.EndDraw(None, None);
+            }
+            s.present_cached_pos_alpha(self.anchor_x, dy, a);
         }
     }
 
@@ -379,8 +413,18 @@ impl PowerDialogWindow {
                 }
             }
             WM_KEYDOWN => {
-                if wparam.0 as u16 == VK_ESCAPE.0 {
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
                     self.close();
+                } else if vk == b'L' as u16 {
+                    self.close();
+                    actions.push(AppAction::LockPc);
+                } else if vk == b'S' as u16 {
+                    self.close();
+                    actions.push(AppAction::PowerSleep);
+                } else if vk == b'R' as u16 {
+                    self.close();
+                    actions.push(AppAction::PowerRestart);
                 }
             }
             WM_MOUSEMOVE => {
@@ -410,6 +454,24 @@ impl PowerDialogWindow {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_dialog_dimensions_fit_four_tiles_comfortably() {
+        assert!(PANEL_W >= 420.0 && PANEL_H >= 200.0);
+    }
+
+    #[test]
+    fn power_dialog_tile_width_stays_wide_enough_for_bilingual_labels() {
+        let pad = 18.0;
+        let gap = 10.0;
+        let tile_w = (PANEL_W - pad * 2.0 - gap * 3.0) / 4.0;
+        assert!(tile_w >= 88.0, "Power tile width too narrow: {}", tile_w);
     }
 }
 

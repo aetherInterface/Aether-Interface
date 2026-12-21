@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_LBUTTON,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE,
+    VK_LBUTTON, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetAncestor, GetClassNameW, GetCursorPos,
@@ -94,6 +95,9 @@ pub struct DesktopIconManager {
     prev_lbutton_down: bool,
     prev_esc_down: bool,
     prev_del_down: bool,
+    prev_space_down: bool,
+    prev_enter_down: bool,
+    prev_arrows: [bool; 4], // Left, Right, Up, Down
     last_fg_hwnd: isize,
     last_cursor_xy: (i32, i32),
     icons: HashMap<String, SingleDesktopIcon>,
@@ -108,6 +112,7 @@ pub struct DesktopIconManager {
     last_tint: IconTint,
     last_accent: [u8; 3],
     last_macos_flag: bool,
+    last_icon_scale: f32,
 }
 
 impl DesktopIconManager {
@@ -123,6 +128,9 @@ impl DesktopIconManager {
             prev_lbutton_down: false,
             prev_esc_down: false,
             prev_del_down: false,
+            prev_space_down: false,
+            prev_enter_down: false,
+            prev_arrows: [false; 4],
             last_fg_hwnd: 0,
             last_cursor_xy: (i32::MIN, i32::MIN),
             icons: HashMap::new(),
@@ -137,6 +145,7 @@ impl DesktopIconManager {
             last_tint: IconTint::Original,
             last_accent: [0, 0, 0],
             last_macos_flag: true,
+            last_icon_scale: 1.0,
         }
     }
 
@@ -305,6 +314,11 @@ impl DesktopIconManager {
         }
 
         let mon = get_primary_monitor_rect();
+        let next_scale = cfg.desktop_icon_scale.clamp(0.80, 1.25);
+        if (next_scale - self.last_icon_scale).abs() > 0.01 && !self.icons.is_empty() {
+            self.destroy_all();
+        }
+        self.last_icon_scale = next_scale;
         let style_changed = self.last_tint != cfg.icon_tint
             || self.last_accent != cfg.wallpaper_accent_rgb
             || self.last_macos_flag != cfg.macos_app_icons;
@@ -346,6 +360,59 @@ impl DesktopIconManager {
 
     /// Re-arranges ALL desktop icons cleanly in right-to-left macOS columns while strictly avoiding all widgets!
     pub fn auto_arrange(&mut self, cfg: &mut AppConfig) {
+        self.auto_arrange_by(0, cfg);
+    }
+
+    /// Re-arranges desktop icons sorted by: `0` = Name (A–Z), `1` = Type (Folders -> Apps -> Ext), `2` = Most Recent.
+    pub fn auto_arrange_by(&mut self, mode: u8, cfg: &mut AppConfig) {
+        let mut ids: Vec<String> = self.icons.keys().cloned().collect();
+        ids.sort_by(|a, b| {
+            let ia = &self.icons[a].info;
+            let ib = &self.icons[b].info;
+            // Always keep Trash first in top-right macOS corner!
+            if ia.is_trash != ib.is_trash {
+                return ib.is_trash.cmp(&ia.is_trash);
+            }
+            match mode {
+                1 => {
+                    // Sort by Type: Folders -> Apps (.lnk/.exe) -> Extension -> Name
+                    let rank = |it: &DesktopItemInfo| -> (u8, String) {
+                        if it.is_dir {
+                            (0, String::new())
+                        } else {
+                            let ext = Path::new(&it.file_path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_lowercase();
+                            let bucket = if ext == "lnk" || ext == "exe" || ext == "url" { 1 } else { 2 };
+                            (bucket, ext)
+                        }
+                    };
+                    rank(ia)
+                        .cmp(&rank(ib))
+                        .then_with(|| ia.label.to_lowercase().cmp(&ib.label.to_lowercase()))
+                }
+                2 => {
+                    // Sort by Modified Time (newest first)
+                    let mtime = |p: &str| {
+                        std::fs::metadata(p)
+                            .and_then(|m| m.modified())
+                            .ok()
+                    };
+                    mtime(&ib.file_path)
+                        .cmp(&mtime(&ia.file_path))
+                        .then_with(|| ia.label.to_lowercase().cmp(&ib.label.to_lowercase()))
+                }
+                _ => {
+                    // Alphabetical (Folders first, then A-Z)
+                    ib.is_dir
+                        .cmp(&ia.is_dir)
+                        .then_with(|| ia.label.to_lowercase().cmp(&ib.label.to_lowercase()))
+                }
+            }
+        });
+        self.order = ids;
         cfg.desktop_icon_positions.clear();
         self.resolve_widget_collisions(cfg, true);
         cfg.save();
@@ -363,8 +430,9 @@ impl DesktopIconManager {
             .next()
             .map(|ic| ic.dpi_scale)
             .unwrap_or(1.0);
-        let w_px = (ICON_WIN_W_DIP * dpi).round() as i32;
-        let h_px = (ICON_WIN_H_DIP * dpi).round() as i32;
+        let scale = cfg.desktop_icon_scale.clamp(0.80, 1.25);
+        let w_px = (ICON_WIN_W_DIP * scale * dpi).round() as i32;
+        let h_px = (ICON_WIN_H_DIP * scale * dpi).round() as i32;
         let exclusions = widget_exclusion_rects(cfg, dpi);
         let grid = build_macos_grid_cells(mon, w_px, h_px, dpi);
 
@@ -427,12 +495,17 @@ impl DesktopIconManager {
         }
     }
 
-    pub fn tick_and_render(&mut self, gfx: &mut GfxContext, cfg: &mut AppConfig, is_true_fullscreen: bool) {
+    pub fn tick_and_render(
+        &mut self,
+        gfx: &mut GfxContext,
+        cfg: &mut AppConfig,
+        is_true_fullscreen: bool,
+    ) -> Option<String> {
         if cfg.hide_desktop_icons || !cfg.macos_desktop_icons || is_true_fullscreen {
             if self.marquee_active {
                 self.hide_marquee();
             }
-            return;
+            return None;
         }
         let now = Instant::now();
         let any_dragging = self.icons.values().any(|ic| ic.dragging);
@@ -453,16 +526,25 @@ impl DesktopIconManager {
         }
 
         let mut cursor = POINT::default();
-        let (lbtn_down, ctrl_down, esc_down, del_down, fg_hwnd) = unsafe {
+        let (lbtn_down, ctrl_down, esc_down, del_down, space_down, enter_down, arrows, fg_hwnd) = unsafe {
             let _ = GetCursorPos(&mut cursor);
             (
                 (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0,
                 (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
                 (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0,
                 (GetAsyncKeyState(VK_DELETE.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_SPACE.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_RETURN.0 as i32) as u16 & 0x8000) != 0,
+                [
+                    (GetAsyncKeyState(VK_LEFT.0 as i32) as u16 & 0x8000) != 0,
+                    (GetAsyncKeyState(VK_RIGHT.0 as i32) as u16 & 0x8000) != 0,
+                    (GetAsyncKeyState(VK_UP.0 as i32) as u16 & 0x8000) != 0,
+                    (GetAsyncKeyState(VK_DOWN.0 as i32) as u16 & 0x8000) != 0,
+                ],
                 GetForegroundWindow(),
             )
         };
+        let mut quick_look_req: Option<String> = None;
 
         // 1. Auto-deselect when switching focus to any normal app window or pressing Escape!
         let fg_raw = fg_hwnd.0 as isize;
@@ -495,6 +577,66 @@ impl DesktopIconManager {
             }
         }
         self.prev_del_down = del_down;
+
+        // 2b. Space key triggers macOS Quick Look on the selected Desktop file/folder!
+        if space_down && !self.prev_space_down && !self.selected_ids.is_empty() && is_desktop_hwnd(fg_hwnd) {
+            if let Some(path) = self
+                .selected_ids
+                .iter()
+                .filter_map(|id| self.icons.get(id))
+                .find(|ic| !ic.info.is_trash && !ic.info.file_path.is_empty())
+                .map(|ic| ic.info.file_path.clone())
+            {
+                quick_look_req = Some(path);
+            }
+        }
+        self.prev_space_down = space_down;
+
+        // 2c. Enter key opens the currently selected Desktop icon!
+        if enter_down && !self.prev_enter_down && !self.selected_ids.is_empty() && is_desktop_hwnd(fg_hwnd) {
+            let targets: Vec<(bool, String, String)> = self
+                .selected_ids
+                .iter()
+                .filter_map(|id| self.icons.get(id))
+                .map(|ic| (ic.info.is_trash, ic.info.launch_path.clone(), ic.info.launch_args.clone()))
+                .collect();
+            self.clear_selection();
+            for (is_trash, lp, args) in targets {
+                if is_trash {
+                    crate::shell::open_recycle_bin();
+                } else {
+                    launch_path(&lp, &args);
+                }
+            }
+        }
+        self.prev_enter_down = enter_down;
+
+        // 2d. 2D Spatial Arrow Key navigation between Desktop icons (macOS Finder style!)
+        if !self.selected_ids.is_empty() && is_desktop_hwnd(fg_hwnd) {
+            let dirs = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+            for (di, &(dx, dy)) in dirs.iter().enumerate() {
+                if arrows[di] && !self.prev_arrows[di] {
+                    if let Some(cur_id) = self.selected_ids.iter().next().cloned() {
+                        if let Some(cur_ic) = self.icons.get(&cur_id) {
+                            let cur_pt = (cur_ic.x_px + cur_ic.w_px / 2, cur_ic.y_px + cur_ic.h_px / 2);
+                            let candidates: Vec<(String, i32, i32)> = self
+                                .icons
+                                .iter()
+                                .filter(|(oid, _)| oid.as_str() != cur_id.as_str())
+                                .map(|(oid, ic)| (oid.clone(), ic.x_px + ic.w_px / 2, ic.y_px + ic.h_px / 2))
+                                .collect();
+                            if let Some(next_id) = find_spatial_neighbor_icon(cur_pt, (dx, dy), &candidates) {
+                                let mut next_sel = HashSet::new();
+                                next_sel.insert(next_id);
+                                self.set_selected_set(next_sel);
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        self.prev_arrows = arrows;
 
         // 3. Global Left-Click & Rubber-Band Marquee Selection on Empty Desktop!
         let just_pressed = lbtn_down && !self.prev_lbutton_down;
@@ -590,6 +732,7 @@ impl DesktopIconManager {
             let selected = self.selected_ids.contains(id);
             render_single_icon(gfx, ic, selected, accent);
         }
+        quick_look_req
     }
 
     pub fn handle_message(
@@ -796,13 +939,19 @@ impl DesktopIconManager {
         let lang = cfg.language;
         let mut items = vec![GlassMenuItem::item(1, tr(lang, "Abrir", "Open"))];
         if !info.is_trash {
+            items.push(
+                GlassMenuItem::item(7, tr(lang, "Vista rápida (Quick Look)", "Quick Look Preview"))
+                    .with_shortcut("Space"),
+            );
             items.push(GlassMenuItem::item(2, tr(lang, "Mostrar ubicación del archivo", "Reveal in Explorer")));
             items.push(GlassMenuItem::item(3, tr(lang, "Anclar al Fluid Dock", "Pin to Fluid Dock")));
         } else {
             items.push(GlassMenuItem::item(5, tr(lang, "Vaciar Papelera de reciclaje", "Empty Recycle Bin")).destructive());
         }
         items.push(GlassMenuItem::separator());
-        items.push(GlassMenuItem::item(4, tr(lang, "Ordenar iconos (estilo macOS)", "Auto-Arrange Icons (macOS)")));
+        items.push(GlassMenuItem::item(4, tr(lang, "Ordenar por Nombre (A–Z)", "Sort by Name (A–Z)")));
+        items.push(GlassMenuItem::item(8, tr(lang, "Ordenar por Tipo", "Sort by Kind")));
+        items.push(GlassMenuItem::item(9, tr(lang, "Ordenar por Recientes", "Sort by Date Modified")));
         if info.is_user_deletable && !info.is_trash {
             items.push(GlassMenuItem::separator());
             items.push(GlassMenuItem::item(6, tr(lang, "Enviar a la Papelera", "Move to Recycle Bin")).destructive());
@@ -831,12 +980,27 @@ impl DesktopIconManager {
                 });
             }
             4 => actions.push(AppAction::ArrangeDesktopIcons),
+            8 => {
+                self.auto_arrange_by(1, cfg);
+                actions.push(AppAction::ShowIslandToast(
+                    tr(cfg.language, "Escritorio ordenado por tipo", "Desktop sorted by kind").into(),
+                    cfg.accent_rgb(),
+                ));
+            }
+            9 => {
+                self.auto_arrange_by(2, cfg);
+                actions.push(AppAction::ShowIslandToast(
+                    tr(cfg.language, "Escritorio ordenado por recientes", "Desktop sorted by recent").into(),
+                    cfg.accent_rgb(),
+                ));
+            }
             5 => actions.push(AppAction::EmptyTrash),
             6 => {
                 if delete_path_to_recycle_bin(&info.file_path) {
                     actions.push(AppAction::SyncDesktopIcons);
                 }
             }
+            7 => actions.push(AppAction::OpenQuickLook(info.file_path.clone())),
             _ => {}
         }
     }
@@ -853,6 +1017,9 @@ fn create_icon_window(
     unsafe {
         let hinst = GetModuleHandleW(None)?;
         let cls = wide(DESKTOP_ICON_CLASS);
+        let scale = cfg.desktop_icon_scale.clamp(0.80, 1.25);
+        let win_w_dip = (ICON_WIN_W_DIP * scale).round();
+        let win_h_dip = (ICON_WIN_H_DIP * scale).round();
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR(cls.as_ptr()),
@@ -860,16 +1027,16 @@ fn create_icon_window(
             WS_POPUP,
             x_px,
             y_px,
-            ICON_WIN_W_DIP as i32,
-            ICON_WIN_H_DIP as i32,
+            win_w_dip as i32,
+            win_h_dip as i32,
             None,
             None,
             hinst,
             None,
         )?;
         let dpi = get_dpi_scale(hwnd);
-        let w_px = (ICON_WIN_W_DIP * dpi).round() as i32;
-        let h_px = (ICON_WIN_H_DIP * dpi).round() as i32;
+        let w_px = (win_w_dip * dpi).round() as i32;
+        let h_px = (win_h_dip * dpi).round() as i32;
         let _ = SetWindowPos(
             hwnd,
             HWND_BOTTOM,
@@ -972,9 +1139,12 @@ fn render_single_icon(
     let d2d = ic.surface.d2d.clone();
     let [ar, ag, ab] = accent;
 
-    let icon_sz = 56.0f32;
-    let icon_l = (ICON_WIN_W_DIP - icon_sz) * 0.5;
-    let icon_t = 9.0f32;
+    let win_w_dip = ic.w_px as f32 / ic.dpi_scale.max(0.5);
+    let win_h_dip = ic.h_px as f32 / ic.dpi_scale.max(0.5);
+    let scale = (win_w_dip / ICON_WIN_W_DIP).clamp(0.80, 1.25);
+    let icon_sz = (56.0 * scale).round();
+    let icon_l = (win_w_dip - icon_sz) * 0.5;
+    let icon_t = (9.0 * scale).round();
     let icon_r = D2D_RECT_F {
         left: icon_l,
         top: icon_t,
@@ -1032,15 +1202,15 @@ fn render_single_icon(
     let lbl_r = D2D_RECT_F {
         left: 3.0,
         top: icon_r.bottom + 6.0,
-        right: ICON_WIN_W_DIP - 3.0,
-        bottom: ICON_WIN_H_DIP - 3.0,
+        right: win_w_dip - 3.0,
+        bottom: win_h_dip - 3.0,
     };
     if selected && !ic.blocked_by_widget {
         let pill = D2D_RECT_F {
             left: 5.0,
             top: lbl_r.top - 1.0,
-            right: ICON_WIN_W_DIP - 5.0,
-            bottom: (lbl_r.top + 30.0).min(ICON_WIN_H_DIP - 2.0),
+            right: win_w_dip - 5.0,
+            bottom: (lbl_r.top + 30.0).min(win_h_dip - 2.0),
         };
         if let Some(pb) = solid_brush(&d2d, rgba(ar, ag, ab, 0.92)) {
             unsafe {
@@ -1495,6 +1665,30 @@ unsafe extern "system" fn desktop_icon_wnd_proc(
     }
 }
 
+/// Finds the closest desktop icon in the requested arrow-key half-plane `(dx, dy)` (macOS Finder spatial nav!).
+pub fn find_spatial_neighbor_icon(
+    origin: (i32, i32),
+    dir: (i32, i32),
+    candidates: &[(String, i32, i32)],
+) -> Option<String> {
+    let mut best: Option<(i64, &str)> = None;
+    for (id, cx, cy) in candidates {
+        let vx = cx - origin.0;
+        let vy = cy - origin.1;
+        let forward = vx * dir.0 + vy * dir.1;
+        if forward <= 12 {
+            continue;
+        }
+        let cross = (vx * dir.1 - vy * dir.0).abs();
+        // Penalize off-axis icons so pressing Down prefers icons in the same column first!
+        let score = (forward as i64) * (forward as i64) + (cross as i64) * (cross as i64) * 5;
+        if best.map(|(bs, _)| score < bs).unwrap_or(true) {
+            best = Some((score, id.as_str()));
+        }
+    }
+    best.map(|(_, s)| s.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1536,6 +1730,42 @@ mod tests {
             assert!(!rect_overlaps_any(r, &exclusions));
             assert!(!rect_overlaps_any(r, &occ));
             occ.push(r);
+        }
+    }
+
+    #[test]
+    fn spatial_neighbor_selection_picks_closest_icon_in_direction() {
+        let icons = vec![
+            ("top_left".into(), 100, 100),
+            ("bot_left".into(), 100, 220),
+            ("top_right".into(), 220, 100),
+            ("bot_right".into(), 220, 220),
+        ];
+        // From top_left (100,100), Down -> bot_left, Right -> top_right, Left -> None
+        assert_eq!(find_spatial_neighbor_icon((100, 100), (0, 1), &icons).as_deref(), Some("bot_left"));
+        assert_eq!(find_spatial_neighbor_icon((100, 100), (1, 0), &icons).as_deref(), Some("top_right"));
+        assert_eq!(find_spatial_neighbor_icon((100, 100), (-1, 0), &icons), None);
+        // From bot_right (220,220), Up -> top_right, Left -> bot_left
+        assert_eq!(find_spatial_neighbor_icon((220, 220), (0, -1), &icons).as_deref(), Some("top_right"));
+        assert_eq!(find_spatial_neighbor_icon((220, 220), (-1, 0), &icons).as_deref(), Some("bot_left"));
+    }
+
+    #[test]
+    fn rect_overlaps_any_detects_touching_vs_overlapping_accurately() {
+        let boxes = [[100, 100, 200, 200]];
+        assert!(rect_overlaps_any([150, 150, 250, 250], &boxes));
+        assert!(!rect_overlaps_any([200, 100, 300, 200], &boxes));
+        assert!(!rect_overlaps_any([100, 200, 200, 300], &boxes));
+    }
+
+    #[test]
+    fn macos_grid_cells_respect_top_bar_and_bottom_dock_margins() {
+        let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let grid = build_macos_grid_cells(mon, 90, 106, 1.0);
+        assert!(!grid.is_empty());
+        for &(x, y) in &grid {
+            assert!(x >= mon.left && x + 90 <= mon.right);
+            assert!(y >= 30 && y + 106 <= mon.bottom - 70);
         }
     }
 }

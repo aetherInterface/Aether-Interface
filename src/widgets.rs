@@ -28,8 +28,12 @@ use crate::gfx::{
     weight_medium, weight_normal, weight_semibold, wide, with_rounded_clip, DCompSurface,
     GfxContext,
 };
+use crate::icons_vec::{
+    draw_sf_capture, draw_sf_control_center, draw_sf_gamepad, draw_sf_gear, draw_sf_moon,
+    draw_sf_search,
+};
 use crate::media_audio::{format_net_speed, AudioCommand, LiveSystemState, MediaAudioService};
-use crate::shared::{AppAction, SharedNetState, SharedTimer};
+use crate::shared::{AppAction, PowerPlan, SharedNetState, SharedTimer};
 use crate::shell::{
     anchor_widget_above_desktop, copy_text_to_clipboard, downloads_dir_path, get_all_monitor_rects,
     get_dpi_scale, get_monitor_rect_for_point, get_system_uptime_secs, launch_path,
@@ -76,6 +80,7 @@ pub struct WidgetManager {
     last_media_duration: f64,
     cpu_hist: Vec<f32>,
     ram_hist: Vec<f32>,
+    ping_hist: Vec<f32>,
     disk_used_gb: f32,
     disk_total_gb: f32,
     drives: Vec<DriveUsage>,
@@ -86,6 +91,7 @@ pub struct WidgetManager {
     last_minute: u16,
     last_second: u16,
     last_timer_sec: u64,
+    active_power_plan: PowerPlan,
 }
 
 impl WidgetManager {
@@ -107,6 +113,7 @@ impl WidgetManager {
             last_media_duration: 0.0,
             cpu_hist: vec![10.0; 14],
             ram_hist: vec![42.0; 14],
+            ping_hist: vec![22.0; 14],
             disk_used_gb: 0.0,
             disk_total_gb: 1.0,
             drives: Vec::new(),
@@ -117,6 +124,14 @@ impl WidgetManager {
             last_minute: 99,
             last_second: 99,
             last_timer_sec: u64::MAX,
+            active_power_plan: PowerPlan::Balanced,
+        }
+    }
+
+    pub fn set_active_power_plan(&mut self, plan: PowerPlan) {
+        if self.active_power_plan != plan {
+            self.active_power_plan = plan;
+            self.mark_dirty(WidgetKind::BatteryPower);
         }
     }
 
@@ -361,15 +376,19 @@ impl WidgetManager {
                 self.mark_dirty(WidgetKind::NowPlaying);
             }
         }
-        let tsec = timer.remaining_secs.ceil() as u64;
+        let tsec = ((timer.remaining_secs.ceil() as u64) << 24)
+            ^ (((timer.sw_elapsed_secs * 10.0).floor() as u64) << 2)
+            ^ if timer.stopwatch_mode { 2 } else { 0 }
+            ^ if timer.sw_running || timer.running { 1 } else { 0 };
         if tsec != self.last_timer_sec {
             self.last_timer_sec = tsec;
             self.mark_dirty(WidgetKind::Timer);
         }
 
-        // SystemMonitor & BatteryPower live telemetry updates (ONLY while enabled!)
+        // SystemMonitor, BatteryPower & GamingHub live telemetry updates (ONLY while enabled!)
         let want_sys = self.widgets.contains_key(&WidgetKind::SystemMonitor)
-            || self.widgets.contains_key(&WidgetKind::BatteryPower);
+            || self.widgets.contains_key(&WidgetKind::BatteryPower)
+            || self.widgets.contains_key(&WidgetKind::GamingHub);
         if want_sys {
             if now.duration_since(self.last_sys_poll) >= Duration::from_millis(1200) {
                 self.last_sys_poll = now;
@@ -380,6 +399,12 @@ impl WidgetManager {
                 self.ram_hist.push((live.telemetry.sys_ram_pct as f32).clamp(1.0, 100.0));
                 if self.ram_hist.len() > 24 {
                     self.ram_hist.remove(0);
+                }
+                if let Some(ms) = live.telemetry.net_ping_ms {
+                    self.ping_hist.push((ms as f32).clamp(1.0, 250.0));
+                    if self.ping_hist.len() > 24 {
+                        self.ping_hist.remove(0);
+                    }
                 }
                 self.mark_dirty(WidgetKind::SystemMonitor);
                 self.mark_dirty(WidgetKind::BatteryPower);
@@ -482,11 +507,13 @@ impl WidgetManager {
         let media_acc = self.media_accent;
         let cpu_hist = self.cpu_hist.clone();
         let ram_hist = self.ram_hist.clone();
+        let ping_hist = self.ping_hist.clone();
         let disk_used = self.disk_used_gb;
         let disk_total = self.disk_total_gb;
         let drives = self.drives.clone();
         let cal_offset = self.calendar_month_offset;
         let cal_selected = self.calendar_selected_day;
+        let power_plan = self.active_power_plan;
 
         for sw in self.widgets.values_mut() {
             if !sw.dirty {
@@ -525,10 +552,10 @@ impl WidgetManager {
                 ),
                 WidgetKind::QuickLaunch => render_ios_quick_launch(gfx, &d2d, card, sw.size_variant, cfg, sw.hover_local),
                 WidgetKind::BatteryPower => render_ios_battery_power(
-                    gfx, &d2d, card, sw.size_variant, cfg, live, disk_used, disk_total, &drives,
+                    gfx, &d2d, card, sw.size_variant, cfg, live, disk_used, disk_total, &drives, power_plan, sw.hover_local,
                 ),
                 WidgetKind::GamingHub => render_ios_gaming_hub(
-                    gfx, &d2d, card, sw.size_variant, cfg, live, &cpu_hist, &ram_hist,
+                    gfx, &d2d, card, sw.size_variant, cfg, live, &cpu_hist, &ram_hist, &ping_hist,
                 ),
             }
 
@@ -723,7 +750,30 @@ impl WidgetManager {
                     match kind {
                         WidgetKind::Weather => actions.push(AppAction::RefreshNetData),
                         WidgetKind::Calendar => {
-                            if sz_var == WidgetSize::Large {
+                            let pending_indices: Vec<usize> = cfg
+                                .reminders
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, r)| !r.done)
+                                .map(|(idx, _)| idx)
+                                .collect();
+                            let mut checked_idx: Option<usize> = None;
+
+                            if sz_var == WidgetSize::Small {
+                                if ly >= SHADOW_PAD + 92.0 {
+                                    let row = ((ly - (SHADOW_PAD + 92.0)) / 34.0) as usize;
+                                    if row < 2 {
+                                        checked_idx = pending_indices.get(row).copied();
+                                    }
+                                }
+                            } else if sz_var == WidgetSize::Medium {
+                                if lx >= SHADOW_PAD + 152.0 && ly >= SHADOW_PAD + 36.0 {
+                                    let row = ((ly - (SHADOW_PAD + 36.0)) / 31.0) as usize;
+                                    if row < 4 {
+                                        checked_idx = pending_indices.get(row).copied();
+                                    }
+                                }
+                            } else if sz_var == WidgetSize::Large {
                                 let card_r = w_dip - SHADOW_PAD;
                                 let lt = unsafe { GetLocalTime() };
                                 let total_m = (lt.wYear as i32) * 12 + (lt.wMonth as i32 - 1) + self.calendar_month_offset;
@@ -763,6 +813,24 @@ impl WidgetManager {
                                             self.mark_dirty(WidgetKind::Calendar);
                                         }
                                     }
+                                } else if ly >= SHADOW_PAD + 254.0 {
+                                    let row = ((ly - (SHADOW_PAD + 254.0)) / 33.0) as usize;
+                                    if row < 3 {
+                                        checked_idx = pending_indices.get(row).copied();
+                                    }
+                                }
+                            }
+
+                            if let Some(ri) = checked_idx {
+                                if let Some(rem) = cfg.reminders.get_mut(ri) {
+                                    rem.done = true;
+                                    cfg.save();
+                                    self.mark_dirty(WidgetKind::Calendar);
+                                    self.mark_dirty(WidgetKind::Reminders);
+                                    actions.push(AppAction::ShowIslandToast(
+                                        tr(cfg.language, "Recordatorio completado", "Reminder completed").into(),
+                                        [48, 209, 88],
+                                    ));
                                 }
                             }
                         }
@@ -812,12 +880,29 @@ impl WidgetManager {
                             }
                         }
                         WidgetKind::Reminders => {
+                            // Header 1-click "Limpiar (N)" pill when completed items exist in Medium/Large
+                            let done_cnt = cfg.reminders.iter().filter(|r| r.done).count();
+                            let clear_hit = sz_var != WidgetSize::Small
+                                && done_cnt > 0
+                                && lx >= w_dip - SHADOW_PAD - 134.0
+                                && lx <= w_dip - SHADOW_PAD - 52.0
+                                && ly >= SHADOW_PAD + 12.0
+                                && ly <= SHADOW_PAD + 36.0;
                             // Floating iOS "+" add button at bottom-right corner
                             let fab_cx = w_dip - SHADOW_PAD - 24.0;
                             let fab_cy = h_dip - SHADOW_PAD - 24.0;
                             let dx = lx - fab_cx;
                             let dy = ly - fab_cy;
-                            if dx * dx + dy * dy <= 16.0 * 16.0 {
+                            if clear_hit {
+                                cfg.reminders.retain(|r| !r.done);
+                                cfg.save();
+                                self.mark_dirty(WidgetKind::Reminders);
+                                self.mark_dirty(WidgetKind::Calendar);
+                                actions.push(AppAction::ShowIslandToast(
+                                    tr(cfg.language, "Completados limpiados", "Cleared completed").into(),
+                                    [48, 209, 88],
+                                ));
+                            } else if dx * dx + dy * dy <= 16.0 * 16.0 {
                                 self.adding_reminder = !self.adding_reminder;
                                 self.reminder_draft.clear();
                                 if self.adding_reminder {
@@ -851,48 +936,91 @@ impl WidgetManager {
                         WidgetKind::Timer => {
                             let card_r = w_dip - SHADOW_PAD;
                             let card_b = h_dip - SHADOW_PAD;
-                            match sz_var {
-                                WidgetSize::Small => {
-                                    if ly > card_b - 48.0 && lx > w_dip * 0.54 {
-                                        timer.reset();
-                                    } else {
-                                        timer.toggle_pause();
+                            if timer.stopwatch_mode {
+                                match sz_var {
+                                    WidgetSize::Small => {
+                                        if ly > card_b - 48.0 && lx > w_dip * 0.54 {
+                                            if timer.sw_running { timer.sw_record_lap(); } else { timer.sw_reset(); }
+                                        } else {
+                                            timer.sw_toggle();
+                                        }
+                                    }
+                                    WidgetSize::Medium => {
+                                        let right_x = SHADOW_PAD + 172.0;
+                                        if lx >= right_x && ly < SHADOW_PAD + 84.0 {
+                                            if lx < right_x + 112.0 {
+                                                timer.sw_toggle();
+                                            } else if timer.sw_running {
+                                                timer.sw_record_lap();
+                                            } else {
+                                                timer.sw_reset();
+                                            }
+                                        } else if lx >= right_x && ly >= SHADOW_PAD + 84.0 {
+                                            timer.stopwatch_mode = false;
+                                        } else {
+                                            timer.sw_toggle();
+                                        }
+                                    }
+                                    WidgetSize::Large => {
+                                        if ly >= card_b - 48.0 {
+                                            timer.stopwatch_mode = false;
+                                        } else if ly >= card_b - 96.0 {
+                                            if lx < w_dip * 0.55 {
+                                                timer.sw_toggle();
+                                            } else if timer.sw_running {
+                                                timer.sw_record_lap();
+                                            } else {
+                                                timer.sw_reset();
+                                            }
+                                        } else {
+                                            timer.sw_toggle();
+                                        }
                                     }
                                 }
-                                WidgetSize::Medium => {
-                                    let right_x = SHADOW_PAD + 172.0;
-                                    if lx >= right_x {
-                                        if ly < SHADOW_PAD + 84.0 {
-                                            if lx < right_x + 112.0 {
+                            } else {
+                                match sz_var {
+                                    WidgetSize::Small => {
+                                        if ly > card_b - 48.0 && lx > w_dip * 0.54 {
+                                            timer.reset();
+                                        } else {
+                                            timer.toggle_pause();
+                                        }
+                                    }
+                                    WidgetSize::Medium => {
+                                        let right_x = SHADOW_PAD + 172.0;
+                                        if lx >= right_x {
+                                            if ly < SHADOW_PAD + 84.0 {
+                                                if lx < right_x + 112.0 {
+                                                    timer.toggle_pause();
+                                                } else {
+                                                    timer.reset();
+                                                }
+                                            } else {
+                                                // 2x2 quick presets (5, 10, 25, 45)
+                                                let col = if lx < right_x + (card_r - right_x) * 0.5 { 0 } else { 1 };
+                                                let row = if ly < SHADOW_PAD + 124.0 { 0 } else { 1 };
+                                                let mins = [5u64, 10, 25, 45][row * 2 + col];
+                                                timer.start_minutes(mins);
+                                            }
+                                        } else {
+                                            timer.toggle_pause();
+                                        }
+                                    }
+                                    WidgetSize::Large => {
+                                        if ly >= card_b - 48.0 {
+                                            // 4 bottom preset pills
+                                            let rel = ((lx - SHADOW_PAD - 16.0) / ((card_r - SHADOW_PAD - 32.0) / 4.0)) as usize;
+                                            let mins = [5u64, 10, 25, 45][rel.min(3)];
+                                            timer.start_minutes(mins);
+                                        } else if ly >= card_b - 96.0 {
+                                            if lx < w_dip * 0.55 {
                                                 timer.toggle_pause();
                                             } else {
                                                 timer.reset();
                                             }
                                         } else {
-                                            // 2x2 quick presets (5, 10, 25, 45)
-                                            let col = if lx < right_x + (card_r - right_x) * 0.5 { 0 } else { 1 };
-                                            let row = if ly < SHADOW_PAD + 124.0 { 0 } else { 1 };
-                                            let mins = [5u64, 10, 25, 45][row * 2 + col];
-                                            timer.start_minutes(mins);
-                                        }
-                                    } else {
-                                        timer.toggle_pause();
-                                    }
-                                }
-                                WidgetSize::Large => {
-                                    if ly >= card_b - 48.0 {
-                                        // 4 bottom preset pills
-                                        let rel = ((lx - SHADOW_PAD - 16.0) / ((card_r - SHADOW_PAD - 32.0) / 4.0)) as usize;
-                                        let mins = [5u64, 10, 25, 45][rel.min(3)];
-                                        timer.start_minutes(mins);
-                                    } else if ly >= card_b - 96.0 {
-                                        if lx < w_dip * 0.55 {
                                             timer.toggle_pause();
-                                        } else {
-                                            timer.reset();
                                         }
-                                    } else {
-                                        timer.toggle_pause();
                                     }
                                 }
                             }
@@ -970,28 +1098,75 @@ impl WidgetManager {
                             }
                             self.mark_dirty(WidgetKind::NowPlaying);
                         }
+                        WidgetKind::SystemMonitor => {
+                            launch_path("taskmgr.exe", "");
+                        }
                         WidgetKind::BatteryPower => {
-                            // Clicking a drive row in Large BatteryPower opens that drive in Explorer!
-                            if sz_var == WidgetSize::Large {
-                                let list_top = SHADOW_PAD + 148.0 + 34.0;
-                                if ly >= list_top {
-                                    let idx = ((ly - list_top) / 40.0) as usize;
-                                    let drv_letter = if self.drives.is_empty() && idx == 0 {
-                                        Some("C:".to_string())
-                                    } else {
-                                        self.drives.get(idx).map(|d| d.letter.clone())
+                            let card_l = SHADOW_PAD;
+                            let card_r = w_dip - SHADOW_PAD;
+                            let card_b = h_dip - SHADOW_PAD;
+                            if sz_var == WidgetSize::Medium && ly >= card_b - 34.0 {
+                                let next = self.active_power_plan.next();
+                                self.active_power_plan = next;
+                                self.mark_dirty(WidgetKind::BatteryPower);
+                                actions.push(AppAction::SetPowerPlan(next));
+                            } else if sz_var == WidgetSize::Large {
+                                // Bottom 3-segment Windows Power Plan Switcher (Ahorro | Equilibrado | Alto Rend.)
+                                if ly >= card_b - 44.0 {
+                                    let inner_w = (card_r - card_l - 32.0).max(60.0);
+                                    let rel = ((lx - (card_l + 16.0)) / inner_w).clamp(0.0, 0.999);
+                                    let picked = match (rel * 3.0) as usize {
+                                        0 => PowerPlan::PowerSaver,
+                                        1 => PowerPlan::Balanced,
+                                        _ => PowerPlan::HighPerformance,
                                     };
-                                    if let Some(letter) = drv_letter {
-                                        launch_path(&format!("{}\\", letter), "");
+                                    self.active_power_plan = picked;
+                                    self.mark_dirty(WidgetKind::BatteryPower);
+                                    actions.push(AppAction::SetPowerPlan(picked));
+                                } else {
+                                    // Clicking a drive row in Large BatteryPower opens that drive in Explorer!
+                                    let list_top = SHADOW_PAD + 148.0 + 32.0;
+                                    if ly >= list_top && ly < card_b - 48.0 {
+                                        let idx = ((ly - list_top) / 36.0) as usize;
+                                        let drv_letter = if self.drives.is_empty() && idx == 0 {
+                                            Some("C:".to_string())
+                                        } else {
+                                            self.drives.get(idx).map(|d| d.letter.clone())
+                                        };
+                                        if let Some(letter) = drv_letter {
+                                            launch_path(&format!("{}\\", letter), "");
+                                        }
                                     }
                                 }
                             }
                         }
+                        WidgetKind::Notes => {
+                            let hdr_h = if sz_var == WidgetSize::Small { 36.0 } else { 40.0 };
+                            if !self.editing_notes
+                                && !cfg.note_text.trim().is_empty()
+                                && ly <= SHADOW_PAD + hdr_h
+                                && lx >= w_dip - SHADOW_PAD - 68.0
+                            {
+                                copy_text_to_clipboard(&cfg.note_text);
+                                actions.push(AppAction::ShowIslandToast(
+                                    tr(cfg.language, "Nota copiada al portapapeles", "Note copied to clipboard").into(),
+                                    [246, 192, 34],
+                                ));
+                            }
+                        }
                         WidgetKind::GamingHub => {
-                            // Clicking the bottom action bar toggles Game Mode Win-Key Lock or opens Control Center!
+                            // Clicking the bottom action bar toggles Game Mode, Night Shift, or Control Center!
                             let card_b = h_dip - SHADOW_PAD;
-                            if sz_var == WidgetSize::Large && ly >= card_b - 52.0 && lx >= w_dip * 0.5 {
-                                actions.push(AppAction::ToggleControlCenter);
+                            if sz_var == WidgetSize::Large && ly >= card_b - 52.0 {
+                                let inner_w = (w_dip - SHADOW_PAD * 2.0).max(1.0);
+                                let rel_x = ((lx - SHADOW_PAD) / inner_w).clamp(0.0, 1.0);
+                                if rel_x < 0.34 {
+                                    actions.push(AppAction::ToggleGameModeWinLock);
+                                } else if rel_x < 0.67 {
+                                    actions.push(AppAction::ToggleNightShift);
+                                } else {
+                                    actions.push(AppAction::ToggleControlCenter);
+                                }
                             } else {
                                 actions.push(AppAction::ToggleGameModeWinLock);
                             }
@@ -1134,6 +1309,7 @@ impl WidgetManager {
             items.push(GlassMenuItem::separator());
         }
         items.extend([
+            GlassMenuItem::checked(6, "Estilo: Liquid Clear (iOS 26)", cfg.widget_style == WidgetStyle::LiquidClear),
             GlassMenuItem::checked(1, "Estilo: Glass (iOS)", cfg.widget_style == WidgetStyle::Glass),
             GlassMenuItem::checked(2, tr(lang, "Estilo: Oscuro", "Style: Dark"), cfg.widget_style == WidgetStyle::Dark),
             GlassMenuItem::checked(3, tr(lang, "Estilo: Claro", "Style: Light"), cfg.widget_style == WidgetStyle::Light),
@@ -1192,6 +1368,11 @@ impl WidgetManager {
                     cfg.save();
                     self.mark_dirty(WidgetKind::Reminders);
                     self.mark_dirty(WidgetKind::Calendar);
+                }
+                6 => {
+                    cfg.widget_style = WidgetStyle::LiquidClear;
+                    cfg.save();
+                    self.mark_all_dirty();
                 }
                 1 => {
                     cfg.widget_style = WidgetStyle::Glass;
@@ -1554,14 +1735,14 @@ fn render_ios_weather(
         }
         let metrics = match cfg.language {
             Language::Es => format!(
-                "Sens. {:.0}° · ☀ {} · ☾ {} · {}%",
+                "Sens. {:.0}°  ·  ↑{} ↓{}  ·  Hum {}%",
                 cfg.display_temp(w.feels_like_c),
                 w.sunrise,
                 w.sunset,
                 w.humidity_pct
             ),
             Language::En => format!(
-                "Feels {:.0}° · ☀ {} · ☾ {} · {}%",
+                "Feels {:.0}°  ·  ↑{} ↓{}  ·  Hum {}%",
                 cfg.display_temp(w.feels_like_c),
                 w.sunrise,
                 w.sunset,
@@ -2084,14 +2265,30 @@ fn render_ios_world_clocks(
                 let left = card.left + 12.0 + i as f32 * col_w;
                 let right = left + col_w;
                 let cx = (left + right) * 0.5;
-                let cy = card.top + 58.0;
+                let cy = card.top + 56.0;
                 let hour = ((utc.wHour as i32 + city.utc_offset_hours).rem_euclid(24)) as u16;
                 let diff = city.utc_offset_hours - local_off;
                 let diff_s = if diff >= 0 { format!("+{}h", diff) } else { format!("{}h", diff) };
+                let day_delta = world_clock_day_delta(utc.wHour as i32, local_off, city.utc_offset_hours);
+                let day_s = match day_delta {
+                    -1 => tr(cfg.language, "Ayer", "Yest."),
+                    1 => tr(cfg.language, "Mañ.", "Tom."),
+                    _ => tr(cfg.language, "Hoy", "Today"),
+                };
                 let is_day = (7..20).contains(&hour);
-                draw_ios_analog_dial(gfx, d2d, cx, cy, 37.0, hour, utc.wMinute, utc.wSecond, is_day);
+                draw_ios_analog_dial(gfx, d2d, cx, cy, 36.0, hour, utc.wMinute, utc.wSecond, is_day);
+                // Crisp Day (golden) / Night (indigo) micro indicator dot beside city name
+                let dot_c = if is_day { rgba(255, 204, 0, 0.96) } else { rgba(132, 148, 255, 0.96) };
+                if let Some(db) = solid_brush(d2d, dot_c) {
+                    unsafe {
+                        d2d.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 27.0, y: cy - 27.0 }, radiusX: 3.6, radiusY: 3.6 },
+                            &db,
+                        );
+                    }
+                }
                 draw_text_center(gfx, d2d, &city.name, D2D_RECT_F { left, top: card.bottom - 52.0, right, bottom: card.bottom - 32.0 }, 12.2, weight_semibold(), primary);
-                draw_text_center(gfx, d2d, &format!("{:02}:{:02} · {}", hour, utc.wMinute, diff_s), D2D_RECT_F { left, top: card.bottom - 32.0, right, bottom: card.bottom - 12.0 }, 10.8, weight_medium(), muted);
+                draw_text_center(gfx, d2d, &format!("{:02}:{:02} · {} {}", hour, utc.wMinute, day_s, diff_s), D2D_RECT_F { left, top: card.bottom - 32.0, right, bottom: card.bottom - 12.0 }, 10.2, weight_medium(), muted);
             }
         }
         WidgetSize::Large => {
@@ -2112,12 +2309,30 @@ fn render_ios_world_clocks(
             for (i, city) in cfg.world_clocks.iter().take(3).enumerate() {
                 let left = card.left + 12.0 + i as f32 * col_w;
                 let right = left + col_w;
+                let ccx = (left + right) * 0.5;
+                let ccy = div_y + 56.0;
                 let hour = ((utc.wHour as i32 + city.utc_offset_hours).rem_euclid(24)) as u16;
                 let diff = city.utc_offset_hours - local_off;
                 let diff_s = if diff >= 0 { format!("+{}h", diff) } else { format!("{}h", diff) };
-                draw_ios_analog_dial(gfx, d2d, (left + right) * 0.5, div_y + 56.0, 36.0, hour, utc.wMinute, utc.wSecond, (7..20).contains(&hour));
+                let day_delta = world_clock_day_delta(utc.wHour as i32, local_off, city.utc_offset_hours);
+                let day_s = match day_delta {
+                    -1 => tr(cfg.language, "Ayer", "Yest."),
+                    1 => tr(cfg.language, "Mañ.", "Tom."),
+                    _ => tr(cfg.language, "Hoy", "Today"),
+                };
+                let is_day = (7..20).contains(&hour);
+                draw_ios_analog_dial(gfx, d2d, ccx, ccy, 36.0, hour, utc.wMinute, utc.wSecond, is_day);
+                let dot_c = if is_day { rgba(255, 204, 0, 0.96) } else { rgba(132, 148, 255, 0.96) };
+                if let Some(db) = solid_brush(d2d, dot_c) {
+                    unsafe {
+                        d2d.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: ccx + 27.0, y: ccy - 27.0 }, radiusX: 3.6, radiusY: 3.6 },
+                            &db,
+                        );
+                    }
+                }
                 draw_text_center(gfx, d2d, &city.name, D2D_RECT_F { left, top: card.bottom - 52.0, right, bottom: card.bottom - 32.0 }, 12.2, weight_semibold(), primary);
-                draw_text_center(gfx, d2d, &format!("{:02}:{:02} · {}", hour, utc.wMinute, diff_s), D2D_RECT_F { left, top: card.bottom - 32.0, right, bottom: card.bottom - 12.0 }, 10.8, weight_medium(), muted);
+                draw_text_center(gfx, d2d, &format!("{:02}:{:02} · {} {}", hour, utc.wMinute, day_s, diff_s), D2D_RECT_F { left, top: card.bottom - 32.0, right, bottom: card.bottom - 12.0 }, 10.2, weight_medium(), muted);
             }
         }
     }
@@ -2223,6 +2438,12 @@ fn render_ios_notes(
     draw_text_left(gfx, d2d, tr(cfg.language, "Notas", "Notes"), D2D_RECT_F { left: card.left + pad, top: card.top + 2.0, right: card.right - 76.0, bottom: card.top + hdr_h }, 13.8, weight_bold(), rgba(255, 255, 255, 0.99));
     if editing {
         draw_text_right(gfx, d2d, tr(cfg.language, "Editando", "Editing"), D2D_RECT_F { left: card.right - 84.0, top: card.top + 2.0, right: card.right - pad, bottom: card.top + hdr_h }, 10.8, weight_bold(), rgba(255, 255, 255, 0.96));
+    } else if !cfg.note_text.trim().is_empty() {
+        let cp_r = D2D_RECT_F { left: card.right - 64.0, top: card.top + (hdr_h - 20.0) * 0.5, right: card.right - 12.0, bottom: card.top + (hdr_h + 20.0) * 0.5 };
+        if let Some(cb) = solid_brush(d2d, rgba(0, 0, 0, 0.18)) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cp_r, radiusX: 8.0, radiusY: 8.0 }, &cb); }
+        }
+        draw_text_center(gfx, d2d, tr(cfg.language, "Copiar", "Copy"), cp_r, 9.6, weight_bold(), rgba(255, 255, 255, 0.95));
     }
 
     // Subtle ruled notebook lines for Medium & Large
@@ -2259,11 +2480,19 @@ fn render_ios_notes(
         if let Some(gb) = solid_brush(d2d, rgba(246, 192, 34, 0.72)) {
             unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card, radiusX: CARD_RADIUS, radiusY: CARD_RADIUS }, &gb, 1.8, None); }
         }
+    }
+    if editing || !cfg.note_text.trim().is_empty() {
+        let (words, chars) = note_word_char_stats(&cfg.note_text);
+        let stats_lbl = match cfg.language {
+            Language::Es => format!("{} pal · {} car", words, chars),
+            Language::En => format!("{}w · {}c", words, chars),
+        };
         draw_text_right(
             gfx, d2d,
-            &format!("{} chars", cfg.note_text.chars().count()),
+            &stats_lbl,
             D2D_RECT_F { left: card.left + pad, top: card.bottom - 22.0, right: card.right - pad, bottom: card.bottom - 6.0 },
-            9.8, weight_semibold(), rgba(246, 192, 34, 0.90),
+            9.6, weight_semibold(),
+            if editing { rgba(246, 192, 34, 0.92) } else { muted },
         );
     }
 }
@@ -2290,7 +2519,30 @@ fn render_ios_reminders(
     let done_cnt = cfg.reminders.iter().filter(|r| r.done).count();
     let pending_count = total.saturating_sub(done_cnt);
 
-    draw_text_left(gfx, d2d, tr(cfg.language, "Recordatorios", "Reminders"), D2D_RECT_F { left: card.left + pad, top: card.top + 13.0, right: card.right - 52.0, bottom: card.top + 37.0 }, 14.5, weight_bold(), accent);
+    draw_text_left(gfx, d2d, tr(cfg.language, "Recordatorios", "Reminders"), D2D_RECT_F { left: card.left + pad, top: card.top + 13.0, right: card.right - 138.0, bottom: card.top + 37.0 }, 14.5, weight_bold(), accent);
+    if sz != WidgetSize::Small && done_cnt > 0 {
+        let clr_r = D2D_RECT_F {
+            left: card.right - 132.0,
+            top: card.top + 15.0,
+            right: card.right - 52.0,
+            bottom: card.top + 35.0,
+        };
+        let clr_hov = hover_local
+            .map(|(hx, hy)| hx >= clr_r.left && hx <= clr_r.right && hy >= clr_r.top && hy <= clr_r.bottom)
+            .unwrap_or(false);
+        if let Some(cb) = solid_brush(d2d, rgba(48, 209, 88, if clr_hov { 0.34 } else { 0.18 })) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: clr_r, radiusX: 8.5, radiusY: 8.5 }, &cb); }
+        }
+        draw_text_center(
+            gfx,
+            d2d,
+            &format!("{} ({})", tr(cfg.language, "Limpiar", "Clear"), done_cnt),
+            clr_r,
+            9.6,
+            weight_semibold(),
+            rgba(164, 248, 188, 0.98),
+        );
+    }
     draw_text_right(gfx, d2d, &format!("{}", pending_count), D2D_RECT_F { left: card.right - 54.0, top: card.top + 10.0, right: card.right - pad, bottom: card.top + 38.0 }, 21.0, weight_bold(), primary);
 
     if sz == WidgetSize::Large && total > 0 {
@@ -2426,7 +2678,7 @@ fn render_ios_reminders(
     }
 }
 
-/// 7. iPhone Timer Widget (S: Ring + Start/Reset | M: Ring + Controls + 4 Presets | L: Big Pomodoro Studio!)
+/// 7. iPhone Timer & Stopwatch Widget (1:1 synced with Dynamic Island!)
 fn render_ios_timer(
     gfx: &mut GfxContext,
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
@@ -2436,68 +2688,91 @@ fn render_ios_timer(
     timer: &SharedTimer,
 ) {
     draw_glass_card(d2d, card, CARD_RADIUS, cfg.widget_style, false);
-    let orange = rgba(255, 159, 10, 1.0);
-    let track = rgba(255, 159, 10, 0.22);
-    let label = if timer.is_active() {
+    let sw_mode = timer.stopwatch_mode;
+    let accent = if sw_mode { rgba(56, 189, 248, 1.0) } else { rgba(255, 159, 10, 1.0) };
+    let track = if sw_mode { rgba(56, 189, 248, 0.22) } else { rgba(255, 159, 10, 0.22) };
+    let (gr, gg, gb) = if sw_mode { (56, 189, 248) } else { (255, 152, 24) };
+    let is_running = if sw_mode { timer.sw_running } else { timer.running };
+    let label = if sw_mode {
+        timer.formatted_stopwatch()
+    } else if timer.is_active() {
         timer.formatted_mm_ss()
     } else {
         format!("{:02}:00", timer.total_secs / 60)
     };
-    let prog = if timer.is_active() { timer.progress() } else { 1.0 };
-    let play_lbl = if timer.running { tr(cfg.language, "Pausar", "Pause") } else { tr(cfg.language, "Iniciar", "Start") };
+    let prog = if sw_mode {
+        if timer.sw_is_active() { ((timer.sw_elapsed_secs % 60.0) / 60.0).max(0.02) as f32 } else { 1.0 }
+    } else if timer.is_active() {
+        timer.progress()
+    } else {
+        1.0
+    };
+    let play_lbl = if is_running { tr(cfg.language, "Pausar", "Pause") } else { tr(cfg.language, "Iniciar", "Start") };
+    let sec_lbl_short = if sw_mode && timer.sw_running { "V" } else { "↺" };
+    let sec_lbl_long = if sw_mode && timer.sw_running {
+        tr(cfg.language, "Vuelta", "Lap")
+    } else {
+        tr(cfg.language, "Reiniciar", "Reset")
+    };
 
     match sz {
         WidgetSize::Small => {
             let cx = (card.left + card.right) * 0.5;
             let cy = card.top + 66.0;
-            if timer.running {
-                draw_soft_glow_ellipse(d2d, cx, cy, 52.0, 52.0, 255, 152, 24, 0.22);
+            if is_running {
+                draw_soft_glow_ellipse(d2d, cx, cy, 52.0, 52.0, gr, gg, gb, 0.22);
             }
-            draw_progress_ring(gfx, d2d, cx, cy, 44.0, 5.5, prog, track, orange);
-            draw_text_center(gfx, d2d, &label, D2D_RECT_F { left: card.left + 14.0, top: cy - 16.0, right: card.right - 14.0, bottom: cy + 16.0 }, 23.0, weight_bold(), orange);
+            draw_progress_ring(gfx, d2d, cx, cy, 44.0, 5.5, prog, track, accent);
+            draw_text_center(gfx, d2d, &label, D2D_RECT_F { left: card.left + 12.0, top: cy - 16.0, right: card.right - 12.0, bottom: cy + 16.0 }, if sw_mode { 19.5 } else { 23.0 }, weight_bold(), accent);
 
             let by = card.bottom - 40.0;
             let play_r = D2D_RECT_F { left: card.left + 16.0, top: by, right: cx + 8.0, bottom: by + 26.0 };
             let reset_r = D2D_RECT_F { left: cx + 14.0, top: by, right: card.right - 16.0, bottom: by + 26.0 };
-            draw_mini_pill(gfx, d2d, play_r, play_lbl, orange, rgba(12, 12, 14, 0.98), 11.2);
-            draw_mini_pill(gfx, d2d, reset_r, "↺", rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.92), 13.5);
+            draw_mini_pill(gfx, d2d, play_r, play_lbl, accent, rgba(12, 12, 14, 0.98), 11.2);
+            draw_mini_pill(gfx, d2d, reset_r, sec_lbl_short, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.92), 13.0);
         }
         WidgetSize::Medium => {
             let cx = card.left + 84.0;
             let cy = (card.top + card.bottom) * 0.5;
-            if timer.running {
-                draw_soft_glow_ellipse(d2d, cx, cy, 66.0, 66.0, 255, 152, 24, 0.22);
+            if is_running {
+                draw_soft_glow_ellipse(d2d, cx, cy, 66.0, 66.0, gr, gg, gb, 0.22);
             }
-            draw_progress_ring(gfx, d2d, cx, cy, 56.0, 6.5, prog, track, orange);
-            draw_text_center(gfx, d2d, &label, D2D_RECT_F { left: cx - 48.0, top: cy - 18.0, right: cx + 48.0, bottom: cy + 18.0 }, 26.0, weight_bold(), orange);
+            draw_progress_ring(gfx, d2d, cx, cy, 56.0, 6.5, prog, track, accent);
+            draw_text_center(gfx, d2d, &label, D2D_RECT_F { left: cx - 50.0, top: cy - 18.0, right: cx + 50.0, bottom: cy + 18.0 }, if sw_mode { 21.5 } else { 26.0 }, weight_bold(), accent);
 
             let rx = card.left + 172.0;
             let rw = card.right - rx - 16.0;
-            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: rx, top: card.top + 24.0, right: rx + 108.0, bottom: card.top + 58.0 }, play_lbl, orange, rgba(12, 12, 14, 0.98), 13.0);
-            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: rx + 116.0, top: card.top + 24.0, right: card.right - 16.0, bottom: card.top + 58.0 }, "↺", rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.92), 15.0);
+            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: rx, top: card.top + 24.0, right: rx + 108.0, bottom: card.top + 58.0 }, play_lbl, accent, rgba(12, 12, 14, 0.98), 13.0);
+            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: rx + 116.0, top: card.top + 24.0, right: card.right - 16.0, bottom: card.top + 58.0 }, sec_lbl_short, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.92), 14.5);
 
-            let presets = [5u64, 10, 25, 45];
-            let pw = (rw - 8.0) * 0.5;
-            for (i, &m) in presets.iter().enumerate() {
-                let col = (i % 2) as f32;
-                let row = (i / 2) as f32;
-                let pr = D2D_RECT_F {
-                    left: rx + col * (pw + 8.0),
-                    top: card.top + 78.0 + row * 40.0,
-                    right: rx + col * (pw + 8.0) + pw,
-                    bottom: card.top + 110.0 + row * 40.0,
-                };
-                draw_mini_pill(gfx, d2d, pr, &format!("{} min", m), rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.90), 11.8);
+            if sw_mode {
+                let latest = timer.sw_laps.first().map(|&v| format!("V{} · {}", timer.sw_laps.len(), SharedTimer::format_stopwatch_secs(v))).unwrap_or_else(|| tr(cfg.language, "Sin vueltas aún", "No laps yet").to_string());
+                draw_mini_pill(gfx, d2d, D2D_RECT_F { left: rx, top: card.top + 78.0, right: card.right - 16.0, bottom: card.top + 110.0 }, &latest, rgba(56, 189, 248, 0.15), rgba(190, 238, 255, 0.96), 11.4);
+                draw_mini_pill(gfx, d2d, D2D_RECT_F { left: rx, top: card.top + 118.0, right: card.right - 16.0, bottom: card.top + 150.0 }, tr(cfg.language, "← Modo Temporizador", "← Countdown Mode"), rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.80), 11.0);
+            } else {
+                let presets = [5u64, 10, 25, 45];
+                let pw = (rw - 8.0) * 0.5;
+                for (i, &m) in presets.iter().enumerate() {
+                    let col = (i % 2) as f32;
+                    let row = (i / 2) as f32;
+                    let pr = D2D_RECT_F {
+                        left: rx + col * (pw + 8.0),
+                        top: card.top + 78.0 + row * 40.0,
+                        right: rx + col * (pw + 8.0) + pw,
+                        bottom: card.top + 110.0 + row * 40.0,
+                    };
+                    draw_mini_pill(gfx, d2d, pr, &format!("{} min", m), rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.90), 11.8);
+                }
             }
         }
         WidgetSize::Large => {
             let cx = (card.left + card.right) * 0.5;
             let cy = card.top + 130.0;
-            if timer.running {
-                draw_soft_glow_ellipse(d2d, cx, cy, 104.0, 104.0, 255, 152, 24, 0.24);
+            if is_running {
+                draw_soft_glow_ellipse(d2d, cx, cy, 104.0, 104.0, gr, gg, gb, 0.24);
             }
-            // Subtle 12-tick Apple Watch studio dial around Timer ring
-            if let Some(tb) = solid_brush(d2d, rgba(255, 159, 10, 0.28)) {
+            // Subtle 12-tick Apple Watch studio dial around ring
+            if let Some(tb) = solid_brush(d2d, rgba(gr, gg, gb, 0.28)) {
                 for h in 0..12 {
                     let ang = (h as f32 / 12.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
                     unsafe {
@@ -2511,47 +2786,60 @@ fn render_ios_timer(
                     }
                 }
             }
-            draw_progress_ring(gfx, d2d, cx, cy, 88.0, 8.5, prog, track, orange);
-            draw_text_center(gfx, d2d, &label, D2D_RECT_F { left: card.left + 20.0, top: cy - 26.0, right: card.right - 20.0, bottom: cy + 26.0 }, 42.0, weight_bold(), orange);
+            draw_progress_ring(gfx, d2d, cx, cy, 88.0, 8.5, prog, track, accent);
+            draw_text_center(gfx, d2d, &label, D2D_RECT_F { left: card.left + 20.0, top: cy - 26.0, right: card.right - 20.0, bottom: cy + 26.0 }, if sw_mode { 34.0 } else { 42.0 }, weight_bold(), accent);
 
-            // Subtle Pomodoro Focus Session Streak Dots (4-cycle Apple Watch style!)
+            // Subtle Pomodoro Focus Session Streak Dots (or Stopwatch lap count pill)
             let dot_y = card.top + 236.0;
-            let done_cycle = (timer.completed_sessions % 4) as usize;
-            let full_cycles = timer.completed_sessions / 4;
-            for di in 0..4usize {
-                let dx = cx - 21.0 + di as f32 * 14.0;
-                let filled = di < done_cycle || (timer.completed_sessions > 0 && done_cycle == 0);
-                let col = if filled { orange } else { rgba(255, 159, 10, 0.24) };
-                if let Some(db) = solid_brush(d2d, col) {
-                    unsafe {
-                        d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: dx, y: dot_y }, radiusX: 3.6, radiusY: 3.6 }, &db);
+            if sw_mode {
+                let l_txt = if timer.sw_laps.is_empty() {
+                    tr(cfg.language, "CRONÓMETRO · 0.1S", "STOPWATCH · 0.1S").to_string()
+                } else {
+                    format!("{} {} · V{} {}", timer.sw_laps.len(), tr(cfg.language, "vueltas", "laps"), timer.sw_laps.len(), SharedTimer::format_stopwatch_secs(timer.sw_laps[0]))
+                };
+                draw_text_center(gfx, d2d, &l_txt, D2D_RECT_F { left: card.left + 16.0, top: dot_y - 9.0, right: card.right - 16.0, bottom: dot_y + 9.0 }, 10.6, weight_bold(), rgba(164, 232, 255, 0.90));
+            } else {
+                let done_cycle = (timer.completed_sessions % 4) as usize;
+                let full_cycles = timer.completed_sessions / 4;
+                for di in 0..4usize {
+                    let dx = cx - 21.0 + di as f32 * 14.0;
+                    let filled = di < done_cycle || (timer.completed_sessions > 0 && done_cycle == 0);
+                    let col = if filled { accent } else { rgba(255, 159, 10, 0.24) };
+                    if let Some(db) = solid_brush(d2d, col) {
+                        unsafe {
+                            d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: dx, y: dot_y }, radiusX: 3.6, radiusY: 3.6 }, &db);
+                        }
                     }
                 }
-            }
-            if timer.completed_sessions > 0 {
-                let s_lbl = if full_cycles > 0 {
-                    format!("{}×4 + {}", full_cycles, done_cycle)
-                } else {
-                    format!("{} {}", timer.completed_sessions, tr(cfg.language, "ses.", "done"))
-                };
-                draw_text_left(gfx, d2d, &s_lbl, D2D_RECT_F { left: cx + 32.0, top: dot_y - 8.0, right: card.right - 16.0, bottom: dot_y + 8.0 }, 10.2, weight_semibold(), rgba(255, 188, 92, 0.86));
+                if timer.completed_sessions > 0 {
+                    let s_lbl = if full_cycles > 0 {
+                        format!("{}×4 + {}", full_cycles, done_cycle)
+                    } else {
+                        format!("{} {}", timer.completed_sessions, tr(cfg.language, "ses.", "done"))
+                    };
+                    draw_text_left(gfx, d2d, &s_lbl, D2D_RECT_F { left: cx + 32.0, top: dot_y - 8.0, right: card.right - 16.0, bottom: dot_y + 8.0 }, 10.2, weight_semibold(), rgba(255, 188, 92, 0.86));
+                }
             }
 
             let by = card.bottom - 92.0;
-            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: card.left + 18.0, top: by, right: cx + 22.0, bottom: by + 36.0 }, play_lbl, orange, rgba(12, 12, 14, 0.98), 14.0);
-            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: cx + 32.0, top: by, right: card.right - 18.0, bottom: by + 36.0 }, tr(cfg.language, "Reiniciar", "Reset"), rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.92), 13.0);
+            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: card.left + 18.0, top: by, right: cx + 22.0, bottom: by + 36.0 }, play_lbl, accent, rgba(12, 12, 14, 0.98), 14.0);
+            draw_mini_pill(gfx, d2d, D2D_RECT_F { left: cx + 32.0, top: by, right: card.right - 18.0, bottom: by + 36.0 }, sec_lbl_long, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.92), 13.0);
 
-            let presets = [5u64, 10, 25, 45];
-            let pw = (card.right - card.left - 36.0 - 24.0) / 4.0;
             let py = card.bottom - 44.0;
-            for (i, &m) in presets.iter().enumerate() {
-                let pr = D2D_RECT_F {
-                    left: card.left + 18.0 + i as f32 * (pw + 8.0),
-                    top: py,
-                    right: card.left + 18.0 + i as f32 * (pw + 8.0) + pw,
-                    bottom: py + 30.0,
-                };
-                draw_mini_pill(gfx, d2d, pr, &format!("{} min", m), rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.90), 11.8);
+            if sw_mode {
+                draw_mini_pill(gfx, d2d, D2D_RECT_F { left: card.left + 18.0, top: py, right: card.right - 18.0, bottom: py + 30.0 }, tr(cfg.language, "← Volver a Temporizador", "← Switch to Countdown"), rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.88), 11.8);
+            } else {
+                let presets = [5u64, 10, 25, 45];
+                let pw = (card.right - card.left - 36.0 - 24.0) / 4.0;
+                for (i, &m) in presets.iter().enumerate() {
+                    let pr = D2D_RECT_F {
+                        left: card.left + 18.0 + i as f32 * (pw + 8.0),
+                        top: py,
+                        right: card.left + 18.0 + i as f32 * (pw + 8.0) + pw,
+                        bottom: py + 30.0,
+                    };
+                    draw_mini_pill(gfx, d2d, pr, &format!("{} min", m), rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.90), 11.8);
+                }
             }
         }
     }
@@ -2940,6 +3228,12 @@ fn render_ios_now_playing(
                     unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: card.top + 102.0 }, radiusX: 5.0, radiusY: 5.0 }, &kb); }
                 }
             }
+            if has_dur {
+                let pos_s = format_media_mm_ss(eff_pos.min(live.media.duration_secs));
+                let dur_s = format_media_mm_ss(live.media.duration_secs);
+                draw_text_left(gfx, d2d, &pos_s, D2D_RECT_F { left: tx, top: card.top + 107.0, right: tx + 52.0, bottom: card.top + 121.0 }, 9.2, weight_semibold(), rgba(255, 255, 255, 0.56));
+                draw_text_right(gfx, d2d, &dur_s, D2D_RECT_F { left: card.right - pad - 52.0, top: card.top + 107.0, right: card.right - pad, bottom: card.top + 121.0 }, 9.2, weight_semibold(), rgba(255, 255, 255, 0.56));
+            }
 
             // Prev | Play-Pause | Next vector transport controls
             let ctrl_cx = (tx + card.right - pad) * 0.5;
@@ -2992,6 +3286,12 @@ fn render_ios_now_playing(
                     unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: kx, y: bar_cy }, radiusX: 5.5, radiusY: 5.5 }, &kb); }
                 }
             }
+            if has_dur {
+                let pos_s = format_media_mm_ss(eff_pos.min(live.media.duration_secs));
+                let dur_s = format_media_mm_ss(live.media.duration_secs);
+                draw_text_left(gfx, d2d, &pos_s, D2D_RECT_F { left: card.left + pad, top: bar_cy + 5.0, right: card.left + pad + 56.0, bottom: bar_cy + 19.0 }, 9.6, weight_semibold(), rgba(255, 255, 255, 0.58));
+                draw_text_right(gfx, d2d, &dur_s, D2D_RECT_F { left: card.right - pad - 56.0, top: bar_cy + 5.0, right: card.right - pad, bottom: bar_cy + 19.0 }, 9.6, weight_semibold(), rgba(255, 255, 255, 0.58));
+            }
 
             let ctrl_cy = card.bottom - 36.0;
             draw_widget_skip(gfx, d2d, cx - 72.0, ctrl_cy, true, rgba(255, 255, 255, 0.92));
@@ -3006,6 +3306,13 @@ fn render_ios_now_playing(
     if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.24)) {
         unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
     }
+}
+
+fn format_media_mm_ss(secs: f64) -> String {
+    let total = secs.max(0.0).floor() as u64;
+    let m = total / 60;
+    let s = total % 60;
+    format!("{:02}:{:02}", m, s)
 }
 
 fn draw_widget_play_pause(
@@ -3094,11 +3401,11 @@ fn render_ios_quick_launch(
     let tiles = [
         ("Finder", "F", rgba(52, 152, 255, 0.96), rgba(26, 98, 226, 0.96)),
         ("Terminal", ">_", rgba(42, 46, 60, 0.98), rgba(18, 20, 28, 0.98)),
-        ("Spotlight", "⌕", rgba(98, 132, 255, 0.96), rgba(138, 72, 242, 0.96)),
-        (tr(lang, "Ajustes", "Settings"), "⚙", rgba(118, 126, 146, 0.96), rgba(62, 68, 84, 0.96)),
+        ("Spotlight", "", rgba(98, 132, 255, 0.96), rgba(138, 72, 242, 0.96)),
+        (tr(lang, "Ajustes", "Settings"), "", rgba(118, 126, 146, 0.96), rgba(62, 68, 84, 0.96)),
         (tr(lang, "Descargas", "Downloads"), "↓", rgba(64, 182, 255, 0.96), rgba(28, 120, 224, 0.96)),
         (tr(lang, "Papelera", "Trash"), "⌫", rgba(242, 92, 84, 0.96), rgba(196, 48, 56, 0.96)),
-        (tr(lang, "Captura", "Snip"), "✂", rgba(48, 209, 88, 0.96), rgba(26, 156, 66, 0.96)),
+        (tr(lang, "Captura", "Snip"), "", rgba(48, 209, 88, 0.96), rgba(26, 156, 66, 0.96)),
         (tr(lang, "Calc", "Calc"), "÷", rgba(255, 162, 32, 0.96), rgba(224, 112, 12, 0.96)),
     ];
 
@@ -3153,7 +3460,16 @@ fn render_ios_quick_launch(
         if let Some(bg) = linear_gradient_brush(d2d, D2D_POINT_2F { x: ir.left, y: ir.top }, D2D_POINT_2F { x: ir.right, y: ir.bottom }, c0, c1) {
             unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ir, radiusX: rad, radiusY: rad }, &bg); }
         }
-        draw_text_center(gfx, d2d, glyph, ir, (icon_sz * 0.44).clamp(14.0, 26.0), weight_bold(), rgba(255, 255, 255, 0.98));
+        let ic_col = rgba(255, 255, 255, 0.98);
+        let icx = (ir.left + ir.right) * 0.5;
+        let icy = (ir.top + ir.bottom) * 0.5;
+        let isz = (icon_sz * 0.52).clamp(14.0, 26.0);
+        match i {
+            2 => draw_sf_search(gfx, d2d, icx, icy, isz, ic_col),
+            3 => draw_sf_gear(gfx, d2d, icx, icy, isz, ic_col),
+            6 => draw_sf_capture(gfx, d2d, icx, icy, isz, ic_col),
+            _ => draw_text_center(gfx, d2d, glyph, ir, (icon_sz * 0.44).clamp(14.0, 26.0), weight_bold(), ic_col),
+        }
         draw_text_center(
             gfx, d2d, label,
             D2D_RECT_F { left: r.left - 2.0, top: ir.bottom + 3.0, right: r.right + 2.0, bottom: r.bottom },
@@ -3166,6 +3482,7 @@ fn render_ios_quick_launch(
 
 /// 12. iPhone Batteries & Multi-Drive Storage Widget (S: Main Power Ring | M: 4 iOS Device Rings | L: Rings + All Local Drives!)
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn render_ios_battery_power(
     gfx: &mut GfxContext,
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
@@ -3176,6 +3493,8 @@ fn render_ios_battery_power(
     disk_used: f32,
     disk_total: f32,
     drives: &[DriveUsage],
+    active_plan: PowerPlan,
+    hover_local: Option<(f32, f32)>,
 ) {
     draw_glass_card(d2d, card, CARD_RADIUS, cfg.widget_style, false);
     let (primary, muted, divider) = fg_colors(cfg.widget_style);
@@ -3196,8 +3515,22 @@ fn render_ios_battery_power(
             let cy = card.top + 68.0;
             draw_soft_glow_ellipse(d2d, cx, cy, 52.0, 52.0, 48, 209, 88, 0.20);
             draw_progress_ring(gfx, d2d, cx, cy, 42.0, 6.8, (pwr_pct / 100.0).clamp(0.02, 1.0), track, green);
-            let sym = if t.is_charging || !t.has_battery { "⚡" } else { "🔋" };
-            draw_text_center(gfx, d2d, sym, D2D_RECT_F { left: cx - 22.0, top: cy - 22.0, right: cx + 22.0, bottom: cy + 22.0 }, 24.0, weight_bold(), green);
+            // Crisp Direct2D Vector Battery Capsule / Lightning Icon (zero fallback emoji!)
+            let bw = 26.0;
+            let bh = 14.0;
+            let br = D2D_RECT_F { left: cx - bw * 0.5 - 1.5, top: cy - bh * 0.5, right: cx + bw * 0.5 - 1.5, bottom: cy + bh * 0.5 };
+            if let Some(gb) = solid_brush(d2d, green) {
+                unsafe {
+                    d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 3.6, radiusY: 3.6 }, &gb, 1.8, None);
+                    // Battery positive terminal tip
+                    let tip = D2D_RECT_F { left: br.right + 1.5, top: cy - 3.0, right: br.right + 4.0, bottom: cy + 3.0 };
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tip, radiusX: 1.2, radiusY: 1.2 }, &gb);
+                    // Fill proportional charge bar
+                    let fill_w = ((bw - 5.2) * (pwr_pct / 100.0).clamp(0.12, 1.0)).max(3.0);
+                    let fill_r = D2D_RECT_F { left: br.left + 2.6, top: br.top + 2.6, right: br.left + 2.6 + fill_w, bottom: br.bottom - 2.6 };
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fill_r, radiusX: 1.6, radiusY: 1.6 }, &gb);
+                }
+            }
             let lbl = if t.has_battery {
                 format!("{}%", t.battery_pct)
             } else {
@@ -3223,24 +3556,41 @@ fn render_ios_battery_power(
                 draw_text_center(gfx, d2d, lbl, D2D_RECT_F { left: cx - col_w * 0.5, top: ring_y + 38.0, right: cx + col_w * 0.5, bottom: ring_y + 56.0 }, 11.5, weight_semibold(), muted);
             }
 
-            if sz == WidgetSize::Large {
+            if sz == WidgetSize::Medium {
+                // Compact interactive Power Mode pill at bottom center of Medium BatteryPower widget
+                let [pr, pg, pb] = active_plan.accent_rgb();
+                let pill_r = D2D_RECT_F {
+                    left: card.left + 72.0,
+                    top: card.bottom - 30.0,
+                    right: card.right - 72.0,
+                    bottom: card.bottom - 9.0,
+                };
+                let pill_hov = hover_local
+                    .map(|(hx, hy)| hx >= pill_r.left && hx <= pill_r.right && hy >= pill_r.top && hy <= pill_r.bottom)
+                    .unwrap_or(false);
+                if let Some(bg) = solid_brush(d2d, rgba(pr, pg, pb, if pill_hov { 0.34 } else { 0.20 })) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill_r, radiusX: 9.5, radiusY: 9.5 }, &bg); }
+                }
+                let lbl = format!("{} · {}", tr(cfg.language, "Plan", "Power"), active_plan.short_label(cfg.language));
+                draw_text_center(gfx, d2d, &lbl, pill_r, 10.2, weight_semibold(), primary);
+            } else if sz == WidgetSize::Large {
                 let div_y = card.top + 148.0;
                 if let Some(dv) = solid_brush(d2d, divider) {
                     unsafe { d2d.DrawLine(D2D_POINT_2F { x: card.left + pad, y: div_y }, D2D_POINT_2F { x: card.right - pad, y: div_y }, &dv, 0.8, None); }
                 }
-                draw_text_left(gfx, d2d, tr(cfg.language, "UNIDADES DE ALMACENAMIENTO", "STORAGE DRIVES"), D2D_RECT_F { left: card.left + pad, top: div_y + 10.0, right: card.right - pad, bottom: div_y + 28.0 }, 10.2, weight_bold(), muted);
-                let mut dy = div_y + 34.0;
+                draw_text_left(gfx, d2d, tr(cfg.language, "UNIDADES DE ALMACENAMIENTO", "STORAGE DRIVES"), D2D_RECT_F { left: card.left + pad, top: div_y + 10.0, right: card.right - pad, bottom: div_y + 26.0 }, 10.0, weight_bold(), muted);
+                let mut dy = div_y + 32.0;
                 let list: Vec<DriveUsage> = if drives.is_empty() {
                     vec![DriveUsage { letter: "C:".into(), used_gb: disk_used, total_gb: disk_total }]
                 } else {
-                    drives.iter().take(4).cloned().collect()
+                    drives.iter().take(3).cloned().collect()
                 };
                 for drv in &list {
                     let frac = if drv.total_gb > 0.1 { (drv.used_gb / drv.total_gb).clamp(0.02, 1.0) } else { 0.4 };
                     let free_gb = (drv.total_gb - drv.used_gb).max(0.0);
-                    draw_text_left(gfx, d2d, &format!("Disco {}", drv.letter), D2D_RECT_F { left: card.left + pad, top: dy, right: card.left + 120.0, bottom: dy + 18.0 }, 12.2, weight_semibold(), primary);
-                    draw_text_right(gfx, d2d, &format!("{:.0} GB {} / {:.0} GB", free_gb, tr(cfg.language, "libres", "free"), drv.total_gb), D2D_RECT_F { left: card.left + 110.0, top: dy, right: card.right - pad, bottom: dy + 18.0 }, 11.0, weight_medium(), muted);
-                    let bar = D2D_RECT_F { left: card.left + pad, top: dy + 22.0, right: card.right - pad, bottom: dy + 29.0 };
+                    draw_text_left(gfx, d2d, &format!("Disco {}", drv.letter), D2D_RECT_F { left: card.left + pad, top: dy, right: card.left + 120.0, bottom: dy + 17.0 }, 11.8, weight_semibold(), primary);
+                    draw_text_right(gfx, d2d, &format!("{:.0} GB {} / {:.0} GB", free_gb, tr(cfg.language, "libres", "free"), drv.total_gb), D2D_RECT_F { left: card.left + 110.0, top: dy, right: card.right - pad, bottom: dy + 17.0 }, 10.6, weight_medium(), muted);
+                    let bar = D2D_RECT_F { left: card.left + pad, top: dy + 20.0, right: card.right - pad, bottom: dy + 27.0 };
                     if let Some(tb) = solid_brush(d2d, track) {
                         unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: 3.5, radiusY: 3.5 }, &tb); }
                     }
@@ -3248,7 +3598,49 @@ fn render_ios_battery_power(
                     if let Some(gb) = linear_gradient_brush(d2d, D2D_POINT_2F { x: bar.left, y: bar.top }, D2D_POINT_2F { x: bar.right, y: bar.top }, bar_c, violet) {
                         unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { right: bar.left + (bar.right - bar.left) * frac, ..bar }, radiusX: 3.5, radiusY: 3.5 }, &gb); }
                     }
-                    dy += 40.0;
+                    dy += 36.0;
+                }
+
+                // Bottom 3-Segment Native Windows Power Plan Switcher (Ahorro | Equilibrado | Alto Rend.)
+                let bar_y = card.bottom - 40.0;
+                let seg_gap = 6.0;
+                let seg_w = (card.right - card.left - pad * 2.0 - seg_gap * 2.0) / 3.0;
+                for (i, plan) in [PowerPlan::PowerSaver, PowerPlan::Balanced, PowerPlan::HighPerformance].iter().enumerate() {
+                    let sr = D2D_RECT_F {
+                        left: card.left + pad + i as f32 * (seg_w + seg_gap),
+                        top: bar_y,
+                        right: card.left + pad + i as f32 * (seg_w + seg_gap) + seg_w,
+                        bottom: bar_y + 26.0,
+                    };
+                    let is_act = *plan == active_plan;
+                    let is_hov = hover_local
+                        .map(|(hx, hy)| hx >= sr.left && hx <= sr.right && hy >= sr.top && hy <= sr.bottom)
+                        .unwrap_or(false);
+                    let [pr, pg, pb] = plan.accent_rgb();
+                    let bg_col = if is_act {
+                        rgba(pr, pg, pb, if is_hov { 0.42 } else { 0.30 })
+                    } else if is_hov {
+                        rgba(255, 255, 255, 0.14)
+                    } else {
+                        rgba(255, 255, 255, 0.06)
+                    };
+                    if let Some(bg) = solid_brush(d2d, bg_col) {
+                        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 9.0, radiusY: 9.0 }, &bg); }
+                    }
+                    if is_act {
+                        if let Some(bd) = solid_brush(d2d, rgba(pr, pg, pb, 0.85)) {
+                            unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 9.0, radiusY: 9.0 }, &bd, 1.0, None); }
+                        }
+                    }
+                    draw_text_center(
+                        gfx,
+                        d2d,
+                        plan.short_label(cfg.language),
+                        sr,
+                        10.2,
+                        if is_act { weight_bold() } else { weight_semibold() },
+                        if is_act { primary } else { muted },
+                    );
                 }
             }
         }
@@ -3265,7 +3657,8 @@ fn render_ios_gaming_hub(
     cfg: &AppConfig,
     live: &LiveSystemState,
     cpu_hist: &[f32],
-    ram_hist: &[f32],
+    _ram_hist: &[f32],
+    ping_hist: &[f32],
 ) {
     draw_glass_card(d2d, card, CARD_RADIUS, cfg.widget_style, false);
     let (primary, muted, divider) = fg_colors(cfg.widget_style);
@@ -3307,41 +3700,61 @@ fn render_ios_gaming_hub(
             let pill = D2D_RECT_F { left: card.left + pad, top: card.bottom - 42.0, right: card.right - pad, bottom: card.bottom - 14.0 };
             let pbg = if game_on { rgba(48, 209, 88, 0.90) } else { rgba(255, 255, 255, 0.11) };
             let pfg = if game_on { rgba(12, 14, 20, 0.96) } else { primary };
+            if let Some(b) = solid_brush(d2d, pbg) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill, radiusX: 12.0, radiusY: 12.0 }, &b); }
+            }
+            draw_sf_gamepad(gfx, d2d, pill.left + 20.0, (pill.top + pill.bottom) * 0.5, 13.5, pfg);
             let plbl = if game_on {
-                tr(cfg.language, "🎮 Win Lock ON", "🎮 Win Lock ON")
+                "Win Lock ON"
             } else {
-                tr(cfg.language, "🎮 Modo Juego", "🎮 Game Mode")
+                tr(cfg.language, "Modo Juego", "Game Mode")
             };
-            draw_mini_pill(gfx, d2d, pill, plbl, pbg, pfg, 10.8);
+            draw_text_left(
+                gfx, d2d, plbl,
+                D2D_RECT_F { left: pill.left + 34.0, top: pill.top, right: pill.right - 6.0, bottom: pill.bottom },
+                10.6, weight_bold(), pfg,
+            );
         }
         WidgetSize::Medium => {
-            // Left Hero Ping + Game Mode Pill | Right CPU & RAM Rings + Live Net Speed
             draw_text_left(
                 gfx, d2d, "GAMING HUB · iOS 26",
                 D2D_RECT_F { left: card.left + pad, top: card.top + 13.0, right: card.left + 190.0, bottom: card.top + 29.0 },
                 9.8, weight_bold(), cyan,
             );
-            draw_soft_glow_ellipse(d2d, card.left + 76.0, card.top + 68.0, 62.0, 38.0, 48, 209, 88, 0.16);
+            draw_soft_glow_ellipse(d2d, card.left + 76.0, card.top + 64.0, 62.0, 34.0, 48, 209, 88, 0.16);
             draw_text_left(
                 gfx, d2d, &ping_txt,
-                D2D_RECT_F { left: card.left + pad, top: card.top + 38.0, right: card.left + 162.0, bottom: card.top + 86.0 },
-                32.0, weight_bold(), ping_col,
+                D2D_RECT_F { left: card.left + pad, top: card.top + 34.0, right: card.left + 162.0, bottom: card.top + 74.0 },
+                30.0, weight_bold(), ping_col,
             );
-            draw_text_left(
-                gfx, d2d,
-                &format!("↓ {} · ↑ {}", format_net_speed(t.net_down_kbps), format_net_speed(t.net_up_kbps)),
-                D2D_RECT_F { left: card.left + pad, top: card.top + 88.0, right: card.left + 186.0, bottom: card.top + 108.0 },
-                10.4, weight_medium(), muted,
-            );
+            // Compact live ping sparkline under hero latency!
+            if ping_hist.len() >= 2 {
+                draw_sparkline(
+                    gfx,
+                    d2d,
+                    D2D_RECT_F { left: card.left + pad, top: card.top + 78.0, right: card.left + 166.0, bottom: card.top + 108.0 },
+                    ping_hist,
+                    ping_col,
+                    1.8,
+                );
+            }
             let pill = D2D_RECT_F { left: card.left + pad, top: card.bottom - 42.0, right: card.left + 168.0, bottom: card.bottom - 14.0 };
             let pbg = if game_on { rgba(48, 209, 88, 0.92) } else { rgba(255, 255, 255, 0.11) };
             let pfg = if game_on { rgba(12, 14, 20, 0.96) } else { primary };
+            if let Some(b) = solid_brush(d2d, pbg) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill, radiusX: 12.0, radiusY: 12.0 }, &b); }
+            }
+            draw_sf_gamepad(gfx, d2d, pill.left + 18.0, (pill.top + pill.bottom) * 0.5, 13.5, pfg);
             let plbl = if game_on {
-                tr(cfg.language, "🎮 Modo Juego ON", "🎮 Game Mode ON")
+                tr(cfg.language, "Modo Juego ON", "Game Mode ON")
             } else {
-                tr(cfg.language, "🎮 Activar Modo Juego", "🎮 Enable Game Mode")
+                tr(cfg.language, "Modo Juego", "Game Mode")
             };
-            draw_mini_pill(gfx, d2d, pill, plbl, pbg, pfg, 10.6);
+            draw_text_left(
+                gfx, d2d, plbl,
+                D2D_RECT_F { left: pill.left + 32.0, top: pill.top, right: pill.right - 6.0, bottom: pill.bottom },
+                10.6, weight_bold(), pfg,
+            );
 
             // Right Side: Crisp CPU & RAM telemetry rings
             let ry = card.top + 78.0;
@@ -3385,41 +3798,74 @@ fn render_ios_gaming_hub(
                 draw_text_center(gfx, d2d, val, D2D_RECT_F { left: kr.left, top: kr.top + 24.0, right: kr.right, bottom: kr.bottom - 8.0 }, 22.0, weight_bold(), *col);
             }
 
-            // Live CPU & RAM Sparklines
+            // Live PING (ms) Sparkline + Live CPU Sparkline!
             let sp_top = kpi_y + 88.0;
-            draw_text_left(gfx, d2d, "CPU LIVE", D2D_RECT_F { left: card.left + pad, top: sp_top, right: card.left + 120.0, bottom: sp_top + 16.0 }, 9.6, weight_bold(), cyan);
-            draw_sparkline(gfx, d2d, D2D_RECT_F { left: card.left + pad, top: sp_top + 18.0, right: card.right - pad, bottom: sp_top + 72.0 }, cpu_hist, cyan, 2.2);
+            let ping_min = ping_hist.iter().copied().fold(f32::MAX, f32::min);
+            let ping_avg = if ping_hist.is_empty() { 0.0 } else { ping_hist.iter().sum::<f32>() / ping_hist.len() as f32 };
+            draw_text_left(gfx, d2d, "PING LIVE (ms)", D2D_RECT_F { left: card.left + pad, top: sp_top, right: card.left + 140.0, bottom: sp_top + 16.0 }, 9.6, weight_bold(), ping_col);
+            draw_text_right(
+                gfx, d2d,
+                &format!("Mín {:.0} · Med {:.0} ms", if ping_min.is_finite() { ping_min } else { 0.0 }, ping_avg),
+                D2D_RECT_F { left: card.left + 130.0, top: sp_top, right: card.right - pad, bottom: sp_top + 16.0 },
+                9.6, weight_medium(), muted,
+            );
+            draw_sparkline(gfx, d2d, D2D_RECT_F { left: card.left + pad, top: sp_top + 18.0, right: card.right - pad, bottom: sp_top + 72.0 }, ping_hist, ping_col, 2.2);
 
             let sp2_top = sp_top + 82.0;
-            draw_text_left(gfx, d2d, "RAM LIVE", D2D_RECT_F { left: card.left + pad, top: sp2_top, right: card.left + 120.0, bottom: sp2_top + 16.0 }, 9.6, weight_bold(), violet);
+            draw_text_left(gfx, d2d, "CPU LIVE", D2D_RECT_F { left: card.left + pad, top: sp2_top, right: card.left + 120.0, bottom: sp2_top + 16.0 }, 9.6, weight_bold(), cyan);
             draw_text_right(
                 gfx, d2d,
                 &format!("↓ {}  ·  ↑ {}", format_net_speed(t.net_down_kbps), format_net_speed(t.net_up_kbps)),
                 D2D_RECT_F { left: card.left + 120.0, top: sp2_top, right: card.right - pad, bottom: sp2_top + 16.0 },
                 9.8, weight_medium(), muted,
             );
-            draw_sparkline(gfx, d2d, D2D_RECT_F { left: card.left + pad, top: sp2_top + 18.0, right: card.right - pad, bottom: sp2_top + 70.0 }, ram_hist, violet, 2.2);
+            draw_sparkline(gfx, d2d, D2D_RECT_F { left: card.left + pad, top: sp2_top + 18.0, right: card.right - pad, bottom: sp2_top + 70.0 }, cpu_hist, cyan, 2.2);
 
             let div_y = card.bottom - 58.0;
             if let Some(dv) = solid_brush(d2d, divider) {
                 unsafe { d2d.DrawLine(D2D_POINT_2F { x: card.left + pad, y: div_y }, D2D_POINT_2F { x: card.right - pad, y: div_y }, &dv, 0.8, None); }
             }
-            let half = (card.right - card.left - pad * 2.0 - 8.0) * 0.5;
-            let gm_r = D2D_RECT_F { left: card.left + pad, top: card.bottom - 46.0, right: card.left + pad + half, bottom: card.bottom - 14.0 };
-            let cc_r = D2D_RECT_F { left: gm_r.right + 8.0, top: card.bottom - 46.0, right: card.right - pad, bottom: card.bottom - 14.0 };
-            draw_mini_pill(
-                gfx, d2d, gm_r,
-                if game_on { tr(cfg.language, "🎮 Win Lock ON", "🎮 Win Lock ON") } else { tr(cfg.language, "🎮 Modo Juego", "🎮 Game Mode") },
-                if game_on { rgba(48, 209, 88, 0.92) } else { rgba(255, 255, 255, 0.11) },
-                if game_on { rgba(12, 14, 20, 0.96) } else { primary },
-                11.2,
+            let third = (card.right - card.left - pad * 2.0 - 12.0) / 3.0;
+            let gm_r = D2D_RECT_F { left: card.left + pad, top: card.bottom - 46.0, right: card.left + pad + third, bottom: card.bottom - 14.0 };
+            let ns_r = D2D_RECT_F { left: gm_r.right + 6.0, top: card.bottom - 46.0, right: gm_r.right + 6.0 + third, bottom: card.bottom - 14.0 };
+            let cc_r = D2D_RECT_F { left: ns_r.right + 6.0, top: card.bottom - 46.0, right: card.right - pad, bottom: card.bottom - 14.0 };
+
+            let gm_bg = if game_on { rgba(48, 209, 88, 0.92) } else { rgba(255, 255, 255, 0.11) };
+            let gm_fg = if game_on { rgba(12, 14, 20, 0.96) } else { primary };
+            if let Some(b) = solid_brush(d2d, gm_bg) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: gm_r, radiusX: 12.0, radiusY: 12.0 }, &b); }
+            }
+            draw_sf_gamepad(gfx, d2d, gm_r.left + 16.0, (gm_r.top + gm_r.bottom) * 0.5, 13.0, gm_fg);
+            draw_text_left(
+                gfx, d2d,
+                if game_on { "Win Lock" } else { tr(cfg.language, "Juego", "Game") },
+                D2D_RECT_F { left: gm_r.left + 29.0, top: gm_r.top, right: gm_r.right - 4.0, bottom: gm_r.bottom },
+                10.2, weight_bold(), gm_fg,
             );
-            draw_mini_pill(
-                gfx, d2d, cc_r,
-                tr(cfg.language, "🎛 Centro Control", "🎛 Control Center"),
-                rgba(255, 255, 255, 0.11),
-                primary,
-                11.2,
+
+            let ns_on = cfg.night_shift_enabled;
+            let ns_bg = if ns_on { rgba(255, 168, 48, 0.92) } else { rgba(255, 255, 255, 0.11) };
+            let ns_fg = if ns_on { rgba(12, 14, 20, 0.96) } else { primary };
+            if let Some(b) = solid_brush(d2d, ns_bg) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ns_r, radiusX: 12.0, radiusY: 12.0 }, &b); }
+            }
+            draw_sf_moon(gfx, d2d, ns_r.left + 16.0, (ns_r.top + ns_r.bottom) * 0.5, 12.5, ns_fg);
+            draw_text_left(
+                gfx, d2d,
+                if ns_on { tr(cfg.language, "Noche ON", "Night ON") } else { tr(cfg.language, "Noche", "Night") },
+                D2D_RECT_F { left: ns_r.left + 28.0, top: ns_r.top, right: ns_r.right - 4.0, bottom: ns_r.bottom },
+                10.2, weight_bold(), ns_fg,
+            );
+
+            if let Some(b) = solid_brush(d2d, rgba(255, 255, 255, 0.11)) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cc_r, radiusX: 12.0, radiusY: 12.0 }, &b); }
+            }
+            draw_sf_control_center(d2d, cc_r.left + 16.0, (cc_r.top + cc_r.bottom) * 0.5, 13.0, primary);
+            draw_text_left(
+                gfx, d2d,
+                "Control",
+                D2D_RECT_F { left: cc_r.left + 29.0, top: cc_r.top, right: cc_r.right - 4.0, bottom: cc_r.bottom },
+                10.2, weight_bold(), primary,
             );
         }
     }
@@ -3550,9 +3996,34 @@ fn clamp_rect_to_nearest_monitor(x: i32, y: i32, w: i32, h: i32, monitors: &[REC
     (fx, fy)
 }
 
+fn note_word_char_stats(text: &str) -> (usize, usize) {
+    (text.split_whitespace().count(), text.chars().count())
+}
+
+/// Computes relative calendar day delta (`-1` = Yesterday, `0` = Today, `+1` = Tomorrow) between local & target UTC offset.
+fn world_clock_day_delta(utc_hour: i32, local_off: i32, city_off: i32) -> i32 {
+    let local_day = (utc_hour + local_off).div_euclid(24);
+    let city_day = (utc_hour + city_off).div_euclid(24);
+    (city_day - local_day).clamp(-1, 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_word_and_char_counter_handles_unicode_and_whitespace() {
+        assert_eq!(note_word_char_stats(""), (0, 0));
+        assert_eq!(note_word_char_stats("   \n\t  "), (0, 7));
+        assert_eq!(note_word_char_stats("Hola mundo áéíóú"), (3, 16));
+    }
+
+    #[test]
+    fn hover_size_pill_rect_stays_inside_widget_card() {
+        let pill = hover_size_pill_rect(352.0);
+        assert!(pill.right <= 352.0 && pill.left > 240.0);
+        assert!(pill.bottom > pill.top);
+    }
 
     #[test]
     fn multi_monitor_widget_clamping_preserves_secondary_displays() {
@@ -3604,5 +4075,23 @@ mod tests {
         assert!(!is_nyse_market_open(1, 13, 0, 6));
         // Open Wednesday 20:30 UTC in December (EST: 14:30–21:00 UTC)
         assert!(is_nyse_market_open(3, 20, 30, 12));
+    }
+
+    #[test]
+    fn media_mm_ss_formatting_handles_edges() {
+        assert_eq!(format_media_mm_ss(-5.0), "00:00");
+        assert_eq!(format_media_mm_ss(0.0), "00:00");
+        assert_eq!(format_media_mm_ss(65.9), "01:05");
+        assert_eq!(format_media_mm_ss(225.0), "03:45");
+    }
+
+    #[test]
+    fn world_clock_day_delta_handles_midnight_crossings_cleanly() {
+        // UTC 20:00, Local UTC+1 (21:00 today) vs Tokyo UTC+9 (05:00 tomorrow -> +1)
+        assert_eq!(world_clock_day_delta(20, 1, 9), 1);
+        // UTC 02:00, Local UTC+1 (03:00 today) vs New York UTC-5 (21:00 yesterday -> -1)
+        assert_eq!(world_clock_day_delta(2, 1, -5), -1);
+        // UTC 12:00, Local UTC+1 (13:00) vs London UTC+0 (12:00 -> same day 0)
+        assert_eq!(world_clock_day_delta(12, 1, 0), 0);
     }
 }

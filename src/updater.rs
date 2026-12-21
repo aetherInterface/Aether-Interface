@@ -837,4 +837,19 @@ mod tests {
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }
+
+    #[test]
+    fn updater_rejects_malformed_or_missing_msi_payloads() {
+        assert!(parse_update_payload("not json").is_err());
+        assert!(parse_update_payload("{}").is_err());
+        let no_msi = r#"{"tag_name":"v2.1.0","assets":[{"name":"notes.txt","browser_download_url":"https://x/y.txt"}]}"#;
+        assert!(parse_update_payload(no_msi).is_err());
+    }
+
+    #[test]
+    fn current_version_parses_as_valid_semver() {
+        let parts: Vec<u32> = CURRENT_VERSION.split('.').filter_map(|p| p.parse().ok()).collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts[0] >= 2);
+    }
 }

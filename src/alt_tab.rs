@@ -13,6 +13,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, CreateSolidBrush, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LMENU, VK_RMENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, IsWindow,
@@ -32,7 +34,7 @@ use crate::gfx::{
 };
 use crate::hooks::ShellHooks;
 use crate::shell::{
-    collect_open_windows, get_dpi_scale, get_primary_monitor_rect, unclip_cursor_if_stuck,
+    collect_open_windows, get_cursor_monitor_rect, get_dpi_scale, unclip_cursor_if_stuck,
     OpenWindowInfo,
 };
 
@@ -58,6 +60,7 @@ const LIVE_MAX_ITEMS: usize = 8;
 enum AltTabHit {
     SelectAndCommit(usize),
     CloseWindow(usize),
+    ToggleLiveMode,
 }
 
 struct LiveThumbHost {
@@ -402,6 +405,7 @@ impl AltTabSwitcher {
         ShellHooks::set_alttab_active(false);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -463,7 +467,7 @@ impl AltTabSwitcher {
     }
 
     fn layout_window(&mut self) {
-        let mon = get_primary_monitor_rect();
+        let mon = get_cursor_monitor_rect();
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
         let (pw, ph) = self.panel_dims();
@@ -816,8 +820,8 @@ impl AltTabSwitcher {
             }
         }
         if let Some(sel_win) = self.windows.get(self.selected) {
-            let clean_title: String = if sel_win.title.chars().count() > 62 {
-                format!("{}…", sel_win.title.chars().take(61).collect::<String>())
+            let clean_title: String = if sel_win.title.chars().count() > 54 {
+                format!("{}…", sel_win.title.chars().take(53).collect::<String>())
             } else {
                 sel_win.title.clone()
             };
@@ -825,18 +829,57 @@ impl AltTabSwitcher {
                 gfx,
                 &d2d,
                 &clean_title,
-                D2D_RECT_F { left: card.left + 20.0, top: div_y + 4.0, right: card.right - 190.0, bottom: card.bottom - 6.0 },
+                D2D_RECT_F { left: card.left + 20.0, top: div_y + 4.0, right: card.right - 294.0, bottom: card.bottom - 6.0 },
                 12.2,
                 weight_semibold(),
                 fg,
             );
         }
+        // Interactive Live / Icons Mode Toggle Pill right inside the Alt+Tab footer!
+        let mode_r = D2D_RECT_F {
+            left: card.right - 286.0,
+            top: div_y + 8.0,
+            right: card.right - 188.0,
+            bottom: card.bottom - 9.0,
+        };
+        let mode_hov = mouse
+            .map(|(mx, my)| mx >= mode_r.left && mx <= mode_r.right && my >= mode_r.top && my <= mode_r.bottom)
+            .unwrap_or(false);
+        if let Some(mb) = solid_brush(
+            &d2d,
+            if self.live_mode {
+                rgba(ar, ag, ab, if mode_hov { 0.36 } else { 0.24 })
+            } else {
+                rgba(255, 255, 255, if mode_hov { 0.16 } else { 0.08 })
+            },
+        ) {
+            unsafe {
+                d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mode_r, radiusX: 11.0, radiusY: 11.0 }, &mb);
+            }
+        }
+        draw_liquid_glass_rim(&d2d, mode_r, 11.0, 0.28, 0.08, 0.14, 0.85);
+        let mode_lbl = if self.live_mode {
+            tr(lang, "Vista en Vivo", "Live Previews")
+        } else {
+            tr(lang, "Modo Iconos", "Compact Icons")
+        };
+        draw_text_center(
+            gfx,
+            &d2d,
+            mode_lbl,
+            mode_r,
+            9.8,
+            weight_semibold(),
+            if self.live_mode { rgba(255, 255, 255, 0.96) } else { fg_sub },
+        );
+        self.hits.push((mode_r, AltTabHit::ToggleLiveMode));
+
         draw_text_right(
             gfx,
             &d2d,
             tr(lang, "Tab · ←→ · W cerrar · Esc", "Tab · ←→ · W close · Esc"),
-            D2D_RECT_F { left: card.right - 188.0, top: div_y + 4.0, right: card.right - 20.0, bottom: card.bottom - 6.0 },
-            10.2,
+            D2D_RECT_F { left: card.right - 184.0, top: div_y + 4.0, right: card.right - 20.0, bottom: card.bottom - 6.0 },
+            10.0,
             weight_medium(),
             fg_sub,
         );
@@ -885,6 +928,13 @@ impl AltTabSwitcher {
                         AltTabHit::SelectAndCommit(idx) => {
                             self.selected = idx;
                             self.commit();
+                        }
+                        AltTabHit::ToggleLiveMode => {
+                            self.live_mode = !self.live_mode;
+                            self.sel_anim_init = false;
+                            self.layout_window();
+                            self.rebuild_live_thumbnails();
+                            self.dirty = true;
                         }
                     }
                 }
@@ -1005,5 +1055,30 @@ unsafe extern "system" fn alttab_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alttab_fit_aspect_rect_centers_letterbox_and_pillarbox() {
+        let wide = fit_aspect_rect(200, 120, 1920, 1080);
+        assert_eq!(wide.right - wide.left, 200);
+        assert!(wide.bottom - wide.top <= 120 && wide.top >= 0);
+
+        let tall = fit_aspect_rect(200, 120, 600, 1200);
+        assert_eq!(tall.bottom - tall.top, 120);
+        assert_eq!(tall.right - tall.left, 60);
+        assert_eq!(tall.left, 70);
+    }
+
+    #[test]
+    fn alttab_short_exe_label_maps_popular_apps_and_capitalizes() {
+        assert_eq!(short_exe_label(r"C:\Windows\explorer.exe", "x"), "Finder");
+        assert_eq!(short_exe_label(r"C:\Games\RocketLeague.exe", "x"), "Rocket League");
+        assert_eq!(short_exe_label(r"C:\App\blender.exe", "x"), "Blender");
+        assert_eq!(short_exe_label("", "Untitled"), "Untitled");
     }
 }

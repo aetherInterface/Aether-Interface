@@ -1,37 +1,38 @@
-# 🚀 Aether Interface Pro — v2.0.0 (*Liquid Glass · iOS 26 / macOS 26 Edition*)
+# 🚀 Aether Interface Pro — v2.1.0 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
 
-Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~19 MB` de RAM, `~0%` CPU en reposo, `~0.30 ms/frame`).
+Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–18 MB` de RAM en reposo, `0.00%` CPU idle, **146+ tests unitarios**, 0 warnings).
 
-## ✨ Novedades v2.0.0 (*iOS 26 / macOS 26 Tahoe Liquid Glass*)
-- **💎 Motor Óptico Liquid Glass 26:** refracción prismática especular en bordes (bisel helado superior, reflejo domo de cristal líquido y rebote cromático inferior), con adaptación automática de contraste sobre cualquier fondo 4K.
-- **🎛️ Centro de Control flotante estilo iOS 26 / macOS 26 (`Ctrl + Alt + N` o clic en la cápsula inferior):** tiles modulares *Liquid Glass* (`Wi-Fi`, `Bluetooth`, `No Molestar`, `Modo Café`, `Modo Juego`, `Bloqueo iOS 26`, `Captura`, `Energía`), **brillo real de monitor por hardware (`dxva2.dll` DDC/CI + WMI)**, volumen maestro WASAPI, cambio de salida de audio en 1 clic y reproductor compacto (`0,00 MB` RAM al cerrarse).
-- **⇄ `Alt + Tab` V2 con Vistas Previas en Vivo GPU (`DwmRegisterThumbnail`) + Snap Ghost Preview:** tarjetas *Liquid Glass* con miniatura en tiempo real a 60–240 FPS de cada ventana (o modo compacto de iconos macOS 26), cierre instantáneo con `W`/`Del`/`×`, y silueta luminosa *Liquid Glass* al acoplar ventanas con `Ctrl + Alt + ←/→/↑/↓`.
-- **⏻ Diálogo de Energía macOS 26 + Launchpad 2.0 + Dock Multi-Monitor:** panel centrado *Liquid Glass* (`Bloquear · Suspender · Reiniciar · Apagar`), **Recientes** y **clic derecho** en apps del Launchpad (`Abrir · Anclar al Dock · Abrir ubicación`), y **Fluid Dock Multi-Monitor** que sigue tu ratón automáticamente al borde inferior de cualquier pantalla conectada.
-- **🔒 Bloqueo iOS 26 Multi-Monitor:** reloj gigante **Liquid Glass** cristalino + 4 estilos seleccionables (`Liquid Glass · Classic · Rounded · Editorial`) y pills de Clima, Temporizador y Próximo Recordatorio en todas tus pantallas.
-- **🎮 13º Widget `Gaming Hub` (`S · M · L`) + Dynamic Island 2.0 + Siri 2.0:** monitor *Esports* con **Ping en vivo (`1.1.1.1`)**, CPU, RAM, red ↓↑ y botón de **Modo Juego**; banner animado **AirPods / Audio conectado** en la Isla Dinámica al cambiar auriculares/altavoces; **Siri 2.0 con comandos encadenados** (*«abre Spotify y pon el volumen al 40%»*) y ejecución por texto desde Spotlight (`> comando` / `siri comando`).
-- **⚡ Ajustes Studio 2.0 con Perfiles 1-Clic:** cambia instantáneamente entre **🎮 Gaming 0%**, **❖ macOS 26 Full** y **◌ Minimal Zen**.
+## ✨ Novedades v2.1.0 (*Mega Update · iOS 26 / macOS 26 Tahoe*)
+- **🎛️ Centro de Control 3.5 (`Ctrl + Alt + N`):** diseño simétrico *Liquid Glass* con brillo real por hardware (`dxva2.dll` DDC/CI + WMI), **Luz Nocturna (Night Shift)** por rampa gamma real, volumen WASAPI, **botón rápido de silencio de micrófono** (`V` micro, `C` cuentagotas), selector de salidas/entradas de audio en vivo, reproductor compacto y telemetría CPU/RAM clicable al Administrador de tareas (`0,00 MB` RAM al cerrarse).
+- **🏝️ Dynamic Island 6.0 (`Ctrl + Alt + I`):** visualizador musical de **22 barras** en vivo, controles micro SF vectoriales (`‹ ⏯ ›`) al pasar el ratón sobre la píldora compacta sin expandirla, **Cronómetro con vueltas copiables + Pomodoro (`×N`)**, selector de **Plan de Energía de Windows** (`Ahorro | Equilibrado | Alto Rend.`), Estante de archivos (Drop Zone) con botón **Vista (Quick Look)**, cambio rápido `°C / °F` en Clima e indicador de modo Focus/No Molestar.
+- **🪟 Mission Control 2.5 (`Ctrl + Alt + M`) & Snap Zones 11 Zonas:** vista Exposé GPU en vivo con **Cuartos 2×2** (distribuye hasta 4 ventanas en un clic), **Dividir 50/50**, botones `L | R | M | ×` por ventana, barra superior de **6 tarjetas Snap Zones** incluyendo **Cuartos (1/4)**, y **Alt+Tab 3.0** multi-monitor.
+- **🔍 Spotlight 5.5 (`Alt + Space`) & Quick Look 2.5:** portapapeles fijado (`★`), constantes matemáticas (`pi`, `tau`, `e`), utilidades de desarrollador (`unix`/`epoch`, `slug`, `lorem`, `base64`, `sha256`, `urlenc`, divisas, unidades), diagnóstico instantáneo (`sys`), temporizador natural (`timer 10`, `pomodoro`) y cambio directo de plan de energía (`power high/balanced/saver`). **Quick Look 2.5** incluye resaltado de código con numeración de líneas, zoom de imágenes (`+`/`-`/`F`/`0`), galería `←/→` y metadatos de resolución/líneas.
+- **🗣️ Siri 4.0 Offline (`Ctrl + Alt + Space` / «Oye Siri»):** motor de voz local con **0 falsas activaciones**, hasta **3 comandos encadenados** (*«pon modo alto rendimiento y ventana arriba derecha»*), control de planes de energía, encaje en cuartos, micrófono, Launchpad, Luz Nocturna, cronómetro y procesos en segundo plano.
+- **🔒 Pantalla de Bloqueo iOS 26 Multi-Monitor (`Ctrl + Alt + L`):** 3 complicaciones interactivas (Clima, Temporizador/Recordatorios y CPU/RAM/Night Shift), controles multimedia y de reloj desde teclado sin desbloquear (`Tab` cambia el estilo de reloj, `←`/`→`/`P` música, `M` silencio, `N` Luz Nocturna) y protección anti-superposición.
+- **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
-## 📦 Instalación rápida
-1. Descarga **`AetherInterface-2.0.0-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; si ya tenías una versión anterior, se actualiza automáticamente conservando tus ajustes).
-3. Para recibir futuras actualizaciones automáticamente, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones**.
+## 📦 Instalación y actualización rápida
+1. Descarga **`AetherInterface-2.1.0-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.0.0 conservando tus ajustes).
+3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.0` automáticamente con verificación SHA-256.
 
 ## ⌨️ Atajos globales
 | Atajo | Acción |
 | --- | --- |
-| `Alt + Space` | Abrir / cerrar Aether Spotlight (`> cmd` ejecuta Siri 2.0 por texto) |
-| `Ctrl + Alt + N` | Abrir / cerrar Centro de Control iOS 26 (brillo, volumen, audio, modos) |
+| `Alt + Space` | Abrir / cerrar Aether Spotlight 5.5 (`> cmd` ejecuta Siri 4.0 por texto) |
+| `Ctrl + Alt + N` | Abrir / cerrar Centro de Control 3.5 (brillo, Night Shift, volumen, micro, audio) |
+| `Ctrl + Alt + M` | Abrir / cerrar Mission Control 2.5 (Exposé GPU · Cuartos 2×2 · Dividir 50/50) |
 | `Alt + Tab` | Cambiador de ventanas macOS 26 con Vistas Previas en Vivo GPU (`W` cierra) |
-| `Win` | Abrir Launchpad 2.0 (o bloqueada en juegos con **Modo Juego**) |
-| `Ctrl + Alt + Space` | Activar asistente por voz «Oye Siri» 2.0 en la Isla Dinámica |
+| `Win` | Abrir Launchpad 2.0 con favoritos (o bloqueada en juegos con **Modo Juego**) |
+| `Ctrl + Alt + Space` | Activar asistente por voz «Oye Siri» 4.0 en la Isla Dinámica |
 | `Ctrl + Alt + ← / → / ↑ / ↓` | Acoplar ventana activa con silueta Liquid Glass Ghost Preview |
 | `Ctrl + Alt + L` | Pantalla de bloqueo iOS 26 multi-monitor (240 Hz) |
-| `Ctrl + Alt + S` | Abrir Ajustes Studio 2.0 (pestañas `1`–`6`, `Esc` cerrar) |
+| `Ctrl + Alt + S` | Abrir Ajustes Studio 5.0 (pestañas `1`–`6`, `Esc` cerrar, `↺ Fábrica` doble confirmación) |
 | `Ctrl + Alt + T` | Mostrar / ocultar barra de tareas de Windows |
 | `Ctrl + Alt + W` | Mostrar / ocultar los 13 widgets de escritorio |
 | `Ctrl + Alt + I` | Expandir / contraer Isla Dinámica |
-| `Ctrl + Alt + V` / `C` | Historial de portapapeles / Cuentagotas de color 240 Hz |
+| `Ctrl + Alt + V` / `C` | Historial de portapapeles fijado / Cuentagotas 2.0 (`Tab` alterna HEX/RGB/HSL/CSS) |
 
 ## 🛠️ Compilar desde código fuente
-- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.0.0-x64.msi`, `.sha256` y `dist\version.json`).
+- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.0-x64.msi`, `.sha256` y `dist\version.json`).
 - **Restauración de emergencia:** ejecuta `Restaurar_Windows.bat` o `aether-interface.exe --restore`.

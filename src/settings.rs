@@ -8,12 +8,13 @@ use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW,
-    SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOP, IDC_ARROW,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED, WS_POPUP,
+    SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST,
+    HWND_TOP, HWND_TOPMOST, IDC_ARROW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_POPUP,
 };
 
 use crate::config::{
@@ -26,9 +27,13 @@ use crate::gfx::{
     linear_gradient_brush, open_file_dialog, rgba, solid_brush, weight_bold, weight_medium,
     weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
+use crate::icons_vec::{draw_sf_gamepad, draw_sf_mic, draw_sf_moon, draw_sf_sparkle, draw_sf_speaker};
 use crate::media_audio::LiveSystemState;
 use crate::shared::AppAction;
-use crate::shell::{get_dpi_scale, get_primary_monitor_rect, launch_path, read_clipboard_text};
+use crate::shell::{
+    get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect, launch_path,
+    read_clipboard_text,
+};
 use crate::updater::{UpdateStatus, CURRENT_VERSION, DEFAULT_UPDATE_FEED_URL};
 use crate::wallpapers::{load_wallpaper_thumb_bitmap, WALLPAPER_PRESETS};
 
@@ -74,6 +79,7 @@ enum SliderKind {
     DockMag,
     IslandMargin,
     CursorScale,
+    NightShiftStrength,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +97,7 @@ enum ControlAction {
     ToggleMacosCursor,
     ToggleStartWithWindows,
     ToggleHotCorners,
+    CycleHotCorner(u8),
     ApplyQuickProfile(u8),
     OpenControlCenter,
     SetAccentTheme(AccentTheme),
@@ -99,11 +106,13 @@ enum ControlAction {
     OpenConfigFolder,
     ExportConfig,
     ImportConfig,
+    ResetAllDefaults,
     CopyDiagnostics,
     QuitAndRestore,
 
     ToggleShowDock,
     ToggleTrayCapsule,
+    ToggleDockHoverPreviews,
     ToggleDodgeWindows,
     ToggleAlwaysAutoHide,
     ToggleDockFollowCursor,
@@ -112,12 +121,16 @@ enum ControlAction {
     ToggleDockDownloads,
     ToggleDockTrash,
     ToggleMacAppIcons,
+    ToggleSnapZones,
+    SetDesktopIconScale(f32),
     SetDockMaterial(DockMaterial),
     Slider(SliderKind, D2D_RECT_F),
     SetIconTint(IconTint),
     AddCustomApp,
 
     ToggleShowIsland,
+    ToggleShowMenuBar,
+    ToggleShowOsdHud,
     ToggleIslandHover,
     ToggleIslandScrollVol,
     ToggleIslandCharging,
@@ -144,6 +157,7 @@ enum ControlAction {
 
     ApplyWallpaper(usize),
     ImportWallpaper,
+    ToggleNightShift,
     ToggleIphoneLock,
     SetLockClockStyle(LockClockStyle),
     CycleLockIdle,
@@ -190,7 +204,12 @@ pub struct SettingsWindow {
     pub dirty: bool,
     fade_alpha: f32,
     sidebar_pill_idx: f32,
+    switch_anim: HashMap<(usize, usize), f32>,
+    switch_slot_counter: usize,
+    switch_any_moving: bool,
+    frame_dt: f32,
     last_anim: Instant,
+    reset_confirm_until: Option<Instant>,
 }
 
 impl SettingsWindow {
@@ -260,7 +279,12 @@ impl SettingsWindow {
                 dirty: true,
                 fade_alpha: 1.0,
                 sidebar_pill_idx: 0.0,
+                switch_anim: HashMap::new(),
+                switch_slot_counter: 0,
+                switch_any_moving: false,
+                frame_dt: 0.016,
                 last_anim: Instant::now(),
+                reset_confirm_until: None,
             })
         }
     }
@@ -268,7 +292,8 @@ impl SettingsWindow {
     pub fn is_animating(&self) -> bool {
         self.visible
             && (self.fade_alpha < 0.995
-                || (self.tab.index() as f32 - self.sidebar_pill_idx).abs() > 0.005)
+                || (self.tab.index() as f32 - self.sidebar_pill_idx).abs() > 0.005
+                || self.switch_any_moving)
     }
 
     pub fn open(&mut self, cfg: &AppConfig, tab: Option<SettingsTab>) {
@@ -282,13 +307,23 @@ impl SettingsWindow {
         let was_visible = self.visible;
         self.visible = true;
         if !was_visible {
+            let mon = get_cursor_monitor_rect();
+            self.x_px = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
+            self.y_px = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2;
             self.fade_alpha = 0.08;
             self.last_anim = Instant::now();
         }
         self.dirty = true;
         unsafe {
+            if !was_visible {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x_px, self.y_px, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+            } else {
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            }
+            let _ = SetWindowPos(self.hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
+            let _ = SetFocus(self.hwnd);
         }
     }
 
@@ -323,6 +358,7 @@ impl SettingsWindow {
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
         self.last_anim = now;
+        self.frame_dt = dt;
         let mut fade_moved = false;
         if self.fade_alpha < 0.995 {
             self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-22.0 * dt).exp());
@@ -339,6 +375,9 @@ impl SettingsWindow {
             }
             self.dirty = true;
         }
+        if self.switch_any_moving {
+            self.dirty = true;
+        }
         if !self.dirty {
             if fade_moved {
                 if let Some(s) = self.surface.as_ref() {
@@ -350,6 +389,8 @@ impl SettingsWindow {
         }
         self.dirty = false;
         self.hits.clear();
+        self.switch_slot_counter = 0;
+        self.switch_any_moving = false;
 
         if self.surface.is_none() {
             if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
@@ -602,10 +643,10 @@ impl SettingsWindow {
             self.hits.push(HitItem { rect: r, action: ControlAction::Tab(tab) });
         }
 
-        // Studio Live Telemetry Card in Bottom-Left Sidebar (Live RAM & CPU micro-bars · Click to copy diagnostics!)
+        // Studio Live Telemetry Card in Bottom-Left Sidebar (Live RAM, CPU & Ping/Modes · Click to copy diagnostics!)
         let perf = D2D_RECT_F {
             left: card.left + 12.0,
-            top: card.bottom - 94.0,
+            top: card.bottom - 116.0,
             right: side_rect.right - 12.0,
             bottom: card.bottom - 14.0,
         };
@@ -710,6 +751,34 @@ impl SettingsWindow {
                 );
             }
         }
+        // 3rd Telemetry Row: Live Ping + Active Studio Mode Dots
+        let net_txt = match live.telemetry.net_ping_ms {
+            Some(ms) => format!("{} ms · 240 Hz", ms),
+            None => "240 Hz · Direct2D".to_string(),
+        };
+        draw_text_left(
+            gfx, &d2d, &net_txt,
+            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 78.0, right: perf.right - 52.0, bottom: perf.top + 94.0 },
+            9.6, weight_semibold(), rgba(255, 255, 255, 0.56),
+        );
+        let mut dot_x = perf.right - 16.0;
+        for (on, [dr, dg, db]) in [
+            (cfg.night_shift_enabled, [255u8, 168, 48]),
+            (cfg.dnd_enabled, [168, 118, 255]),
+            (cfg.block_win_key_in_games, [48, 209, 88]),
+        ] {
+            if on {
+                if let Some(mb) = solid_brush(&d2d, rgba(dr, dg, db, 0.96)) {
+                    unsafe {
+                        d2d.FillEllipse(
+                            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: dot_x, y: perf.top + 86.0 }, radiusX: 3.2, radiusY: 3.2 },
+                            &mb,
+                        );
+                    }
+                }
+                dot_x -= 10.0;
+            }
+        }
         self.hits.push(HitItem { rect: perf, action: ControlAction::CopyDiagnostics });
 
         // 3. Right Content Canvas
@@ -808,37 +877,56 @@ impl SettingsWindow {
     }
 
     fn draw_ios_switch(
-        &self,
+        &mut self,
         d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
         right_edge: f32,
         cy: f32,
         checked: bool,
     ) {
+        let key = (self.tab.index(), self.switch_slot_counter);
+        self.switch_slot_counter += 1;
+        let target = if checked { 1.0f32 } else { 0.0f32 };
+        let entry = self.switch_anim.entry(key).or_insert(target);
+        let diff = target - *entry;
+        if diff.abs() > 0.004 {
+            let k = 1.0 - (-24.0 * self.frame_dt).exp();
+            *entry += diff * k;
+            if (target - *entry).abs() <= 0.004 {
+                *entry = target;
+            } else {
+                self.switch_any_moving = true;
+            }
+        }
+        let t = (*entry).clamp(0.0, 1.0);
+
         let sw = D2D_RECT_F { left: right_edge - 44.0, top: cy - 12.0, right: right_edge, bottom: cy + 12.0 };
         let sw_rr = D2D1_ROUNDED_RECT { rect: sw, radiusX: 12.0, radiusY: 12.0 };
-        if checked {
-            draw_soft_glow_ellipse(d2d, (sw.left + sw.right) * 0.5, cy, 24.0, 12.0, 48, 209, 88, 0.18);
+        // Base recessed glass track
+        if let Some(tb) = solid_brush(d2d, rgba(255, 255, 255, 0.11 * (1.0 - t * 0.6))) {
+            unsafe { d2d.FillRoundedRectangle(&sw_rr, &tb); }
+        }
+        // Smoothly blended emerald active fill + subtle glow
+        if t > 0.01 {
+            draw_soft_glow_ellipse(d2d, (sw.left + sw.right) * 0.5, cy, 24.0, 12.0, 48, 209, 88, 0.18 * t);
             if let Some(tb) = linear_gradient_brush(
                 d2d,
                 D2D_POINT_2F { x: sw.left, y: sw.top },
                 D2D_POINT_2F { x: sw.left, y: sw.bottom },
-                rgba(58, 226, 108, 1.0),
-                rgba(32, 184, 74, 1.0),
+                rgba(58, 226, 108, t),
+                rgba(32, 184, 74, t),
             ) {
                 unsafe { d2d.FillRoundedRectangle(&sw_rr, &tb); }
             }
-            if let Some(bd) = solid_brush(d2d, rgba(168, 255, 192, 0.28)) {
-                unsafe { d2d.DrawRoundedRectangle(&sw_rr, &bd, 0.8, None); }
-            }
-        } else {
-            if let Some(tb) = solid_brush(d2d, rgba(255, 255, 255, 0.11)) {
-                unsafe { d2d.FillRoundedRectangle(&sw_rr, &tb); }
-            }
-            if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.14)) {
-                unsafe { d2d.DrawRoundedRectangle(&sw_rr, &bd, 0.85, None); }
-            }
         }
-        let knob_x = if checked { sw.right - 12.0 } else { sw.left + 12.0 };
+        let bd_col = if t > 0.5 {
+            rgba(168, 255, 192, 0.28 * t)
+        } else {
+            rgba(255, 255, 255, 0.14 * (1.0 - t * 0.5))
+        };
+        if let Some(bd) = solid_brush(d2d, bd_col) {
+            unsafe { d2d.DrawRoundedRectangle(&sw_rr, &bd, 0.85, None); }
+        }
+        let knob_x = sw.left + 12.0 + t * ((sw.right - 12.0) - (sw.left + 12.0));
         if let Some(sh) = solid_brush(d2d, rgba(0, 0, 0, 0.34)) {
             unsafe {
                 d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: knob_x, y: cy + 1.3 }, radiusX: 9.8, radiusY: 9.8 }, &sh);
@@ -899,7 +987,17 @@ impl SettingsWindow {
         if let Some(bd) = solid_brush(d2d, rgba(br, bg_, bb, 0.42)) {
             unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ib, radiusX: 6.5, radiusY: 6.5 }, &bd, 0.85, None); }
         }
-        draw_text_center(gfx, d2d, badge.1, ib, 11.2, weight_bold(), rgba(br, bg_, bb, 1.0));
+        let ic = rgba(br, bg_, bb, 1.0);
+        let icx = (ib.left + ib.right) * 0.5;
+        let icy = (ib.top + ib.bottom) * 0.5;
+        match badge.1 {
+            "SF_GAMEPAD" => draw_sf_gamepad(gfx, d2d, icx, icy, 12.0, ic),
+            "SF_MIC" => draw_sf_mic(gfx, d2d, icx, icy, 11.5, false, ic),
+            "SF_MOON" => draw_sf_moon(gfx, d2d, icx, icy, 11.5, ic),
+            "SF_SPK" => draw_sf_speaker(gfx, d2d, icx, icy, 11.5, 0.85, false, ic),
+            "SF_SPARKLE" => draw_sf_sparkle(gfx, d2d, icx, icy, 12.0, ic),
+            other => draw_text_center(gfx, d2d, other, ib, 11.2, weight_bold(), ic),
+        }
 
         // Optional right-side frosted keycap or muted micro-tag cleanly separated from the switch!
         let right_reserve = if tag_right.is_empty() { 70.0 } else if is_keycap { 164.0 } else { 200.0 };
@@ -1319,10 +1417,10 @@ impl SettingsWindow {
         y -= 10.0;
         let prof_w = (w - 24.0) / 4.0;
         let profs = [
-            (0, Some([48, 209, 88]), tr(lang, "🎮 Gaming 0%", "🎮 Gaming 0%"), ControlAction::ApplyQuickProfile(0)),
-            (1, Some([ar, ag, ab]), tr(lang, "❖ macOS 26 Full", "❖ macOS 26 Full"), ControlAction::ApplyQuickProfile(1)),
-            (2, Some([162, 118, 255]), tr(lang, "◌ Minimal Zen", "◌ Minimal Zen"), ControlAction::ApplyQuickProfile(2)),
-            (3, Some([56, 189, 248]), tr(lang, "🎛 Control Center", "🎛 Control Center"), ControlAction::OpenControlCenter),
+            (0, Some([48, 209, 88]), tr(lang, "Gaming 0%", "Gaming 0%"), ControlAction::ApplyQuickProfile(0)),
+            (1, Some([ar, ag, ab]), tr(lang, "macOS 26 Full", "macOS 26 Full"), ControlAction::ApplyQuickProfile(1)),
+            (2, Some([162, 118, 255]), tr(lang, "Minimal Zen", "Minimal Zen"), ControlAction::ApplyQuickProfile(2)),
+            (3, Some([56, 189, 248]), tr(lang, "Control Center", "Control Center"), ControlAction::OpenControlCenter),
         ];
         for (i, dot, lbl, act) in profs {
             let px = c.left + i as f32 * (prof_w + 8.0);
@@ -1371,7 +1469,7 @@ impl SettingsWindow {
         );
         gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            ([255, 118, 92], "🎮"),
+            ([255, 118, 92], "SF_GAMEPAD"),
             tr(lang, "Bloquear tecla Win en juegos (Modo Juego)", "Block Win key in fullscreen games"),
             tr(lang, "Sin salir del juego", "Stay in game"),
             false,
@@ -1403,7 +1501,7 @@ impl SettingsWindow {
         );
         gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            ([52, 214, 108], "⚡"),
+            ([52, 214, 108], "▸"),
             tr(lang, "Iniciar automáticamente con Windows", "Start automatically with Windows"),
             "",
             false,
@@ -1504,12 +1602,12 @@ impl SettingsWindow {
             9.2, weight_bold(), rgba(255, 255, 255, 0.42),
         );
         let shortcuts = [
-            ("Alt + Space", tr(lang, "Spotlight / «> siri» texto", "Spotlight / «> siri» text")),
+            ("Alt + Space", tr(lang, "Spotlight / «> siri» / :emoji", "Spotlight / «> siri» / :emoji")),
+            ("Ctrl + Alt + M", tr(lang, "Mission Control (Exposé GPU)", "Mission Control (GPU Exposé)")),
             ("Ctrl + Alt + N", tr(lang, "Centro de Control iOS 26", "iOS 26 Control Center")),
             ("Ctrl+Alt+Space", tr(lang, "Asistente por voz «Oye Siri»", "«Hey Siri» Voice Assistant")),
-            ("Ctrl+Alt+←→↑↓", tr(lang, "Encajar ventanas + Ghost Glass", "Snap Window + Ghost Glass")),
             ("Alt + Tab", tr(lang, "Cambiar apps con Vista en Vivo", "Live GPU Preview Switcher")),
-            ("Ctrl + Alt + L", tr(lang, "Bloqueo iOS 26 · S: Ajustes", "iOS 26 Lock · S: Settings")),
+            ("Ctrl + Alt + L", tr(lang, "Bloqueo iOS 26 · ←→↑↓ Encajar", "iOS 26 Lock · ←→↑↓ Snap")),
         ];
         let col_w = (w - 32.0) * 0.5;
         for (i, (key, desc)) in shortcuts.iter().enumerate() {
@@ -1524,36 +1622,52 @@ impl SettingsWindow {
             );
         }
 
-        // Studio Utility Strip: Uniform Frosted Glass Pills (no mismatched maroon box!)
+        // Studio Utility Strip: 5 Uniform Frosted Glass Pills + Safe 2-Click Factory Reset!
         let uy = c.bottom - 82.0;
-        let ubw = (w - 24.0) / 4.0;
+        let ugap = 6.0;
+        let ubw = (w - ugap * 4.0) / 5.0;
+        let reset_armed = self
+            .reset_confirm_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false);
         self.draw_glass_utility_pill(
             gfx, d2d,
             D2D_RECT_F { left: c.left, top: uy, right: c.left + ubw, bottom: uy + 33.0 },
             None,
-            tr(lang, "↗ Exportar JSON", "↗ Export JSON"),
+            tr(lang, "↗ Exportar", "↗ Export"),
             ControlAction::ExportConfig,
         );
         self.draw_glass_utility_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.left + ubw + 8.0, top: uy, right: c.left + ubw * 2.0 + 8.0, bottom: uy + 33.0 },
+            D2D_RECT_F { left: c.left + (ubw + ugap), top: uy, right: c.left + ubw * 2.0 + ugap, bottom: uy + 33.0 },
             None,
-            tr(lang, "↙ Importar JSON", "↙ Import JSON"),
+            tr(lang, "↙ Importar", "↙ Import"),
             ControlAction::ImportConfig,
         );
         self.draw_glass_utility_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.left + (ubw + 8.0) * 2.0, top: uy, right: c.left + ubw * 3.0 + 16.0, bottom: uy + 33.0 },
+            D2D_RECT_F { left: c.left + (ubw + ugap) * 2.0, top: uy, right: c.left + ubw * 3.0 + ugap * 2.0, bottom: uy + 33.0 },
             None,
-            tr(lang, "⊞ Carpeta config", "⊞ Config folder"),
+            tr(lang, "⊞ Carpeta", "⊞ Folder"),
             ControlAction::OpenConfigFolder,
         );
         self.draw_glass_utility_pill(
             gfx, d2d,
-            D2D_RECT_F { left: c.right - ubw, top: uy, right: c.right, bottom: uy + 33.0 },
+            D2D_RECT_F { left: c.left + (ubw + ugap) * 3.0, top: uy, right: c.left + ubw * 4.0 + ugap * 3.0, bottom: uy + 33.0 },
             Some([255, 84, 128]),
             tr(lang, "Cuentagotas", "Color Picker"),
             ControlAction::StartColorPicker,
+        );
+        self.draw_glass_utility_pill(
+            gfx, d2d,
+            D2D_RECT_F { left: c.right - ubw, top: uy, right: c.right, bottom: uy + 33.0 },
+            if reset_armed { Some([255, 69, 58]) } else { Some([255, 159, 10]) },
+            if reset_armed {
+                tr(lang, "¿Confirmar?", "Confirm?")
+            } else {
+                tr(lang, "↺ Fábrica", "↺ Defaults")
+            },
+            ControlAction::ResetAllDefaults,
         );
 
         // Bottom Studio Primary Action Dock: Refined Crimson Destructive Glass | Quick Lock | Accent Spotlight CTA
@@ -1599,20 +1713,43 @@ impl SettingsWindow {
             tr(lang, "Auto-ocultado inteligente, tamaño, magnificación a 240 FPS y temas de iconos", "Smart window dodging, 240 FPS magnification and icon tint themes"),
         );
 
-        // Group 1: Behavior toggles (10 compact rows * 36px = 360px)
-        self.draw_group_box(d2d, c.left, y, w, 360.0);
+        // Group 1: Behavior toggles (11 compact rows * 32.5px = 357.5px)
+        self.draw_group_box(d2d, c.left, y, w, 358.0);
         let mut gy = y;
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Mostrar Fluid Dock inferior", "Show Bottom Fluid Dock"), "", cfg.show_dock, ControlAction::ToggleShowDock, false);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Cápsula inferior derecha (Control Center, ^ procesos y reloj)", "Bottom-right Status Capsule (Control Center, ^ apps & clock)"), "", cfg.show_tray_capsule, ControlAction::ToggleTrayCapsule, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Dock Multi-Monitor (sigue el ratón al borde inferior de cada pantalla)", "Multi-Monitor Smart Dock (follows cursor to any display bottom)"), "", cfg.dock_follow_cursor, ControlAction::ToggleDockFollowCursor, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Ocultar al maximizar o solapar ventanas (no tapa texto)", "Auto-dodge maximized & overlapping windows"), "", cfg.dock_dodge_windows, ControlAction::ToggleDodgeWindows, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Ocultar siempre (aparece al tocar borde inferior)", "Always auto-hide (reveal on bottom edge)"), "", cfg.dock_always_auto_hide, ControlAction::ToggleAlwaysAutoHide, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Sincronizar apps fijadas de Windows", "Sync Windows Taskbar pinned apps"), "", cfg.dock_sync_taskbar_pins, ControlAction::ToggleSyncPins, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Botón Spotlight (Alt+Space) en el Dock", "Show Spotlight Launcher button in Dock"), "", cfg.dock_show_spotlight, ControlAction::ToggleDockSpotlight, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Stack flotante de Descargas macOS en el Dock", "Show macOS Downloads Stack popup in Dock"), "", cfg.dock_show_downloads, ControlAction::ToggleDockDownloads, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Papelera macOS en vivo en el Dock", "Show live macOS Trash bin in Dock"), "", cfg.dock_show_trash, ControlAction::ToggleDockTrash, true);
-        let _ = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Iconos estilo macOS / iOS para TODAS las apps instaladas", "Universal macOS / iOS icons for ALL installed apps"), "", cfg.macos_app_icons, ControlAction::ToggleMacAppIcons, true);
-        y += 370.0;
+        let rows_dock: [(&str, bool, ControlAction); 11] = [
+            (tr(lang, "Mostrar Fluid Dock inferior", "Show Bottom Fluid Dock"), cfg.show_dock, ControlAction::ToggleShowDock),
+            (tr(lang, "Vista previa GPU al pasar el ratón por apps abiertas", "Live GPU Window Previews on Dock icon hover"), cfg.dock_hover_previews, ControlAction::ToggleDockHoverPreviews),
+            (tr(lang, "Cápsula inferior derecha (Control Center, ^ procesos y reloj)", "Bottom-right Status Capsule (Control Center, ^ apps & clock)"), cfg.show_tray_capsule, ControlAction::ToggleTrayCapsule),
+            (tr(lang, "Dock Multi-Monitor (sigue el ratón al borde inferior de cada pantalla)", "Multi-Monitor Smart Dock (follows cursor to any display bottom)"), cfg.dock_follow_cursor, ControlAction::ToggleDockFollowCursor),
+            (tr(lang, "Ocultar al maximizar o solapar ventanas (no tapa texto)", "Auto-dodge maximized & overlapping windows"), cfg.dock_dodge_windows, ControlAction::ToggleDodgeWindows),
+            (tr(lang, "Ocultar siempre (aparece al tocar borde inferior)", "Always auto-hide (reveal on bottom edge)"), cfg.dock_always_auto_hide, ControlAction::ToggleAlwaysAutoHide),
+            (tr(lang, "Sincronizar apps fijadas de Windows", "Sync Windows Taskbar pinned apps"), cfg.dock_sync_taskbar_pins, ControlAction::ToggleSyncPins),
+            (tr(lang, "Botón Spotlight (Alt+Space) en el Dock", "Show Spotlight Launcher button in Dock"), cfg.dock_show_spotlight, ControlAction::ToggleDockSpotlight),
+            (tr(lang, "Stack flotante de Descargas macOS en el Dock", "Show macOS Downloads Stack popup in Dock"), cfg.dock_show_downloads, ControlAction::ToggleDockDownloads),
+            (tr(lang, "Papelera macOS en vivo en el Dock", "Show live macOS Trash bin in Dock"), cfg.dock_show_trash, ControlAction::ToggleDockTrash),
+            (tr(lang, "Iconos estilo macOS / iOS para TODAS las apps instaladas", "Universal macOS / iOS icons for ALL installed apps"), cfg.macos_app_icons, ControlAction::ToggleMacAppIcons),
+        ];
+        for (i, (lbl, checked, act)) in rows_dock.into_iter().enumerate() {
+            let rh = 32.5;
+            if i > 0 {
+                self.draw_row_divider(d2d, c.left, gy, w);
+            }
+            let row = D2D_RECT_F { left: c.left, top: gy, right: c.left + w, bottom: gy + rh };
+            if self.is_hovered(row) {
+                if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.038)) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 10.0, radiusY: 10.0 }, &hb); }
+                }
+            }
+            draw_text_left(
+                gfx, d2d, lbl,
+                D2D_RECT_F { left: c.left + 16.0, top: gy, right: c.left + w - 72.0, bottom: gy + rh },
+                12.6, weight_medium(), rgba(255, 255, 255, 0.92),
+            );
+            self.draw_ios_switch(d2d, c.left + w - 14.0, gy + rh * 0.5, checked);
+            self.hits.push(HitItem { rect: row, action: act });
+            gy += rh;
+        }
+        y += 368.0;
 
         // Group 2: Size & Magnification Sliders (92px)
         self.draw_group_box(d2d, c.left, y, w, 92.0);
@@ -1700,15 +1837,37 @@ impl SettingsWindow {
             self.hits.push(HitItem { rect: r, action: ControlAction::SetIconTint(tint) });
         }
 
-        // Bottom Add App CTA
+        // Bottom Dock Studio Actions: Pin App | Snap Zones Toggle | Desktop Icon Size (S/M/L)
         let [ar, ag, ab] = cfg.accent_rgb();
+        let by = c.bottom - 38.0;
         self.draw_button(
             gfx, d2d,
-            D2D_RECT_F { left: c.left, top: c.bottom - 38.0, right: c.left + 230.0, bottom: c.bottom },
+            D2D_RECT_F { left: c.left, top: by, right: c.left + 224.0, bottom: c.bottom },
             tr(lang, "+ Anclar aplicación (.exe / .lnk)", "+ Pin application (.exe / .lnk)"),
             rgba(ar, ag, ab, 0.90),
-            rgba(255, 255, 255, 0.99),
+            accent_contrast_fg([ar, ag, ab]),
             ControlAction::AddCustomApp,
+        );
+        self.draw_glass_utility_pill(
+            gfx, d2d,
+            D2D_RECT_F { left: c.left + 234.0, top: by, right: c.left + 448.0, bottom: c.bottom },
+            Some(if cfg.snap_zones_enabled { [48, 209, 88] } else { [142, 150, 168] }),
+            if cfg.snap_zones_enabled {
+                tr(lang, "Zonas Snap Arriba: ON", "Top Snap Zones: ON")
+            } else {
+                tr(lang, "Zonas Snap Arriba: OFF", "Top Snap Zones: OFF")
+            },
+            ControlAction::ToggleSnapZones,
+        );
+        self.draw_segmented_control(
+            gfx, d2d,
+            D2D_RECT_F { left: c.right - 166.0, top: by + 2.0, right: c.right, bottom: c.bottom - 2.0 },
+            &[
+                ("S", cfg.desktop_icon_scale < 0.92, ControlAction::SetDesktopIconScale(0.84)),
+                ("M", (cfg.desktop_icon_scale - 1.0).abs() <= 0.08, ControlAction::SetDesktopIconScale(1.0)),
+                ("L", cfg.desktop_icon_scale > 1.08, ControlAction::SetDesktopIconScale(1.20)),
+            ],
+            [ar, ag, ab],
         );
     }
 
@@ -1727,14 +1886,38 @@ impl SettingsWindow {
             tr(lang, "Música SMTC, mezclador WASAPI por app, temporizador y asistente local por voz", "SMTC media, per-app WASAPI mixer, timer & offline voice assistant"),
         );
 
-        // Group 1: Island Toggles + Top Margin Slider (4*36 + 46 = 190px)
-        y -= 4.0;
-        self.draw_group_box(d2d, c.left, y, w, 190.0);
+        // Group 1: Island + macOS 26 Top Bar + OSD HUD Toggles + Top Margin Slider (6*30 + 46 = 226px)
+        y -= 8.0;
+        self.draw_group_box(d2d, c.left, y, w, 226.0);
         let mut gy = y;
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Mostrar Isla Dinámica superior", "Show Top Dynamic Island"), "", cfg.show_island, ControlAction::ToggleShowIsland, false);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Expandir automáticamente al pasar el ratón", "Auto-expand on hover"), "", cfg.island_expand_on_hover, ControlAction::ToggleIslandHover, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Subir / bajar volumen con la rueda del ratón sobre la Isla", "Scroll mouse wheel over Island to adjust Master Volume"), "", cfg.island_scroll_volume, ControlAction::ToggleIslandScrollVol, true);
-        gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Avisos en vivo al conectar / desconectar cargador", "Show live charging / battery status alerts"), "", cfg.island_show_charging_alerts, ControlAction::ToggleIslandCharging, true);
+        let island_rows: [(&str, bool, ControlAction); 6] = [
+            (tr(lang, "Mostrar Isla Dinámica superior (Estante archivos + Mixer)", "Show Top Dynamic Island (File Shelf + Mixer)"), cfg.show_island, ControlAction::ToggleShowIsland),
+            (tr(lang, "Barra superior flotante macOS 26 (auto-oculta al maximizar)", "macOS 26 Floating Menu Bar (auto-hides on maximize)"), cfg.show_menu_bar, ControlAction::ToggleShowMenuBar),
+            (tr(lang, "OSD Liquid Glass (Bloq Mayús, Modo Juego y Enfoque)", "Liquid Glass OSD HUD (Caps Lock, Game Mode & Focus)"), cfg.show_osd_hud, ControlAction::ToggleShowOsdHud),
+            (tr(lang, "Expandir Isla automáticamente al pasar el ratón", "Auto-expand Island on hover"), cfg.island_expand_on_hover, ControlAction::ToggleIslandHover),
+            (tr(lang, "Subir / bajar volumen con la rueda sobre la Isla", "Scroll mouse wheel over Island for Master Volume"), cfg.island_scroll_volume, ControlAction::ToggleIslandScrollVol),
+            (tr(lang, "Avisos en vivo al conectar / desconectar cargador", "Show live charging / battery status alerts"), cfg.island_show_charging_alerts, ControlAction::ToggleIslandCharging),
+        ];
+        for (i, (lbl, checked, act)) in island_rows.into_iter().enumerate() {
+            let rh = 30.0;
+            if i > 0 {
+                self.draw_row_divider(d2d, c.left, gy, w);
+            }
+            let row = D2D_RECT_F { left: c.left, top: gy, right: c.left + w, bottom: gy + rh };
+            if self.is_hovered(row) {
+                if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.038)) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 10.0, radiusY: 10.0 }, &hb); }
+                }
+            }
+            draw_text_left(
+                gfx, d2d, lbl,
+                D2D_RECT_F { left: c.left + 16.0, top: gy, right: c.left + w - 72.0, bottom: gy + rh },
+                12.5, weight_medium(), rgba(255, 255, 255, 0.92),
+            );
+            self.draw_ios_switch(d2d, c.left + w - 14.0, gy + rh * 0.5, checked);
+            self.hits.push(HitItem { rect: row, action: act });
+            gy += rh;
+        }
         let [ar, ag, ab] = cfg.accent_rgb();
         let _ = self.draw_slider_in_group(
             gfx, d2d, c.left, gy, w,
@@ -1745,14 +1928,14 @@ impl SettingsWindow {
             rgba(ar, ag, ab, 0.96),
             true,
         );
-        y += 198.0;
+        y += 234.0;
 
         // Group 2: «Oye Siri» V3 Anti-Noise Voice Assistant Card (172px)
         self.draw_group_box(d2d, c.left, y, w, 172.0);
         let mut sy = y;
         sy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, sy, w,
-            ([176, 98, 255], "✦"),
+            ([176, 98, 255], "SF_SPARKLE"),
             tr(lang, "Asistente «Oye Siri» (local · sin internet)", "«Hey Siri» Voice Assistant (offline)"),
             "Ctrl+Alt+Space",
             true,
@@ -1762,7 +1945,7 @@ impl SettingsWindow {
         );
         sy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, sy, w,
-            ([48, 209, 88], "🎙"),
+            ([48, 209, 88], "SF_MIC"),
             tr(lang, "Escucha manos libres «Oye Siri» (filtro anti-ruido V3)", "Hands-free «Hey Siri» wake word (anti-noise V3)"),
             tr(lang, "0 falsas alarmas", "0 false wakes"),
             false,
@@ -1772,7 +1955,7 @@ impl SettingsWindow {
         );
         sy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, sy, w,
-            ([56, 198, 248], "🔊"),
+            ([56, 198, 248], "SF_SPK"),
             tr(lang, "Responder hablando en voz alta", "Speak replies aloud (Windows TTS)"),
             "Helena / Zira",
             false,
@@ -1815,13 +1998,13 @@ impl SettingsWindow {
         );
         y += 180.0;
 
-        // Group 3: Quick Timer Launcher Card (84px)
-        self.draw_group_box(d2d, c.left, y, w, 84.0);
+        // Group 3: Quick Timer Launcher Card (76px)
+        self.draw_group_box(d2d, c.left, y, w, 76.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "LANZAR TEMPORIZADOR RÁPIDO EN LA ISLA", "LAUNCH QUICK TIMER ON ISLAND"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 9.0, right: c.right - 16.0, bottom: y + 25.0 },
-            9.8, weight_bold(), rgba(255, 168, 52, 0.90),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 7.0, right: c.right - 16.0, bottom: y + 22.0 },
+            9.6, weight_bold(), rgba(255, 168, 52, 0.90),
         );
         let presets = [5u64, 10, 25, 45];
         let bw = (w - 32.0 - 24.0) / 4.0;
@@ -1830,9 +2013,9 @@ impl SettingsWindow {
                 gfx, d2d,
                 D2D_RECT_F {
                     left: c.left + 16.0 + i as f32 * (bw + 8.0),
-                    top: y + 34.0,
+                    top: y + 30.0,
                     right: c.left + 16.0 + i as f32 * (bw + 8.0) + bw,
-                    bottom: y + 70.0,
+                    bottom: y + 64.0,
                 },
                 &format!("{} min", m),
                 rgba(255, 159, 10, 0.22),
@@ -1840,31 +2023,75 @@ impl SettingsWindow {
                 ControlAction::StartTimer(m),
             );
         }
-        y += 94.0;
+        y += 84.0;
 
-        // Group 4: Dynamic Island Gestures & Live Capabilities Card (144px)
-        self.draw_group_box(d2d, c.left, y, w, 144.0);
+        // Group 4: Configurable 4-Corner macOS Hot Corners Studio (136px)
+        self.draw_group_box(d2d, c.left, y, w, 136.0);
         draw_text_left(
             gfx, d2d,
-            tr(lang, "COMANDOS DE VOZ Y GESTOS EN VIVO", "VOICE COMMANDS & LIVE GESTURES"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 9.0, right: c.right - 16.0, bottom: y + 25.0 },
-            9.8, weight_bold(), rgba(255, 255, 255, 0.44),
+            tr(lang, "ESQUINAS ACTIVAS macOS (HOT CORNERS) · CLIC PARA CAMBIAR", "macOS HOT CORNERS STUDIO · CLICK TO CYCLE"),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 8.0, right: c.right - 120.0, bottom: y + 24.0 },
+            9.5, weight_bold(), rgba(255, 255, 255, 0.50),
         );
-        let tips = [
-            ("«Oye Siri»", tr(lang, "100+ comandos locales: apps, volumen por app, canciones, clima, timer", "100+ local commands: apps, per-app volume, songs, weather, timers")),
-            (tr(lang, "Clic central", "Middle click"), tr(lang, "Reproducir / Pausar música al instante", "Instant Play / Pause active media")),
-            (tr(lang, "Rueda ratón", "Mouse wheel"), tr(lang, "HUD de volumen OLED con vúmetro WASAPI", "OLED Volume HUD with live WASAPI meter")),
-            (tr(lang, "Clic derecho", "Right click"), tr(lang, "Siri, salto directo de pestaña, Café y Cuentagotas", "Siri, quick tab jump, Caffeine & Color Picker")),
+        let hc_state_r = D2D_RECT_F { left: c.right - 112.0, top: y + 6.0, right: c.right - 14.0, bottom: y + 26.0 };
+        self.draw_button(
+            gfx, d2d,
+            hc_state_r,
+            if cfg.hot_corners_enabled { tr(lang, "Activas: ON", "Active: ON") } else { tr(lang, "Activas: OFF", "Active: OFF") },
+            if cfg.hot_corners_enabled { rgba(48, 209, 88, 0.28) } else { rgba(255, 255, 255, 0.08) },
+            if cfg.hot_corners_enabled { rgba(164, 255, 192, 0.98) } else { rgba(255, 255, 255, 0.65) },
+            ControlAction::ToggleHotCorners,
+        );
+        let corners = [
+            (0u8, "↖", tr(lang, "Superior Izquierda", "Top Left"), cfg.hot_corner_tl),
+            (1u8, "↗", tr(lang, "Superior Derecha", "Top Right"), cfg.hot_corner_tr),
+            (2u8, "↙", tr(lang, "Inferior Izquierda", "Bottom Left"), cfg.hot_corner_bl),
+            (3u8, "↘", tr(lang, "Inferior Derecha", "Bottom Right"), cfg.hot_corner_br),
         ];
-        for (i, (k, desc)) in tips.iter().enumerate() {
-            let ty = y + 30.0 + i as f32 * 26.5;
-            let kr = D2D_RECT_F { left: c.left + 16.0, top: ty, right: c.left + 114.0, bottom: ty + 20.5 };
-            self.draw_keycap(gfx, d2d, kr, k);
+        let cw = (w - 32.0 - 10.0) * 0.5;
+        let ch = 42.0;
+        for (idx, (cid, arrow, pos_lbl, act)) in corners.iter().enumerate() {
+            let col = (idx % 2) as f32;
+            let row = (idx / 2) as f32;
+            let cr = D2D_RECT_F {
+                left: c.left + 16.0 + col * (cw + 10.0),
+                top: y + 34.0 + row * (ch + 8.0),
+                right: c.left + 16.0 + col * (cw + 10.0) + cw,
+                bottom: y + 34.0 + row * (ch + 8.0) + ch,
+            };
+            let hov = self.is_hovered(cr);
+            let is_on = *act != crate::config::HotCornerAction::None && cfg.hot_corners_enabled;
+            let bg_c = if hov {
+                rgba(ar, ag, ab, 0.26)
+            } else if is_on {
+                rgba(255, 255, 255, 0.085)
+            } else {
+                rgba(255, 255, 255, 0.04)
+            };
+            let rr = D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 };
+            if let Some(bg) = solid_brush(d2d, bg_c) {
+                unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
+            }
+            if is_on || hov {
+                draw_liquid_glass_rim(d2d, cr, 10.0, if hov { 0.34 } else { 0.18 }, 0.08, 0.12, 0.9);
+            }
+            let badge = D2D_RECT_F { left: cr.left + 8.0, top: cr.top + 9.0, right: cr.left + 32.0, bottom: cr.bottom - 9.0 };
+            if let Some(bb) = solid_brush(d2d, if is_on { rgba(ar, ag, ab, 0.30) } else { rgba(255, 255, 255, 0.08) }) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: badge, radiusX: 7.0, radiusY: 7.0 }, &bb); }
+            }
+            draw_text_center(gfx, d2d, arrow, badge, 12.0, weight_bold(), if is_on { rgba(255, 255, 255, 0.98) } else { rgba(255, 255, 255, 0.54) });
             draw_text_left(
-                gfx, d2d, desc,
-                D2D_RECT_F { left: kr.right + 12.0, top: ty, right: c.right - 16.0, bottom: ty + 20.5 },
-                11.1, weight_normal(), rgba(255, 255, 255, 0.72),
+                gfx, d2d, pos_lbl,
+                D2D_RECT_F { left: badge.right + 9.0, top: cr.top + 4.0, right: cr.right - 10.0, bottom: cr.top + 19.0 },
+                9.8, weight_medium(), rgba(255, 255, 255, 0.50),
             );
+            draw_text_left(
+                gfx, d2d, act.label(lang),
+                D2D_RECT_F { left: badge.right + 9.0, top: cr.top + 18.0, right: cr.right - 10.0, bottom: cr.bottom - 3.0 },
+                12.0, weight_semibold(),
+                if is_on { rgba(255, 255, 255, 0.96) } else { rgba(255, 255, 255, 0.58) },
+            );
+            self.hits.push(HitItem { rect: cr, action: ControlAction::CycleHotCorner(*cid) });
         }
     }
 
@@ -1932,8 +2159,9 @@ impl SettingsWindow {
         );
         self.draw_segmented_control(
             gfx, d2d,
-            D2D_RECT_F { left: c.right - 274.0, top: gy + 8.0, right: c.right - 14.0, bottom: gy + 40.0 },
+            D2D_RECT_F { left: c.right - 332.0, top: gy + 8.0, right: c.right - 14.0, bottom: gy + 40.0 },
             &[
+                ("Clear 26", cfg.widget_style == WidgetStyle::LiquidClear, ControlAction::SetWidgetStyle(WidgetStyle::LiquidClear)),
                 ("Glass", cfg.widget_style == WidgetStyle::Glass, ControlAction::SetWidgetStyle(WidgetStyle::Glass)),
                 (tr(lang, "Oscuro", "Dark"), cfg.widget_style == WidgetStyle::Dark, ControlAction::SetWidgetStyle(WidgetStyle::Dark)),
                 (tr(lang, "Claro", "Light"), cfg.widget_style == WidgetStyle::Light, ControlAction::SetWidgetStyle(WidgetStyle::Light)),
@@ -1956,7 +2184,7 @@ impl SettingsWindow {
             (WidgetKind::NowPlaying, tr(lang, "Música (Apple)", "Now Playing"), rgba(250, 88, 106, 1.0)),
             (WidgetKind::QuickLaunch, tr(lang, "Accesos Rápidos", "Quick Launch"), rgba(100, 210, 255, 1.0)),
             (WidgetKind::BatteryPower, tr(lang, "Batería / Discos", "Power & Drives"), rgba(52, 211, 126, 1.0)),
-            (WidgetKind::GamingHub, tr(lang, "🎮 Gaming Hub (Ping)", "🎮 Gaming Hub (Ping)"), rgba(48, 209, 88, 1.0)),
+            (WidgetKind::GamingHub, tr(lang, "Gaming Hub (Ping)", "Gaming Hub (Ping)"), rgba(48, 209, 88, 1.0)),
         ];
         let col_w = (w - 12.0) * 0.5;
         let row_h = 30.0;
@@ -2211,16 +2439,16 @@ impl SettingsWindow {
         let cols = 4;
         let gap = 12.0;
         let card_w = (w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let card_h = 90.0;
+        let card_h = 84.0;
 
         for (i, preset) in WALLPAPER_PRESETS.iter().enumerate() {
             let col = (i % cols) as f32;
             let row = (i / cols) as f32;
             let r = D2D_RECT_F {
                 left: c.left + col * (card_w + gap),
-                top: y0 + row * (card_h + 28.0),
+                top: y0 + row * (card_h + 26.0),
                 right: c.left + col * (card_w + gap) + card_w,
-                bottom: y0 + row * (card_h + 28.0) + card_h,
+                bottom: y0 + row * (card_h + 26.0) + card_h,
             };
             let hov = self.is_hovered(r);
             let active = cfg.active_wallpaper_preset == i && cfg.custom_wallpaper_path.is_empty();
@@ -2331,8 +2559,32 @@ impl SettingsWindow {
         }
 
         let [ar, ag, ab] = cfg.accent_rgb();
+        // Hardware Night Shift (Luz Nocturna) Studio Control Group Box
+        let ns_y = y0 + 4.0 * (card_h + 26.0) + 4.0;
+        self.draw_group_box(d2d, c.left, ns_y, w, 80.0);
+        let ns_next = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, ns_y + 3.0, w,
+            ([255, 168, 52], "SF_MOON"),
+            tr(lang, "Luz Nocturna (Night Shift)", "Night Shift (Warm Display)"),
+            tr(lang, "Hardware GPU · 0% CPU", "Hardware GPU · 0% CPU"),
+            false,
+            cfg.night_shift_enabled,
+            ControlAction::ToggleNightShift,
+            false,
+        );
+        let ns_norm = (cfg.night_shift_strength.clamp(0.20, 0.85) - 0.20) / (0.85 - 0.20);
+        let _ = self.draw_slider_in_group(
+            gfx, d2d, c.left, ns_next + 1.0, w,
+            tr(lang, "Calidez de pantalla", "Display Warmth"),
+            &format!("{:.0}%", cfg.night_shift_strength.clamp(0.20, 0.85) * 100.0),
+            ns_norm,
+            SliderKind::NightShiftStrength,
+            rgba(255, 162, 54, 0.96),
+            true,
+        );
+
         // iOS 26 Lock Screen Clock Style 4-way Segmented Picker
-        let clk_y = c.bottom - 88.0;
+        let clk_y = c.bottom - 86.0;
         draw_text_left(
             gfx, d2d,
             tr(lang, "RELOJ BLOQUEO iOS 26", "iOS 26 LOCK CLOCK"),
@@ -2360,9 +2612,9 @@ impl SettingsWindow {
             ControlAction::ImportWallpaper,
         );
         let lock_lbl = if cfg.iphone_lock_screen {
-            tr(lang, "🔒 Bloqueo iPhone: ON", "🔒 iPhone Lock: ON")
+            tr(lang, "Bloqueo iOS 26: ON", "iOS 26 Lock: ON")
         } else {
-            tr(lang, "🔒 Bloqueo iPhone: OFF", "🔒 iPhone Lock: OFF")
+            tr(lang, "Bloqueo iOS 26: OFF", "iOS 26 Lock: OFF")
         };
         self.draw_button(
             gfx, d2d,
@@ -2746,6 +2998,20 @@ impl SettingsWindow {
                                 cfg.accent_rgb(),
                             ));
                         }
+                        ControlAction::CycleHotCorner(cid) => {
+                            let next = match cid {
+                                0 => { cfg.hot_corner_tl = cfg.hot_corner_tl.next(); cfg.hot_corner_tl }
+                                1 => { cfg.hot_corner_tr = cfg.hot_corner_tr.next(); cfg.hot_corner_tr }
+                                2 => { cfg.hot_corner_bl = cfg.hot_corner_bl.next(); cfg.hot_corner_bl }
+                                _ => { cfg.hot_corner_br = cfg.hot_corner_br.next(); cfg.hot_corner_br }
+                            };
+                            cfg.hot_corners_enabled = true;
+                            cfg.save();
+                            actions.push(AppAction::ShowIslandToast(
+                                format!("Hot Corner: {}", next.label(cfg.language)),
+                                cfg.accent_rgb(),
+                            ));
+                        }
                         ControlAction::SetAccentTheme(th) => {
                             cfg.accent_theme = th;
                             cfg.save();
@@ -2768,6 +3034,19 @@ impl SettingsWindow {
                         ControlAction::ImportConfig => {
                             actions.push(AppAction::ImportConfig);
                         }
+                        ControlAction::ResetAllDefaults => {
+                            let now = Instant::now();
+                            if self.reset_confirm_until.map(|t| now < t).unwrap_or(false) {
+                                self.reset_confirm_until = None;
+                                actions.push(AppAction::ResetAllDefaults);
+                            } else {
+                                self.reset_confirm_until = Some(now + std::time::Duration::from_secs(4));
+                                actions.push(AppAction::ShowIslandToast(
+                                    tr(cfg.language, "Pulsa otra vez para restablecer todo", "Click again to reset all defaults").into(),
+                                    [255, 159, 10],
+                                ));
+                            }
+                        }
                         ControlAction::CopyDiagnostics => {
                             actions.push(AppAction::CopyDiagnostics);
                         }
@@ -2778,6 +3057,18 @@ impl SettingsWindow {
                             cfg.show_tray_capsule = !cfg.show_tray_capsule;
                             cfg.save();
                             actions.push(AppAction::ApplyConfigChanges);
+                        }
+                        ControlAction::ToggleDockHoverPreviews => {
+                            cfg.dock_hover_previews = !cfg.dock_hover_previews;
+                            cfg.save();
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.dock_hover_previews {
+                                    tr(cfg.language, "Vista previa GPU en el Dock activada", "Dock live GPU previews ON").into()
+                                } else {
+                                    tr(cfg.language, "Vista previa GPU en el Dock desactivada", "Dock live GPU previews OFF").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
                         }
                         ControlAction::ToggleDodgeWindows => {
                             cfg.dock_dodge_windows = !cfg.dock_dodge_windows;
@@ -2822,6 +3113,21 @@ impl SettingsWindow {
                             cfg.save();
                             actions.push(AppAction::RefreshDockIcons);
                         }
+                        ControlAction::ToggleSnapZones => {
+                            cfg.snap_zones_enabled = !cfg.snap_zones_enabled;
+                            cfg.save();
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.snap_zones_enabled {
+                                    tr(cfg.language, "Zonas Snap al arrastrar activadas", "Drag-to-Top Snap Zones ON").into()
+                                } else {
+                                    tr(cfg.language, "Zonas Snap desactivadas", "Drag-to-Top Snap Zones OFF").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
+                        ControlAction::SetDesktopIconScale(sc) => {
+                            actions.push(AppAction::SetDesktopIconScale(sc));
+                        }
                         ControlAction::Slider(sk, sr) => {
                             let n = ((lx - sr.left) / (sr.right - sr.left).max(1.0)).clamp(0.0, 1.0);
                             apply_slider_value(cfg, sk, n);
@@ -2830,6 +3136,8 @@ impl SettingsWindow {
                             unsafe { SetCapture(self.hwnd); }
                             if sk == SliderKind::CursorScale {
                                 actions.push(AppAction::ApplyMacosCursorScale);
+                            } else if sk == SliderKind::NightShiftStrength {
+                                actions.push(AppAction::ApplyNightShiftStrength);
                             } else {
                                 actions.push(AppAction::ApplyConfigChanges);
                             }
@@ -2857,6 +3165,23 @@ impl SettingsWindow {
                         }
 
                         ControlAction::ToggleShowIsland => actions.push(AppAction::ToggleIsland),
+                        ControlAction::ToggleShowMenuBar => {
+                            cfg.show_menu_bar = !cfg.show_menu_bar;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                        }
+                        ControlAction::ToggleShowOsdHud => {
+                            cfg.show_osd_hud = !cfg.show_osd_hud;
+                            cfg.save();
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.show_osd_hud {
+                                    tr(cfg.language, "OSD Liquid Glass activado", "Liquid Glass OSD HUD ON").into()
+                                } else {
+                                    tr(cfg.language, "OSD Liquid Glass desactivado", "Liquid Glass OSD HUD OFF").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
                         ControlAction::ToggleIslandHover => {
                             cfg.island_expand_on_hover = !cfg.island_expand_on_hover;
                             cfg.save();
@@ -2981,6 +3306,7 @@ impl SettingsWindow {
 
                         ControlAction::ApplyWallpaper(idx) => actions.push(AppAction::ApplyWallpaperPreset(idx)),
                         ControlAction::ImportWallpaper => actions.push(AppAction::ImportCustomWallpaper),
+                        ControlAction::ToggleNightShift => actions.push(AppAction::ToggleNightShift),
                         ControlAction::ToggleIphoneLock => {
                             cfg.iphone_lock_screen = !cfg.iphone_lock_screen;
                             cfg.save();
@@ -3052,7 +3378,9 @@ impl SettingsWindow {
                 if let Some((sk, sr)) = self.dragging_slider {
                     let n = ((lx - sr.left) / (sr.right - sr.left).max(1.0)).clamp(0.0, 1.0);
                     apply_slider_value(cfg, sk, n);
-                    if sk != SliderKind::CursorScale {
+                    if sk == SliderKind::NightShiftStrength {
+                        actions.push(AppAction::ApplyNightShiftStrength);
+                    } else if sk != SliderKind::CursorScale {
                         actions.push(AppAction::ApplyConfigChanges);
                     }
                     self.dirty = true;
@@ -3280,6 +3608,10 @@ fn apply_slider_value(cfg: &mut AppConfig, kind: SliderKind, n: f32) {
             let raw = 0.60 + n * 0.75;
             cfg.cursor_scale = ((raw * 20.0).round() / 20.0).clamp(0.60, 1.35);
         }
+        SliderKind::NightShiftStrength => {
+            cfg.night_shift_strength = (0.20 + n * 0.65).clamp(0.20, 0.85);
+            cfg.night_shift_enabled = true;
+        }
     }
 }
 
@@ -3295,5 +3627,58 @@ unsafe extern "system" fn settings_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_sliders_quantize_and_clamp_accurately() {
+        let mut cfg = AppConfig::default();
+        apply_slider_value(&mut cfg, SliderKind::DockIconSize, 0.0);
+        assert_eq!(cfg.dock_icon_size, 34.0);
+        apply_slider_value(&mut cfg, SliderKind::DockIconSize, 1.0);
+        assert_eq!(cfg.dock_icon_size, 64.0);
+
+        apply_slider_value(&mut cfg, SliderKind::DockMag, 0.0);
+        assert!((cfg.dock_magnification - 1.0).abs() < 1e-4);
+        apply_slider_value(&mut cfg, SliderKind::DockMag, 1.0);
+        assert!((cfg.dock_magnification - 1.75).abs() < 1e-4);
+
+        apply_slider_value(&mut cfg, SliderKind::IslandMargin, 0.0);
+        assert_eq!(cfg.island_top_margin, 4);
+        apply_slider_value(&mut cfg, SliderKind::IslandMargin, 1.0);
+        assert_eq!(cfg.island_top_margin, 28);
+    }
+
+    #[test]
+    fn cursor_scale_quantizes_to_5pct_and_night_shift_enables_filter() {
+        let mut cfg = AppConfig::default();
+        cfg.night_shift_enabled = false;
+        apply_slider_value(&mut cfg, SliderKind::CursorScale, 0.33);
+        let pct = (cfg.cursor_scale * 100.0).round() as i32;
+        assert_eq!(pct % 5, 0);
+        assert!(cfg.cursor_scale >= 0.60 && cfg.cursor_scale <= 1.35);
+
+        apply_slider_value(&mut cfg, SliderKind::NightShiftStrength, 0.5);
+        assert!(cfg.night_shift_enabled);
+        assert!(cfg.night_shift_strength >= 0.20 && cfg.night_shift_strength <= 0.85);
+    }
+
+    #[test]
+    fn settings_tabs_index_matches_all_six_sections() {
+        let tabs = [
+            SettingsTab::General,
+            SettingsTab::Dock,
+            SettingsTab::Island,
+            SettingsTab::Widgets,
+            SettingsTab::Wallpapers,
+            SettingsTab::Updates,
+        ];
+        for (i, t) in tabs.iter().enumerate() {
+            assert_eq!(t.index(), i);
+        }
     }
 }

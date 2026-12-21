@@ -8,7 +8,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON,
+    GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_RBUTTON, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW, SetWindowPos,
@@ -31,6 +31,47 @@ const CARD_H: f32 = 86.0;
 const PAD: f32 = 12.0;
 const GRID_N: usize = 7;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorCopyFormat {
+    Hex,
+    Rgb,
+    Hsl,
+    CssRgb,
+}
+
+impl ColorCopyFormat {
+    pub fn next(self) -> Self {
+        match self {
+            ColorCopyFormat::Hex => ColorCopyFormat::Rgb,
+            ColorCopyFormat::Rgb => ColorCopyFormat::Hsl,
+            ColorCopyFormat::Hsl => ColorCopyFormat::CssRgb,
+            ColorCopyFormat::CssRgb => ColorCopyFormat::Hex,
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            ColorCopyFormat::Hex => "HEX",
+            ColorCopyFormat::Rgb => "RGB",
+            ColorCopyFormat::Hsl => "HSL",
+            ColorCopyFormat::CssRgb => "CSS",
+        }
+    }
+}
+
+pub fn format_color_copy(rgb: [u8; 3], fmt: ColorCopyFormat) -> String {
+    let [r, g, b] = rgb;
+    match fmt {
+        ColorCopyFormat::Hex => format!("#{:02X}{:02X}{:02X}", r, g, b),
+        ColorCopyFormat::Rgb => format!("rgb({}, {}, {})", r, g, b),
+        ColorCopyFormat::Hsl => {
+            let (h, s, l) = rgb_to_hsl(r, g, b);
+            format!("hsl({}deg, {}%, {}%)", h, s, l)
+        }
+        ColorCopyFormat::CssRgb => format!("rgb({} {} {})", r, g, b),
+    }
+}
+
 pub struct ColorPickerLoupe {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
@@ -38,10 +79,12 @@ pub struct ColorPickerLoupe {
     w_px: u32,
     h_px: u32,
     pub active: bool,
+    copy_fmt: ColorCopyFormat,
     last_cursor: (i32, i32),
     prev_lbtn: bool,
     prev_rbtn: bool,
     prev_esc: bool,
+    prev_tab: bool,
     pixels: [[u8; 3]; GRID_N * GRID_N],
     center_rgb: [u8; 3],
 }
@@ -94,10 +137,12 @@ impl ColorPickerLoupe {
                 w_px: w_px as u32,
                 h_px: h_px as u32,
                 active: false,
+                copy_fmt: ColorCopyFormat::Hex,
                 last_cursor: (-9999, -9999),
                 prev_lbtn: true,
                 prev_rbtn: true,
                 prev_esc: true,
+                prev_tab: false,
                 pixels: [[24, 28, 38]; GRID_N * GRID_N],
                 center_rgb: [10, 132, 255],
             })
@@ -116,6 +161,7 @@ impl ColorPickerLoupe {
             self.prev_lbtn = (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0;
             self.prev_rbtn = (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0;
             self.prev_esc = (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0;
+            self.prev_tab = (GetAsyncKeyState(VK_TAB.0 as i32) as u16 & 0x8000) != 0;
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
     }
@@ -138,23 +184,30 @@ impl ColorPickerLoupe {
             return;
         }
 
-        let (lbtn, rbtn, esc) = unsafe {
+        let (lbtn, rbtn, esc, tab) = unsafe {
             (
                 (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0,
                 (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0,
                 (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0,
+                (GetAsyncKeyState(VK_TAB.0 as i32) as u16 & 0x8000) != 0,
             )
         };
         let l_pressed = lbtn && !self.prev_lbtn;
         let r_pressed = rbtn && !self.prev_rbtn;
         let esc_pressed = esc && !self.prev_esc;
+        let tab_pressed = tab && !self.prev_tab;
         self.prev_lbtn = lbtn;
         self.prev_rbtn = rbtn;
         self.prev_esc = esc;
+        self.prev_tab = tab;
 
         if r_pressed || esc_pressed {
             self.stop();
             return;
+        }
+        if tab_pressed {
+            self.copy_fmt = self.copy_fmt.next();
+            self.last_cursor = (-9999, -9999);
         }
 
         let mut pt = POINT::default();
@@ -164,11 +217,10 @@ impl ColorPickerLoupe {
 
         if l_pressed {
             self.sample_grid(pt.x, pt.y);
-            let [r, g, b] = self.center_rgb;
-            let hex = format!("#{:02X}{:02X}{:02X}", r, g, b);
-            copy_text_to_clipboard(&hex);
+            let out = format_color_copy(self.center_rgb, self.copy_fmt);
+            copy_text_to_clipboard(&out);
             actions.push(AppAction::ShowIslandToast(
-                format!("{} {}", hex, tr(cfg.language, "copiado", "copied")),
+                format!("{} {}", out, tr(cfg.language, "copiado", "copied")),
                 self.center_rgb,
             ));
             self.stop();
@@ -303,26 +355,41 @@ impl ColorPickerLoupe {
         }
 
         let hex = format!("#{:02X}{:02X}{:02X}", cr_r, cr_g, cr_b);
+        let [ar, ag, ab] = cfg.accent_rgb();
+        let active_col = rgba(ar.saturating_add(40), ag.saturating_add(40), ab.saturating_add(40), 1.0);
         draw_text_left(
             gfx, &d2d, &hex,
             D2D_RECT_F { left: sw_r.right + 8.0, top: card.top + 10.0, right: card.right - 10.0, bottom: card.top + 30.0 },
-            15.0, weight_bold(), rgba(255, 255, 255, 0.98),
+            15.0, weight_bold(),
+            if self.copy_fmt == ColorCopyFormat::Hex { active_col } else { rgba(255, 255, 255, 0.96) },
         );
         draw_text_left(
-            gfx, &d2d, &format!("rgb({}, {}, {})", cr_r, cr_g, cr_b),
+            gfx, &d2d,
+            if self.copy_fmt == ColorCopyFormat::CssRgb {
+                format!("rgb({} {} {})", cr_r, cr_g, cr_b)
+            } else {
+                format!("rgb({}, {}, {})", cr_r, cr_g, cr_b)
+            }.as_str(),
             D2D_RECT_F { left: tx, top: card.top + 32.0, right: card.right - 10.0, bottom: card.top + 48.0 },
-            10.8, weight_semibold(), rgba(255, 255, 255, 0.72),
+            10.8, weight_semibold(),
+            if matches!(self.copy_fmt, ColorCopyFormat::Rgb | ColorCopyFormat::CssRgb) { active_col } else { rgba(255, 255, 255, 0.72) },
         );
         let (h, s, l) = rgb_to_hsl(cr_r, cr_g, cr_b);
         draw_text_left(
             gfx, &d2d, &format!("hsl({}°, {}%, {}%)", h, s, l),
             D2D_RECT_F { left: tx, top: card.top + 48.0, right: card.right - 10.0, bottom: card.top + 63.0 },
-            10.4, weight_medium(), rgba(255, 255, 255, 0.56),
+            10.4, weight_medium(),
+            if self.copy_fmt == ColorCopyFormat::Hsl { active_col } else { rgba(255, 255, 255, 0.56) },
+        );
+        let hint = format!(
+            "{} {} · Tab",
+            tr(cfg.language, "Clic:", "Click:"),
+            self.copy_fmt.tag()
         );
         draw_text_left(
-            gfx, &d2d, tr(cfg.language, "Clic: copiar · Esc", "Click: copy · Esc"),
+            gfx, &d2d, &hint,
             D2D_RECT_F { left: tx, top: card.bottom - 20.0, right: card.right - 10.0, bottom: card.bottom - 6.0 },
-            9.4, weight_medium(), rgba(132, 194, 255, 0.85),
+            9.4, weight_medium(), rgba(132, 194, 255, 0.90),
         );
 
         if let Some(s) = self.surface.as_ref() {
@@ -384,7 +451,7 @@ impl ColorPickerLoupe {
     }
 }
 
-fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
+pub fn rgb_to_hsl(r: u8, g: u8, b: u8) -> (u16, u8, u8) {
     let rf = r as f32 / 255.0;
     let gf = g as f32 / 255.0;
     let bf = b as f32 / 255.0;
@@ -427,5 +494,32 @@ mod tests {
         assert_eq!(rgb_to_hsl(0, 0, 255), (240, 100, 50));
         assert_eq!(rgb_to_hsl(255, 255, 255), (0, 0, 100));
         assert_eq!(rgb_to_hsl(0, 0, 0), (0, 0, 0));
+    }
+
+    #[test]
+    fn rgb_to_hsl_handles_secondary_colors_and_grays() {
+        assert_eq!(rgb_to_hsl(255, 255, 0), (60, 100, 50));
+        assert_eq!(rgb_to_hsl(0, 255, 255), (180, 100, 50));
+        assert_eq!(rgb_to_hsl(255, 0, 255), (300, 100, 50));
+        let (h, s, l) = rgb_to_hsl(128, 128, 128);
+        assert_eq!(h, 0);
+        assert_eq!(s, 0);
+        assert!((49..=51).contains(&l));
+    }
+
+    #[test]
+    fn color_copy_format_cycles_all_four_and_formats_accurately() {
+        let mut f = ColorCopyFormat::Hex;
+        for _ in 0..4 {
+            assert!(!f.tag().is_empty());
+            f = f.next();
+        }
+        assert_eq!(f, ColorCopyFormat::Hex);
+
+        let c = [10, 132, 255];
+        assert_eq!(format_color_copy(c, ColorCopyFormat::Hex), "#0A84FF");
+        assert_eq!(format_color_copy(c, ColorCopyFormat::Rgb), "rgb(10, 132, 255)");
+        assert_eq!(format_color_copy(c, ColorCopyFormat::CssRgb), "rgb(10 132 255)");
+        assert!(format_color_copy(c, ColorCopyFormat::Hsl).starts_with("hsl("));
     }
 }

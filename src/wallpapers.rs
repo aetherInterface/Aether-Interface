@@ -591,4 +591,14 @@ mod tests {
             assert!(g[0].is_finite() && g[1].is_finite() && g[2].is_finite());
         }
     }
+
+    #[test]
+    fn wallpaper_preset_names_are_unique_and_accent_rgb_non_black() {
+        let mut seen = std::collections::HashSet::new();
+        for p in WALLPAPER_PRESETS {
+            assert!(seen.insert(p.name_en), "duplicate wallpaper name: {}", p.name_en);
+            let [r, g, b] = p.accent_rgb;
+            assert!(r as u32 + g as u32 + b as u32 > 30);
+        }
+    }
 }

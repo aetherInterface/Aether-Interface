@@ -8,30 +8,33 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{
-    EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    EmptyWorkingSet, EnumProcesses, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, GetCursorPos, IsIconic, IsWindow,
     LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
     CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, DockMaterial};
 use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse,
-    draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
-    weight_semibold, wide, DCompSurface, GfxContext,
+    draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel, draw_liquid_glass_rim,
+    draw_soft_glow_ellipse, draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right,
+    extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
+    weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+};
+use crate::icons_vec::{
+    draw_sf_control_center, draw_sf_restart, draw_sf_sparkle, draw_sf_speaker, draw_sf_wifi,
 };
 use crate::media_audio::{format_net_speed, AudioCommand, LiveSystemState, MediaAudioService};
 use crate::shared::AppAction;
@@ -74,9 +77,11 @@ enum CapsuleHit {
 #[derive(Debug, Clone)]
 enum PopoverHit {
     Refresh,
+    ClearQuery,
     FocusOrLaunch(usize),
     CloseApp(usize),
     TaskManager,
+    OpenControlCenter,
     ToggleWinTaskbar,
 }
 
@@ -113,6 +118,7 @@ pub struct TrayCapsuleWindow {
     pop_last_anim: Instant,
     pop_mouse: Option<(f32, f32)>,
     pop_scroll: usize,
+    pop_query: String,
     pop_apps: Vec<BgAppEntry>,
     pop_hits: Vec<(D2D_RECT_F, PopoverHit)>,
     pop_icons: HashMap<String, ID2D1Bitmap>,
@@ -207,6 +213,7 @@ impl TrayCapsuleWindow {
                 pop_last_anim: Instant::now(),
                 pop_mouse: None,
                 pop_scroll: 0,
+                pop_query: String::new(),
                 pop_apps: Vec::new(),
                 pop_hits: Vec::new(),
                 pop_icons: HashMap::new(),
@@ -345,12 +352,15 @@ impl TrayCapsuleWindow {
         }
         self.pop_visible = false;
         self.pop_mouse = None;
+        self.pop_query.clear();
+        self.pop_scroll = 0;
         self.pop_hits.clear();
         self.pop_icons.clear(); // Free ALL icon bitmaps -> 0.00 MB RAM while closed!
         self.pop_surface = None;
         self.dirty = true;
         unsafe {
             let _ = ShowWindow(self.pop_hwnd, SW_HIDE);
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -610,44 +620,11 @@ impl TrayCapsuleWindow {
             }
         }
         let cccx = (cc_r.left + cc_r.right) * 0.5;
-        if let Some(cb) = solid_brush(&d2d, if cc_hov { rgba(ar, ag, ab, 1.0) } else { fg }) {
-            unsafe {
-                // Upper pill outline + left knob
-                d2d.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: cccx - 6.5, top: cy - 6.0, right: cccx + 6.5, bottom: cy - 0.8 },
-                        radiusX: 2.6,
-                        radiusY: 2.6,
-                    },
-                    &cb,
-                    1.25,
-                    None,
-                );
-                d2d.FillEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cccx - 3.6, y: cy - 3.4 }, radiusX: 1.9, radiusY: 1.9 },
-                    &cb,
-                );
-                // Lower pill filled subtle + right knob
-                d2d.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F { left: cccx - 6.5, top: cy + 0.8, right: cccx + 6.5, bottom: cy + 6.0 },
-                        radiusX: 2.6,
-                        radiusY: 2.6,
-                    },
-                    &cb,
-                    1.25,
-                    None,
-                );
-                d2d.FillEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cccx + 3.6, y: cy + 3.4 }, radiusX: 1.9, radiusY: 1.9 },
-                    &cb,
-                );
-            }
-        }
+        draw_sf_control_center(&d2d, cccx, cy, 17.5, if cc_hov { rgba(ar, ag, ab, 1.0) } else { fg });
         self.hits.push((cc_r, CapsuleHit::ControlCenter));
         x += 30.0;
 
-        // 3. `✦` Siri Quick Mini Orb Button
+        // 3. Apple Intelligence Siri Quick Mini Orb Button (Vector Sparkle!)
         let siri_r = D2D_RECT_F { left: x, top: cy - 14.0, right: x + 28.0, bottom: cy + 14.0 };
         let siri_hov = self.is_cap_hov(siri_r);
         let scx = (siri_r.left + siri_r.right) * 0.5;
@@ -672,11 +649,11 @@ impl TrayCapsuleWindow {
                 );
             }
         }
-        draw_text_center(gfx, &d2d, "✦", siri_r, 9.5, weight_bold(), rgba(255, 255, 255, 0.98));
+        draw_sf_sparkle(gfx, &d2d, scx, cy, 10.5, rgba(255, 255, 255, 0.98));
         self.hits.push((siri_r, CapsuleHit::Siri));
         x += 31.0;
 
-        // 4. Crisp Vector Wi-Fi / Network Icon
+        // 4. Authentic SF Symbol Wi-Fi Vector Icon
         let net_r = D2D_RECT_F { left: x, top: cy - 14.0, right: x + 28.0, bottom: cy + 14.0 };
         if self.is_cap_hov(net_r) {
             if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.25 } else { 0.11 })) {
@@ -694,29 +671,11 @@ impl TrayCapsuleWindow {
         } else {
             fg
         };
-        if let Some(nb) = solid_brush(&d2d, net_col) {
-            unsafe {
-                // Stylized clean signal bars (3 escalating crisp rounded bars)
-                let bar_w = 2.6;
-                let bars = [(ncx - 5.2, 4.5), (ncx - 1.3, 8.2), (ncx + 2.6, 12.0)];
-                for (bx, bh) in bars {
-                    let br = D2D_RECT_F {
-                        left: bx,
-                        top: cy + 5.8 - bh,
-                        right: bx + bar_w,
-                        bottom: cy + 5.8,
-                    };
-                    d2d.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: br, radiusX: 1.2, radiusY: 1.2 },
-                        &nb,
-                    );
-                }
-            }
-        }
+        draw_sf_wifi(gfx, &d2d, ncx, cy, 15.5, net_col);
         self.hits.push((net_r, CapsuleHit::Network));
         x += 30.0;
 
-        // 5. Crisp Vector Volume Speaker Icon (click = mute, wheel = adjust!)
+        // 5. Authentic SF Symbol Volume Speaker Vector Icon (click = mute, wheel = adjust!)
         let vol_r = D2D_RECT_F { left: x, top: cy - 14.0, right: x + 28.0, bottom: cy + 14.0 };
         if self.is_cap_hov(vol_r) {
             if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.25 } else { 0.11 })) {
@@ -731,26 +690,7 @@ impl TrayCapsuleWindow {
         let vcx = (vol_r.left + vol_r.right) * 0.5;
         let muted = live.master_muted || live.master_volume <= 0.005;
         let vcol = if muted { rgba(255, 86, 86, 0.96) } else { fg };
-        if let Some(vb) = solid_brush(&d2d, vcol) {
-            unsafe {
-                d2d.FillRectangle(
-                    &D2D_RECT_F { left: vcx - 6.0, top: cy - 2.4, right: vcx - 2.4, bottom: cy + 2.4 },
-                    &vb,
-                );
-                d2d.DrawLine(D2D_POINT_2F { x: vcx - 2.4, y: cy - 2.4 }, D2D_POINT_2F { x: vcx + 1.2, y: cy - 5.2 }, &vb, 1.5, &gfx.round_stroke);
-                d2d.DrawLine(D2D_POINT_2F { x: vcx - 2.4, y: cy + 2.4 }, D2D_POINT_2F { x: vcx + 1.2, y: cy + 5.2 }, &vb, 1.5, &gfx.round_stroke);
-                d2d.DrawLine(D2D_POINT_2F { x: vcx + 1.2, y: cy - 5.2 }, D2D_POINT_2F { x: vcx + 1.2, y: cy + 5.2 }, &vb, 1.5, &gfx.round_stroke);
-                if muted {
-                    d2d.DrawLine(D2D_POINT_2F { x: vcx + 3.4, y: cy - 2.6 }, D2D_POINT_2F { x: vcx + 7.4, y: cy + 2.6 }, &vb, 1.5, &gfx.round_stroke);
-                    d2d.DrawLine(D2D_POINT_2F { x: vcx + 7.4, y: cy - 2.6 }, D2D_POINT_2F { x: vcx + 3.4, y: cy + 2.6 }, &vb, 1.5, &gfx.round_stroke);
-                } else {
-                    d2d.DrawLine(D2D_POINT_2F { x: vcx + 3.8, y: cy - 2.4 }, D2D_POINT_2F { x: vcx + 3.8, y: cy + 2.4 }, &vb, 1.4, &gfx.round_stroke);
-                    if live.master_volume > 0.35 {
-                        d2d.DrawLine(D2D_POINT_2F { x: vcx + 6.4, y: cy - 4.4 }, D2D_POINT_2F { x: vcx + 6.4, y: cy + 4.4 }, &vb, 1.4, &gfx.round_stroke);
-                    }
-                }
-            }
-        }
+        draw_sf_speaker(gfx, &d2d, vcx, cy, 15.5, live.master_volume, muted, vcol);
         self.hits.push((vol_r, CapsuleHit::Volume));
         x += 31.0;
 
@@ -860,24 +800,8 @@ impl TrayCapsuleWindow {
         let lang = cfg.language;
         let [ar, ag, ab] = cfg.accent_rgb();
 
-        // 1. Apple Liquid Glass Popover Card
-        draw_soft_shadow(&d2d, card, 20.0, 12.0, 6.0, 0.62);
-        if let Some(bg) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: card.left, y: card.top },
-            D2D_POINT_2F { x: card.right, y: card.bottom },
-            rgba(20, 23, 35, 0.96),
-            rgba(10, 12, 18, 0.985),
-        ) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: card, radiusX: 20.0, radiusY: 20.0 },
-                    &bg,
-                );
-            }
-        }
-        draw_soft_glow_ellipse(&d2d, card.right - 60.0, card.top + 32.0, 130.0, 65.0, ar, ag, ab, 0.14);
-        draw_liquid_glass_rim(&d2d, card, 20.0, 0.36, 0.11, 0.22, 1.0);
+        // 1. Apple iOS 26 / macOS 26 Liquid Glass Popover Card
+        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 22.0, [ar, ag, ab], false);
 
         // 2. Header: Title + Live System Telemetry + Refresh Button
         draw_text_left(
@@ -889,22 +813,64 @@ impl TrayCapsuleWindow {
             weight_bold(),
             rgba(255, 255, 255, 0.97),
         );
-        let sub = format!(
-            "{} apps · CPU {:.0}% · RAM {}% · ↓ {}",
-            self.pop_apps.len(),
-            live.telemetry.sys_cpu_pct,
-            live.telemetry.sys_ram_pct,
-            format_net_speed(live.telemetry.net_down_kbps),
-        );
-        draw_text_left(
-            gfx,
-            &d2d,
-            &sub,
-            D2D_RECT_F { left: card.left + 16.0, top: card.top + 31.0, right: card.right - 46.0, bottom: card.top + 46.0 },
-            10.2,
-            weight_medium(),
-            rgba(255, 255, 255, 0.48),
-        );
+        let filtered_apps: Vec<(usize, BgAppEntry)> = self
+            .pop_apps
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| bg_app_matches_query(e, &self.pop_query))
+            .map(|(idx, e)| (idx, e.clone()))
+            .collect();
+
+        if self.pop_query.is_empty() {
+            let sub = format!(
+                "{} apps · CPU {:.0}% · RAM {}% · ↓ {}",
+                self.pop_apps.len(),
+                live.telemetry.sys_cpu_pct,
+                live.telemetry.sys_ram_pct,
+                format_net_speed(live.telemetry.net_down_kbps),
+            );
+            draw_text_left(
+                gfx,
+                &d2d,
+                &sub,
+                D2D_RECT_F { left: card.left + 16.0, top: card.top + 31.0, right: card.right - 46.0, bottom: card.top + 46.0 },
+                10.2,
+                weight_medium(),
+                rgba(255, 255, 255, 0.48),
+            );
+        } else {
+            let chip_r = D2D_RECT_F {
+                left: card.left + 16.0,
+                top: card.top + 30.0,
+                right: card.right - 48.0,
+                bottom: card.top + 48.0,
+            };
+            let chip_hov = self.is_pop_hov(chip_r);
+            if let Some(cb) = solid_brush(&d2d, rgba(ar, ag, ab, if chip_hov { 0.34 } else { 0.22 })) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: chip_r, radiusX: 6.5, radiusY: 6.5 },
+                        &cb,
+                    );
+                }
+            }
+            let chip_lbl = format!(
+                "{}: \"{}\" ({})  ×",
+                tr(lang, "Filtro", "Filter"),
+                self.pop_query,
+                filtered_apps.len()
+            );
+            draw_text_left(
+                gfx,
+                &d2d,
+                &chip_lbl,
+                D2D_RECT_F { left: chip_r.left + 8.0, top: chip_r.top, right: chip_r.right - 6.0, bottom: chip_r.bottom },
+                10.1,
+                weight_semibold(),
+                rgba(255, 255, 255, 0.96),
+            );
+            self.pop_hits.push((chip_r, PopoverHit::ClearQuery));
+        }
 
         let ref_r = D2D_RECT_F {
             left: card.right - 40.0,
@@ -920,7 +886,14 @@ impl TrayCapsuleWindow {
                 );
             }
         }
-        draw_text_center(gfx, &d2d, "↻", ref_r, 13.0, weight_bold(), rgba(255, 255, 255, 0.88));
+        draw_sf_restart(
+            gfx,
+            &d2d,
+            (ref_r.left + ref_r.right) * 0.5,
+            (ref_r.top + ref_r.bottom) * 0.5,
+            13.5,
+            rgba(255, 255, 255, 0.90),
+        );
         self.pop_hits.push((ref_r, PopoverHit::Refresh));
 
         // Divider
@@ -937,19 +910,38 @@ impl TrayCapsuleWindow {
         }
 
         // 3. Scrollable Background Apps List (6 visible rows)
-        let max_scroll = self.pop_apps.len().saturating_sub(POPOVER_VISIBLE_ROWS);
+        let max_scroll = filtered_apps.len().saturating_sub(POPOVER_VISIBLE_ROWS);
         if self.pop_scroll > max_scroll {
             self.pop_scroll = max_scroll;
         }
         let list_top = card.top + 58.0;
-        let visible_slice: Vec<(usize, BgAppEntry)> = self
-            .pop_apps
+        let visible_slice: Vec<(usize, BgAppEntry)> = filtered_apps
             .iter()
-            .enumerate()
             .skip(self.pop_scroll)
             .take(POPOVER_VISIBLE_ROWS)
-            .map(|(idx, e)| (idx, e.clone()))
+            .cloned()
             .collect();
+
+        if visible_slice.is_empty() {
+            draw_text_center(
+                gfx,
+                &d2d,
+                if self.pop_query.is_empty() {
+                    tr(lang, "No hay procesos activos en segundo plano", "No active background processes")
+                } else {
+                    tr(lang, "Sin procesos que coincidan · Esc para limpiar", "No matching processes · Esc to clear")
+                },
+                D2D_RECT_F {
+                    left: card.left + 16.0,
+                    top: list_top + 60.0,
+                    right: card.right - 16.0,
+                    bottom: list_top + 110.0,
+                },
+                11.4,
+                weight_medium(),
+                rgba(255, 255, 255, 0.52),
+            );
+        }
 
         // Preload crisp macOS squircle icons for visible entries
         for (_, app) in &visible_slice {
@@ -1104,14 +1096,14 @@ impl TrayCapsuleWindow {
             ));
         }
 
-        // Scroll hint indicator if more processes exist
-        if self.pop_apps.len() > POPOVER_VISIBLE_ROWS {
+        // Scroll / Filter hint indicator
+        if filtered_apps.len() > POPOVER_VISIBLE_ROWS {
             let hint = format!(
                 "{}–{} / {}  ·  {}",
                 self.pop_scroll + 1,
-                (self.pop_scroll + POPOVER_VISIBLE_ROWS).min(self.pop_apps.len()),
-                self.pop_apps.len(),
-                tr(lang, "Rueda para desplazarse", "Scroll for more")
+                (self.pop_scroll + POPOVER_VISIBLE_ROWS).min(filtered_apps.len()),
+                filtered_apps.len(),
+                tr(lang, "Rueda o escribe para filtrar", "Scroll or type to filter")
             );
             draw_text_center(
                 gfx,
@@ -1120,30 +1112,49 @@ impl TrayCapsuleWindow {
                 D2D_RECT_F { left: card.left + 12.0, top: card.bottom - 56.0, right: card.right - 12.0, bottom: card.bottom - 42.0 },
                 9.4,
                 weight_medium(),
-                rgba(255, 255, 255, 0.36),
+                rgba(255, 255, 255, 0.38),
+            );
+        } else if self.pop_query.is_empty() && !filtered_apps.is_empty() {
+            draw_text_center(
+                gfx,
+                &d2d,
+                tr(lang, "Escribe para filtrar procesos al instante", "Type to filter running apps instantly"),
+                D2D_RECT_F { left: card.left + 12.0, top: card.bottom - 56.0, right: card.right - 12.0, bottom: card.bottom - 42.0 },
+                9.3,
+                weight_medium(),
+                rgba(255, 255, 255, 0.34),
             );
         }
 
-        // 4. Bottom Footer Actions (Task Manager + Toggle Windows Taskbar)
+        // 4. Bottom Footer Actions (Task Manager + Control Center + Toggle Windows Taskbar)
         let fy = card.bottom - 39.0;
-        let half = (POPOVER_W - 30.0) * 0.5;
-        let tm_r = D2D_RECT_F { left: card.left + 12.0, top: fy, right: card.left + 12.0 + half, bottom: fy + 28.0 };
-        let tb_r = D2D_RECT_F { left: card.right - 12.0 - half, top: fy, right: card.right - 12.0, bottom: fy + 28.0 };
+        let gap = 6.0;
+        let third = (POPOVER_W - 24.0 - gap * 2.0) / 3.0;
+        let tm_r = D2D_RECT_F { left: card.left + 12.0, top: fy, right: card.left + 12.0 + third, bottom: fy + 28.0 };
+        let cc_r = D2D_RECT_F { left: tm_r.right + gap, top: fy, right: tm_r.right + gap + third, bottom: fy + 28.0 };
+        let tb_r = D2D_RECT_F { left: cc_r.right + gap, top: fy, right: card.right - 12.0, bottom: fy + 28.0 };
 
-        for (r, lbl, act) in [
-            (tm_r, tr(lang, "Admin. de tareas", "Task Manager"), PopoverHit::TaskManager),
+        for (r, lbl, act, accent_tint) in [
+            (tm_r, tr(lang, "Admin. tareas", "Task Mgr"), PopoverHit::TaskManager, false),
+            (cc_r, tr(lang, "Centro Control", "Control Ctr"), PopoverHit::OpenControlCenter, true),
             (
                 tb_r,
                 if cfg.hide_taskbar {
-                    tr(lang, "Ver barra Windows", "Show Win Taskbar")
+                    tr(lang, "Ver Barra Win", "Show Taskbar")
                 } else {
-                    tr(lang, "Ocultar barra Win", "Hide Win Taskbar")
+                    tr(lang, "Ocultar Barra", "Hide Taskbar")
                 },
                 PopoverHit::ToggleWinTaskbar,
+                false,
             ),
         ] {
             let hov = self.is_pop_hov(r);
-            if let Some(bg) = solid_brush(&d2d, rgba(255, 255, 255, if hov { 0.14 } else { 0.07 })) {
+            let fill = if accent_tint {
+                rgba(ar, ag, ab, if hov { 0.34 } else { 0.20 })
+            } else {
+                rgba(255, 255, 255, if hov { 0.14 } else { 0.07 })
+            };
+            if let Some(bg) = solid_brush(&d2d, fill) {
                 unsafe {
                     d2d.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT { rect: r, radiusX: 9.0, radiusY: 9.0 },
@@ -1152,7 +1163,7 @@ impl TrayCapsuleWindow {
                 }
             }
             draw_liquid_glass_rim(&d2d, r, 9.0, 0.22, 0.07, 0.10, 0.85);
-            draw_text_center(gfx, &d2d, lbl, r, 10.8, weight_semibold(), rgba(255, 255, 255, 0.90));
+            draw_text_center(gfx, &d2d, lbl, r, 10.2, weight_semibold(), rgba(255, 255, 255, 0.92));
             self.pop_hits.push((r, act));
         }
 
@@ -1224,6 +1235,7 @@ impl TrayCapsuleWindow {
                 let lang = cfg.language;
                 let items = vec![
                     GlassMenuItem::item(1, tr(lang, "Ver procesos en segundo plano (^)", "Background Processes (^)")),
+                    GlassMenuItem::item(8, "Mission Control (Exposé)").with_shortcut("Ctrl+Alt+M"),
                     GlassMenuItem::item(2, tr(lang, "Administrador de tareas", "Task Manager")),
                     GlassMenuItem::item(3, tr(lang, "✦ Activar «Oye Siri»", "✦ Activate «Hey Siri»")),
                     GlassMenuItem::separator(),
@@ -1248,6 +1260,7 @@ impl TrayCapsuleWindow {
                         5 => launch_path("ms-settings:network", ""),
                         6 => actions.push(AppAction::ToggleTaskbar),
                         7 => actions.push(AppAction::OpenSettings),
+                        8 => actions.push(AppAction::ToggleMissionControl),
                         _ => {}
                     }
                 }
@@ -1271,8 +1284,28 @@ impl TrayCapsuleWindow {
                 }
             }
             WM_KEYDOWN => {
-                if wparam.0 as u16 == VK_ESCAPE.0 {
-                    self.close_popover();
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    if !self.pop_query.is_empty() {
+                        self.pop_query.clear();
+                        self.pop_scroll = 0;
+                        self.pop_dirty = true;
+                    } else {
+                        self.close_popover();
+                    }
+                } else if vk == VK_BACK.0 && !self.pop_query.is_empty() {
+                    self.pop_query.pop();
+                    self.pop_scroll = 0;
+                    self.pop_dirty = true;
+                }
+            }
+            WM_CHAR => {
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if !ch.is_control() && self.pop_query.chars().count() < 24 {
+                        self.pop_query.push(ch);
+                        self.pop_scroll = 0;
+                        self.pop_dirty = true;
+                    }
                 }
             }
             WM_MOUSEMOVE => {
@@ -1283,7 +1316,12 @@ impl TrayCapsuleWindow {
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
-                let max_scroll = self.pop_apps.len().saturating_sub(POPOVER_VISIBLE_ROWS);
+                let filtered_len = self
+                    .pop_apps
+                    .iter()
+                    .filter(|e| bg_app_matches_query(e, &self.pop_query))
+                    .count();
+                let max_scroll = filtered_len.saturating_sub(POPOVER_VISIBLE_ROWS);
                 if delta < 0 && self.pop_scroll < max_scroll {
                     self.pop_scroll += 1;
                     self.pop_dirty = true;
@@ -1304,6 +1342,11 @@ impl TrayCapsuleWindow {
                     match act {
                         PopoverHit::Refresh => {
                             self.pop_apps = collect_background_apps(own_pid);
+                            self.pop_dirty = true;
+                        }
+                        PopoverHit::ClearQuery => {
+                            self.pop_query.clear();
+                            self.pop_scroll = 0;
                             self.pop_dirty = true;
                         }
                         PopoverHit::FocusOrLaunch(idx) => {
@@ -1355,6 +1398,10 @@ impl TrayCapsuleWindow {
                         PopoverHit::TaskManager => {
                             self.close_popover();
                             launch_path("taskmgr.exe", "");
+                        }
+                        PopoverHit::OpenControlCenter => {
+                            self.close_popover();
+                            actions.push(AppAction::ToggleControlCenter);
                         }
                         PopoverHit::ToggleWinTaskbar => {
                             self.close_popover();
@@ -1641,6 +1688,14 @@ fn normalize_bg_app(low: &str, raw_stem: &str) -> (String, String) {
     }
 }
 
+fn bg_app_matches_query(app: &BgAppEntry, query: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    app.name.to_lowercase().contains(&q) || app.key.to_lowercase().contains(&q)
+}
+
 unsafe extern "system" fn tray_capsule_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1663,10 +1718,56 @@ unsafe extern "system" fn tray_popover_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_ACTIVATE | WM_KEYDOWN | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN => {
+        WM_ACTIVATE | WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_LBUTTONDOWN => {
             crate::dispatch_tray_capsule_message(true, msg, wparam, lparam);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_bg_app_maps_known_gaming_and_media_apps() {
+        assert_eq!(normalize_bg_app("spotify", "Spotify"), ("spotify".into(), "Spotify".into()));
+        assert_eq!(normalize_bg_app("rocketleague", "RocketLeague"), ("rocketleague".into(), "Rocket League".into()));
+        assert_eq!(normalize_bg_app("nvidia share", "NVIDIA Share"), ("nvidia".into(), "NVIDIA App".into()));
+        assert_eq!(normalize_bg_app("vgtray", "vgtray"), ("vgtray".into(), "Riot Vanguard".into()));
+        assert_eq!(normalize_bg_app("valorant-win64-shipping", "VALORANT-Win64-Shipping"), ("valorant".into(), "VALORANT".into()));
+    }
+
+    #[test]
+    fn normalize_bg_app_capitalizes_unknown_and_handles_empty() {
+        assert_eq!(normalize_bg_app("blender", "blender"), ("blender".into(), "Blender".into()));
+        assert_eq!(normalize_bg_app("", ""), ("".into(), "App".into()));
+    }
+
+    #[test]
+    fn bg_app_filter_matches_name_and_key_case_insensitively() {
+        let entry = BgAppEntry {
+            key: "vscode".into(),
+            name: "VS Code".into(),
+            exe_path: String::new(),
+            pids: vec![123],
+            hwnds: vec![],
+            ram_mb: 240.0,
+            is_tray_bg: false,
+        };
+        assert!(bg_app_matches_query(&entry, ""));
+        assert!(bg_app_matches_query(&entry, "  "));
+        assert!(bg_app_matches_query(&entry, "code"));
+        assert!(bg_app_matches_query(&entry, "VSCODE"));
+        assert!(!bg_app_matches_query(&entry, "spotify"));
+    }
+
+    #[test]
+    fn hidden_os_process_filters_windows_host_noise_not_user_apps() {
+        assert!(is_hidden_os_process("svchost"));
+        assert!(is_hidden_os_process("explorer"));
+        assert!(!is_hidden_os_process("spotify"));
+        assert!(!is_hidden_os_process("discord"));
     }
 }
