@@ -383,6 +383,7 @@ impl WidgetManager {
                 }
                 self.mark_dirty(WidgetKind::SystemMonitor);
                 self.mark_dirty(WidgetKind::BatteryPower);
+                self.mark_dirty(WidgetKind::GamingHub);
             }
             if now.duration_since(self.last_disk_poll) >= Duration::from_secs(10) {
                 self.last_disk_poll = now;
@@ -525,6 +526,9 @@ impl WidgetManager {
                 WidgetKind::QuickLaunch => render_ios_quick_launch(gfx, &d2d, card, sw.size_variant, cfg, sw.hover_local),
                 WidgetKind::BatteryPower => render_ios_battery_power(
                     gfx, &d2d, card, sw.size_variant, cfg, live, disk_used, disk_total, &drives,
+                ),
+                WidgetKind::GamingHub => render_ios_gaming_hub(
+                    gfx, &d2d, card, sw.size_variant, cfg, live, &cpu_hist, &ram_hist,
                 ),
             }
 
@@ -982,6 +986,16 @@ impl WidgetManager {
                                     }
                                 }
                             }
+                        }
+                        WidgetKind::GamingHub => {
+                            // Clicking the bottom action bar toggles Game Mode Win-Key Lock or opens Control Center!
+                            let card_b = h_dip - SHADOW_PAD;
+                            if sz_var == WidgetSize::Large && ly >= card_b - 52.0 && lx >= w_dip * 0.5 {
+                                actions.push(AppAction::ToggleControlCenter);
+                            } else {
+                                actions.push(AppAction::ToggleGameModeWinLock);
+                            }
+                            self.mark_dirty(WidgetKind::GamingHub);
                         }
                         _ => {}
                     }
@@ -3237,6 +3251,176 @@ fn render_ios_battery_power(
                     dy += 40.0;
                 }
             }
+        }
+    }
+}
+
+/// 13. iOS 26 Gaming Hub Widget (S: Live Ping + Game Mode | M: Ping + CPU/RAM Rings + Net | L: Full Esports Studio!)
+#[allow(clippy::too_many_arguments)]
+fn render_ios_gaming_hub(
+    gfx: &mut GfxContext,
+    d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    card: D2D_RECT_F,
+    sz: WidgetSize,
+    cfg: &AppConfig,
+    live: &LiveSystemState,
+    cpu_hist: &[f32],
+    ram_hist: &[f32],
+) {
+    draw_glass_card(d2d, card, CARD_RADIUS, cfg.widget_style, false);
+    let (primary, muted, divider) = fg_colors(cfg.widget_style);
+    let pad = 16.0;
+    let t = &live.telemetry;
+    let game_on = cfg.block_win_key_in_games;
+
+    let (ping_txt, ping_col) = match t.net_ping_ms {
+        Some(ms) if ms <= 45 => (format!("{} ms", ms), rgba(48, 209, 88, 1.0)),
+        Some(ms) if ms <= 95 => (format!("{} ms", ms), rgba(255, 159, 10, 1.0)),
+        Some(ms) => (format!("{} ms", ms), rgba(255, 69, 58, 1.0)),
+        None => ("-- ms".to_string(), muted),
+    };
+    let cyan = rgba(56, 189, 248, 1.0);
+    let violet = rgba(191, 90, 242, 1.0);
+    let green = rgba(48, 209, 88, 1.0);
+    let track = rgba(255, 255, 255, 0.14);
+
+    match sz {
+        WidgetSize::Small => {
+            draw_text_left(
+                gfx, d2d, "GAMING HUB",
+                D2D_RECT_F { left: card.left + pad, top: card.top + 13.0, right: card.right - pad, bottom: card.top + 29.0 },
+                9.8, weight_bold(), cyan,
+            );
+            let cx = (card.left + card.right) * 0.5;
+            draw_soft_glow_ellipse(d2d, cx, card.top + 64.0, 56.0, 34.0, 48, 209, 88, 0.16);
+            draw_text_center(
+                gfx, d2d, &ping_txt,
+                D2D_RECT_F { left: card.left + 8.0, top: card.top + 38.0, right: card.right - 8.0, bottom: card.top + 86.0 },
+                30.0, weight_bold(), ping_col,
+            );
+            draw_text_center(
+                gfx, d2d,
+                &format!("CPU {:.0}% · RAM {}%", t.sys_cpu_pct, t.sys_ram_pct),
+                D2D_RECT_F { left: card.left + 8.0, top: card.top + 88.0, right: card.right - 8.0, bottom: card.top + 108.0 },
+                11.2, weight_semibold(), muted,
+            );
+            let pill = D2D_RECT_F { left: card.left + pad, top: card.bottom - 42.0, right: card.right - pad, bottom: card.bottom - 14.0 };
+            let pbg = if game_on { rgba(48, 209, 88, 0.90) } else { rgba(255, 255, 255, 0.11) };
+            let pfg = if game_on { rgba(12, 14, 20, 0.96) } else { primary };
+            let plbl = if game_on {
+                tr(cfg.language, "🎮 Win Lock ON", "🎮 Win Lock ON")
+            } else {
+                tr(cfg.language, "🎮 Modo Juego", "🎮 Game Mode")
+            };
+            draw_mini_pill(gfx, d2d, pill, plbl, pbg, pfg, 10.8);
+        }
+        WidgetSize::Medium => {
+            // Left Hero Ping + Game Mode Pill | Right CPU & RAM Rings + Live Net Speed
+            draw_text_left(
+                gfx, d2d, "GAMING HUB · iOS 26",
+                D2D_RECT_F { left: card.left + pad, top: card.top + 13.0, right: card.left + 190.0, bottom: card.top + 29.0 },
+                9.8, weight_bold(), cyan,
+            );
+            draw_soft_glow_ellipse(d2d, card.left + 76.0, card.top + 68.0, 62.0, 38.0, 48, 209, 88, 0.16);
+            draw_text_left(
+                gfx, d2d, &ping_txt,
+                D2D_RECT_F { left: card.left + pad, top: card.top + 38.0, right: card.left + 162.0, bottom: card.top + 86.0 },
+                32.0, weight_bold(), ping_col,
+            );
+            draw_text_left(
+                gfx, d2d,
+                &format!("↓ {} · ↑ {}", format_net_speed(t.net_down_kbps), format_net_speed(t.net_up_kbps)),
+                D2D_RECT_F { left: card.left + pad, top: card.top + 88.0, right: card.left + 186.0, bottom: card.top + 108.0 },
+                10.4, weight_medium(), muted,
+            );
+            let pill = D2D_RECT_F { left: card.left + pad, top: card.bottom - 42.0, right: card.left + 168.0, bottom: card.bottom - 14.0 };
+            let pbg = if game_on { rgba(48, 209, 88, 0.92) } else { rgba(255, 255, 255, 0.11) };
+            let pfg = if game_on { rgba(12, 14, 20, 0.96) } else { primary };
+            let plbl = if game_on {
+                tr(cfg.language, "🎮 Modo Juego ON", "🎮 Game Mode ON")
+            } else {
+                tr(cfg.language, "🎮 Activar Modo Juego", "🎮 Enable Game Mode")
+            };
+            draw_mini_pill(gfx, d2d, pill, plbl, pbg, pfg, 10.6);
+
+            // Right Side: Crisp CPU & RAM telemetry rings
+            let ry = card.top + 78.0;
+            let cpu_cx = card.right - 118.0;
+            let ram_cx = card.right - 48.0;
+            draw_progress_ring(gfx, d2d, cpu_cx, ry, 28.0, 5.2, (t.sys_cpu_pct / 100.0).clamp(0.03, 1.0), track, cyan);
+            draw_text_center(gfx, d2d, &format!("{:.0}%", t.sys_cpu_pct), D2D_RECT_F { left: cpu_cx - 24.0, top: ry - 11.0, right: cpu_cx + 24.0, bottom: ry + 11.0 }, 12.2, weight_bold(), primary);
+            draw_text_center(gfx, d2d, "CPU", D2D_RECT_F { left: cpu_cx - 28.0, top: ry + 36.0, right: cpu_cx + 28.0, bottom: ry + 54.0 }, 11.0, weight_semibold(), muted);
+
+            draw_progress_ring(gfx, d2d, ram_cx, ry, 28.0, 5.2, (t.sys_ram_pct as f32 / 100.0).clamp(0.03, 1.0), track, violet);
+            draw_text_center(gfx, d2d, &format!("{}%", t.sys_ram_pct), D2D_RECT_F { left: ram_cx - 24.0, top: ry - 11.0, right: ram_cx + 24.0, bottom: ry + 11.0 }, 12.2, weight_bold(), primary);
+            draw_text_center(gfx, d2d, "RAM", D2D_RECT_F { left: ram_cx - 28.0, top: ry + 36.0, right: ram_cx + 28.0, bottom: ry + 54.0 }, 11.0, weight_semibold(), muted);
+        }
+        WidgetSize::Large => {
+            draw_text_left(
+                gfx, d2d, "GAMING HUB · ESPORTS TELEMETRY",
+                D2D_RECT_F { left: card.left + pad, top: card.top + 14.0, right: card.right - 96.0, bottom: card.top + 32.0 },
+                10.4, weight_bold(), cyan,
+            );
+            draw_text_right(
+                gfx, d2d, &format!("Aether {:.0} MB", t.own_ram_mb),
+                D2D_RECT_F { left: card.right - 120.0, top: card.top + 14.0, right: card.right - pad, bottom: card.top + 32.0 },
+                10.0, weight_semibold(), green,
+            );
+
+            // Top hero KPI strip (PING | CPU | RAM)
+            let kpi_y = card.top + 42.0;
+            let kpi_w = (card.right - card.left - pad * 2.0 - 16.0) / 3.0;
+            let kpis = [
+                ("PING 1.1.1.1", ping_txt.as_str(), ping_col),
+                ("CPU", &format!("{:.0}%", t.sys_cpu_pct), cyan),
+                ("RAM", &format!("{}%", t.sys_ram_pct), violet),
+            ];
+            for (i, (lbl, val, col)) in kpis.iter().enumerate() {
+                let kx = card.left + pad + i as f32 * (kpi_w + 8.0);
+                let kr = D2D_RECT_F { left: kx, top: kpi_y, right: kx + kpi_w, bottom: kpi_y + 72.0 };
+                if let Some(kb) = solid_brush(d2d, rgba(255, 255, 255, 0.06)) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: kr, radiusX: 14.0, radiusY: 14.0 }, &kb); }
+                }
+                draw_text_center(gfx, d2d, lbl, D2D_RECT_F { left: kr.left, top: kr.top + 8.0, right: kr.right, bottom: kr.top + 24.0 }, 9.2, weight_bold(), muted);
+                draw_text_center(gfx, d2d, val, D2D_RECT_F { left: kr.left, top: kr.top + 24.0, right: kr.right, bottom: kr.bottom - 8.0 }, 22.0, weight_bold(), *col);
+            }
+
+            // Live CPU & RAM Sparklines
+            let sp_top = kpi_y + 88.0;
+            draw_text_left(gfx, d2d, "CPU LIVE", D2D_RECT_F { left: card.left + pad, top: sp_top, right: card.left + 120.0, bottom: sp_top + 16.0 }, 9.6, weight_bold(), cyan);
+            draw_sparkline(gfx, d2d, D2D_RECT_F { left: card.left + pad, top: sp_top + 18.0, right: card.right - pad, bottom: sp_top + 72.0 }, cpu_hist, cyan, 2.2);
+
+            let sp2_top = sp_top + 82.0;
+            draw_text_left(gfx, d2d, "RAM LIVE", D2D_RECT_F { left: card.left + pad, top: sp2_top, right: card.left + 120.0, bottom: sp2_top + 16.0 }, 9.6, weight_bold(), violet);
+            draw_text_right(
+                gfx, d2d,
+                &format!("↓ {}  ·  ↑ {}", format_net_speed(t.net_down_kbps), format_net_speed(t.net_up_kbps)),
+                D2D_RECT_F { left: card.left + 120.0, top: sp2_top, right: card.right - pad, bottom: sp2_top + 16.0 },
+                9.8, weight_medium(), muted,
+            );
+            draw_sparkline(gfx, d2d, D2D_RECT_F { left: card.left + pad, top: sp2_top + 18.0, right: card.right - pad, bottom: sp2_top + 70.0 }, ram_hist, violet, 2.2);
+
+            let div_y = card.bottom - 58.0;
+            if let Some(dv) = solid_brush(d2d, divider) {
+                unsafe { d2d.DrawLine(D2D_POINT_2F { x: card.left + pad, y: div_y }, D2D_POINT_2F { x: card.right - pad, y: div_y }, &dv, 0.8, None); }
+            }
+            let half = (card.right - card.left - pad * 2.0 - 8.0) * 0.5;
+            let gm_r = D2D_RECT_F { left: card.left + pad, top: card.bottom - 46.0, right: card.left + pad + half, bottom: card.bottom - 14.0 };
+            let cc_r = D2D_RECT_F { left: gm_r.right + 8.0, top: card.bottom - 46.0, right: card.right - pad, bottom: card.bottom - 14.0 };
+            draw_mini_pill(
+                gfx, d2d, gm_r,
+                if game_on { tr(cfg.language, "🎮 Win Lock ON", "🎮 Win Lock ON") } else { tr(cfg.language, "🎮 Modo Juego", "🎮 Game Mode") },
+                if game_on { rgba(48, 209, 88, 0.92) } else { rgba(255, 255, 255, 0.11) },
+                if game_on { rgba(12, 14, 20, 0.96) } else { primary },
+                11.2,
+            );
+            draw_mini_pill(
+                gfx, d2d, cc_r,
+                tr(cfg.language, "🎛 Centro Control", "🎛 Control Center"),
+                rgba(255, 255, 255, 0.11),
+                primary,
+                11.2,
+            );
         }
     }
 }

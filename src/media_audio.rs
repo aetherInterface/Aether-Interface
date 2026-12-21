@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -74,6 +75,7 @@ pub struct SystemTelemetry {
     pub sys_ram_pct: u32,
     pub net_down_kbps: f32,
     pub net_up_kbps: f32,
+    pub net_ping_ms: Option<u32>,
     pub battery_pct: u8,
     pub has_battery: bool,
     pub is_charging: bool,
@@ -88,6 +90,7 @@ impl Default for SystemTelemetry {
             sys_ram_pct: 0,
             net_down_kbps: 0.0,
             net_up_kbps: 0.0,
+            net_ping_ms: None,
             battery_pct: 100,
             has_battery: false,
             is_charging: true,
@@ -254,6 +257,8 @@ fn worker_loop(
     let mut last_tel_poll = Instant::now() - Duration::from_secs(10);
     let mut last_media_poll = Instant::now() - Duration::from_secs(10);
     let mut last_vol_poll = Instant::now() - Duration::from_secs(10);
+    let mut last_ping_spawn = Instant::now() - Duration::from_secs(20);
+    let ping_ms_atomic = Arc::new(AtomicI32::new(-1));
     let mut is_playing_cached = false;
 
     loop {
@@ -398,8 +403,30 @@ fn worker_loop(
 
         if now.duration_since(last_tel_poll) >= Duration::from_millis(1000) {
             last_tel_poll = now;
+            // Ultra-light non-blocking live TCP RTT ping probe every 6 seconds (never blocks audio thread!)
+            if now.duration_since(last_ping_spawn) >= Duration::from_secs(6) {
+                last_ping_spawn = now;
+                let ping_slot = Arc::clone(&ping_ms_atomic);
+                let _ = std::thread::Builder::new()
+                    .name("aether-ping".into())
+                    .spawn(move || {
+                        let addrs: [SocketAddr; 2] = [
+                            SocketAddr::from(([1, 1, 1, 1], 443)),
+                            SocketAddr::from(([8, 8, 8, 8], 443)),
+                        ];
+                        for addr in addrs {
+                            let t0 = Instant::now();
+                            if TcpStream::connect_timeout(&addr, Duration::from_millis(700)).is_ok() {
+                                let ms = t0.elapsed().as_millis().clamp(1, 999) as i32;
+                                ping_slot.store(ms, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                        ping_slot.store(-1, Ordering::Relaxed);
+                    });
+            }
             updated_mic = Some(poll_mic_in_use());
-            let tel = poll_telemetry(
+            let mut tel = poll_telemetry(
                 &mut prev_sys_idle,
                 &mut prev_sys_kernel,
                 &mut prev_sys_user,
@@ -407,6 +434,8 @@ fn worker_loop(
                 &mut prev_proc_user,
                 &mut prev_net_in,
             );
+            let p_raw = ping_ms_atomic.load(Ordering::Relaxed);
+            tel.net_ping_ms = if p_raw > 0 { Some(p_raw as u32) } else { None };
             if let Some(prev_c) = prev_charging {
                 if tel.has_battery && prev_c != tel.is_charging {
                     charging_event = true;

@@ -64,6 +64,7 @@ struct BgAppEntry {
 #[derive(Debug, Clone)]
 enum CapsuleHit {
     TogglePopover,
+    ControlCenter,
     Siri,
     Network,
     Volume,
@@ -259,7 +260,7 @@ impl TrayCapsuleWindow {
         let mon = get_primary_monitor_rect();
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
-        let pill_w = if has_battery { 286.0 } else { 244.0 };
+        let pill_w = if has_battery { 316.0 } else { 274.0 };
         self.w_dip = pill_w + CAPSULE_PAD * 2.0;
         self.h_dip = CAPSULE_H + CAPSULE_PAD * 2.0;
         let w_px = (self.w_dip * dpi).round() as u32;
@@ -400,7 +401,7 @@ impl TrayCapsuleWindow {
         }
 
         if cfg.hide_taskbar != self.last_hide_taskbar
-            || (live.telemetry.has_battery != (self.w_dip > 275.0))
+            || (live.telemetry.has_battery != (self.w_dip > 305.0))
         {
             self.reposition(cfg, live.telemetry.has_battery);
         }
@@ -593,7 +594,58 @@ impl TrayCapsuleWindow {
             }
         }
         self.hits.push((chev_r, CapsuleHit::TogglePopover));
-        x += 34.0;
+        x += 32.0;
+
+        // 2b. Apple iOS 26 / macOS 26 Control Center Dual-Toggle Switch Icon
+        let cc_r = D2D_RECT_F { left: x, top: cy - 14.0, right: x + 28.0, bottom: cy + 14.0 };
+        let cc_hov = self.is_cap_hov(cc_r);
+        if cc_hov {
+            if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.28 } else { 0.12 })) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: cc_r, radiusX: 9.0, radiusY: 9.0 },
+                        &hb,
+                    );
+                }
+            }
+        }
+        let cccx = (cc_r.left + cc_r.right) * 0.5;
+        if let Some(cb) = solid_brush(&d2d, if cc_hov { rgba(ar, ag, ab, 1.0) } else { fg }) {
+            unsafe {
+                // Upper pill outline + left knob
+                d2d.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cccx - 6.5, top: cy - 6.0, right: cccx + 6.5, bottom: cy - 0.8 },
+                        radiusX: 2.6,
+                        radiusY: 2.6,
+                    },
+                    &cb,
+                    1.25,
+                    None,
+                );
+                d2d.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cccx - 3.6, y: cy - 3.4 }, radiusX: 1.9, radiusY: 1.9 },
+                    &cb,
+                );
+                // Lower pill filled subtle + right knob
+                d2d.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: cccx - 6.5, top: cy + 0.8, right: cccx + 6.5, bottom: cy + 6.0 },
+                        radiusX: 2.6,
+                        radiusY: 2.6,
+                    },
+                    &cb,
+                    1.25,
+                    None,
+                );
+                d2d.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cccx + 3.6, y: cy + 3.4 }, radiusX: 1.9, radiusY: 1.9 },
+                    &cb,
+                );
+            }
+        }
+        self.hits.push((cc_r, CapsuleHit::ControlCenter));
+        x += 30.0;
 
         // 3. `✦` Siri Quick Mini Orb Button
         let siri_r = D2D_RECT_F { left: x, top: cy - 14.0, right: x + 28.0, bottom: cy + 14.0 };
@@ -1140,18 +1192,24 @@ impl TrayCapsuleWindow {
                 if let Some(act) = hit {
                     match act {
                         CapsuleHit::TogglePopover => self.toggle_popover(own_pid),
+                        CapsuleHit::ControlCenter => {
+                            self.close_popover();
+                            actions.push(AppAction::ToggleControlCenter);
+                        }
                         CapsuleHit::Siri => {
                             self.close_popover();
                             actions.push(AppAction::TriggerSiri);
                         }
                         CapsuleHit::Network => {
-                            launch_path("ms-settings:network", "");
+                            self.close_popover();
+                            actions.push(AppAction::ToggleControlCenter);
                         }
                         CapsuleHit::Volume => {
                             media_svc.send(AudioCommand::ToggleMasterMute);
                         }
                         CapsuleHit::Clock => {
-                            actions.push(AppAction::OpenSettingsTab(3));
+                            self.close_popover();
+                            actions.push(AppAction::ToggleControlCenter);
                         }
                     }
                 }

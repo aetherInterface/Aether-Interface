@@ -65,7 +65,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: Auditoría completa con 15 bugs y picos de rendimiento eliminados (caché COM WASAPI/ShellLink, cero clones de carátulas a 240Hz, sin tirones cada 20s), Alt+Tab personalizado macOS Sequoia Liquid Glass, tecla Windows sin Menú Inicio clásico incluso en juegos (+ Modo Juego), cursor macOS más fino y ajustable (60%–135%) y motor «Oye Siri» V3 anti-falsas alarmas (0/18 falsos positivos, 8/8 comandos exactos, ~20 MB RAM)."
+    notes        = "Aether Interface Pro v${ver} (Liquid Glass · iOS 26 / macOS 26 Edition): Motor óptico Liquid Glass 26 con refracción prismática, Centro de Control flotante iOS 26 con brillo real de monitor (DDC/CI + WMI), volumen WASAPI y cambio de salida de audio, Alt+Tab V2 con Vistas Previas en Vivo GPU (DwmRegisterThumbnail) y Snap Ghost Preview al encajar ventanas, Diálogo de Energía macOS 26, Launchpad 2.0 (Recientes + clic derecho), Fluid Dock Multi-Monitor, Bloqueo iOS 26 con reloj cristalino Liquid Glass + 4 estilos, 13º Widget Gaming Hub (Ping/CPU/RAM/Modo Juego), Dynamic Island 2.0 (banner AirPods/Audio + Siri 2.0 encadenado + texto desde Spotlight) y Perfiles 1-Clic."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

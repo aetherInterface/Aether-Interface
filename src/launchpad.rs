@@ -13,19 +13,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig};
+use crate::config::{tr, AppConfig, DockMaterial};
 use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse,
-    draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
-    weight_semibold, wide, DCompSurface, GfxContext,
+    accent_contrast_fg, draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel,
+    draw_liquid_glass_rim, draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right,
+    extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
+    weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::shared::AppAction;
-use crate::shell::{get_dpi_scale, get_primary_monitor_rect, index_installed_apps, launch_path, IndexedApp};
+use crate::shell::{
+    get_dpi_scale, get_primary_monitor_rect, index_installed_apps, launch_path, open_file_location,
+    IndexedApp,
+};
 use crate::siri::normalize_voice;
 
 const LAUNCHPAD_CLASS: &str = "AetherMacLaunchpadWnd";
@@ -39,6 +43,7 @@ const PER_PAGE: usize = GRID_COLS * GRID_ROWS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LaunchpadCat {
     All,
+    Recent,
     Games,
     Tools,
 }
@@ -168,22 +173,22 @@ impl LaunchpadWindow {
         self.all_apps = apps;
     }
 
-    pub fn toggle(&mut self) {
+    pub fn toggle(&mut self, cfg: &AppConfig) {
         if self.visible {
             self.close();
         } else {
-            self.open();
+            self.open(cfg);
         }
     }
 
-    pub fn open(&mut self) {
+    pub fn open(&mut self, cfg: &AppConfig) {
         if self.all_apps.is_empty() {
             self.load_sorted_apps();
         }
         self.query.clear();
         self.cat = LaunchpadCat::All;
         self.page = 0;
-        self.rebuild_filtered();
+        self.rebuild_filtered(cfg);
 
         let mon = get_primary_monitor_rect();
         let dpi = get_dpi_scale(self.hwnd);
@@ -228,14 +233,34 @@ impl LaunchpadWindow {
         }
     }
 
-    fn rebuild_filtered(&mut self) {
+    fn rebuild_filtered(&mut self, cfg: &AppConfig) {
         let q = normalize_voice(&self.query);
         self.filtered.clear();
+        if self.cat == LaunchpadCat::Recent {
+            for rec in &cfg.recent_launchpad_apps {
+                if let Some((idx, app)) = self
+                    .all_apps
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.name.eq_ignore_ascii_case(rec))
+                {
+                    let nl = normalize_voice(&app.name);
+                    if q.is_empty() || nl.contains(&q) {
+                        self.filtered.push(idx);
+                    }
+                }
+            }
+            let max_page = self.total_pages().saturating_sub(1);
+            if self.page > max_page {
+                self.page = max_page;
+            }
+            return;
+        }
         for (i, app) in self.all_apps.iter().enumerate() {
             let nl = normalize_voice(&app.name);
             let pl = app.launch_path.to_lowercase();
             let cat_ok = match self.cat {
-                LaunchpadCat::All => true,
+                LaunchpadCat::All | LaunchpadCat::Recent => true,
                 LaunchpadCat::Games => {
                     nl.contains("game")
                         || nl.contains("steam")
@@ -339,26 +364,15 @@ impl LaunchpadWindow {
             s.d2d.clone()
         };
 
-        // 1. Apple macOS Sequoia Launchpad Frosted Obsidian-Glass Frame
-        draw_soft_shadow(&d2d, card, 26.0, 16.0, 8.0, 0.66);
-        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: 26.0, radiusY: 26.0 };
-        if let Some(bg) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: card.left, y: card.top },
-            D2D_POINT_2F { x: card.right, y: card.bottom },
-            rgba(18, 20, 30, 0.965),
-            rgba(10, 11, 17, 0.985),
-        ) {
-            unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
-        }
-        draw_soft_glow_ellipse(&d2d, card.left + PANEL_W * 0.5, card.top + 28.0, 290.0, 96.0, ar, ag, ab, 0.14);
-        draw_liquid_glass_rim(&d2d, card, 26.0, 0.36, 0.12, 0.22, 1.1);
+        // 1. Apple macOS 26 Tahoe Launchpad Liquid Glass Optical Frame
+        let light = cfg.dock_material == DockMaterial::FrostLight;
+        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, [ar, ag, ab], light);
 
-        // 2. Top Search Pill + Segmented Category Switcher
+        // 2. Top Search Pill + 4-way Segmented Category Switcher
         let search_r = D2D_RECT_F {
             left: card.left + 26.0,
             top: card.top + 22.0,
-            right: card.left + 498.0,
+            right: card.left + 448.0,
             bottom: card.top + 60.0,
         };
         if let Some(sb) = solid_brush(&d2d, rgba(255, 255, 255, 0.075)) {
@@ -384,9 +398,9 @@ impl LaunchpadWindow {
             if self.query.is_empty() { rgba(255, 255, 255, 0.42) } else { rgba(255, 255, 255, 0.96) },
         );
 
-        // Category segmented pill on top right
+        // Category segmented pill on top right (Todas · Recientes · Juegos · Sistema)
         let seg_r = D2D_RECT_F {
-            left: card.right - 332.0,
+            left: card.right - 384.0,
             top: card.top + 22.0,
             right: card.right - 26.0,
             bottom: card.top + 60.0,
@@ -396,16 +410,12 @@ impl LaunchpadWindow {
         }
         let cats = [
             (LaunchpadCat::All, tr(lang, "Todas", "All")),
+            (LaunchpadCat::Recent, tr(lang, "Recientes", "Recent")),
             (LaunchpadCat::Games, tr(lang, "Juegos", "Games")),
             (LaunchpadCat::Tools, tr(lang, "Sistema", "System")),
         ];
-        let acc_lum = 0.299 * ar as f32 + 0.587 * ag as f32 + 0.114 * ab as f32;
-        let active_txt = if acc_lum > 172.0 {
-            rgba(14, 16, 24, 0.96)
-        } else {
-            rgba(255, 255, 255, 0.99)
-        };
-        let seg_w = (seg_r.right - seg_r.left - 6.0) / 3.0;
+        let active_txt = accent_contrast_fg([ar, ag, ab]);
+        let seg_w = (seg_r.right - seg_r.left - 6.0) / 4.0;
         for (i, &(ct, lbl)) in cats.iter().enumerate() {
             let sr = D2D_RECT_F {
                 left: seg_r.left + 3.0 + i as f32 * seg_w,
@@ -666,6 +676,7 @@ impl LaunchpadWindow {
                     if let Some(&app_idx) = self.filtered.get(self.page * PER_PAGE) {
                         let a = self.all_apps[app_idx].clone();
                         self.close();
+                        actions.push(AppAction::RecordLaunchpadRecent(a.name.clone()));
                         launch_path(&a.launch_path, &a.args);
                     }
                 } else if vk == VK_RIGHT.0 && self.page + 1 < self.total_pages() {
@@ -677,7 +688,7 @@ impl LaunchpadWindow {
                 } else if vk == VK_BACK.0 {
                     self.query.pop();
                     self.page = 0;
-                    self.rebuild_filtered();
+                    self.rebuild_filtered(cfg);
                     self.dirty = true;
                 }
             }
@@ -688,8 +699,54 @@ impl LaunchpadWindow {
                         if !c.is_control() && self.query.len() < 36 {
                             self.query.push(c);
                             self.page = 0;
-                            self.rebuild_filtered();
+                            self.rebuild_filtered(cfg);
                             self.dirty = true;
+                        }
+                    }
+                }
+            }
+            WM_RBUTTONUP => {
+                let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
+                let hit = self
+                    .hits
+                    .iter()
+                    .find(|h| lx >= h.rect.left && lx <= h.rect.right && ly >= h.rect.top && ly <= h.rect.bottom)
+                    .map(|h| h.action.clone());
+                if let Some(HitAction::LaunchApp(idx)) = hit {
+                    if let Some(app) = self.all_apps.get(idx).cloned() {
+                        let lang = cfg.language;
+                        let items = vec![
+                            GlassMenuItem::item(1, format!("{} {}", tr(lang, "Abrir", "Open"), app.name)),
+                            GlassMenuItem::item(2, tr(lang, "Anclar al Fluid Dock", "Pin to Fluid Dock")),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::item(3, tr(lang, "Abrir ubicación del archivo", "Open file location")),
+                        ];
+                        if let Some(cmd) = show_glass_context_menu(
+                            gfx,
+                            cursor_screen_point(),
+                            cfg.accent_rgb(),
+                            &items,
+                        ) {
+                            match cmd {
+                                1 => {
+                                    self.close();
+                                    actions.push(AppAction::RecordLaunchpadRecent(app.name.clone()));
+                                    launch_path(&app.launch_path, &app.args);
+                                }
+                                2 => {
+                                    actions.push(AppAction::PinDesktopAppToDock {
+                                        name: app.name.clone(),
+                                        target_path: app.launch_path.clone(),
+                                        args: app.args.clone(),
+                                    });
+                                }
+                                3 => {
+                                    self.close();
+                                    open_file_location(&app.launch_path);
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -707,7 +764,7 @@ impl LaunchpadWindow {
                         HitAction::Category(ct) => {
                             self.cat = ct;
                             self.page = 0;
-                            self.rebuild_filtered();
+                            self.rebuild_filtered(cfg);
                             self.dirty = true;
                         }
                         HitAction::Page(p) => {
@@ -717,6 +774,7 @@ impl LaunchpadWindow {
                         HitAction::LaunchApp(idx) => {
                             if let Some(app) = self.all_apps.get(idx).cloned() {
                                 self.close();
+                                actions.push(AppAction::RecordLaunchpadRecent(app.name.clone()));
                                 launch_path(&app.launch_path, &app.args);
                             }
                         }
@@ -733,23 +791,8 @@ impl LaunchpadWindow {
                             actions.push(AppAction::LockPc);
                         }
                         HitAction::PowerMenu => {
-                            let lang = cfg.language;
-                            let items = vec![
-                                GlassMenuItem::item(1, tr(lang, "Bloquear pantalla (iPhone)", "Lock Screen (iPhone)")),
-                                GlassMenuItem::item(2, tr(lang, "Suspender equipo", "Sleep PC")),
-                                GlassMenuItem::separator(),
-                                GlassMenuItem::item(3, tr(lang, "Reiniciar Windows", "Restart Windows")).destructive(),
-                                GlassMenuItem::item(4, tr(lang, "Apagar equipo", "Shut Down PC")).destructive(),
-                            ];
-                            let cmd = show_glass_context_menu(gfx, cursor_screen_point(), cfg.accent_rgb(), &items);
                             self.close();
-                            match cmd {
-                                Some(1) => actions.push(AppAction::LockPc),
-                                Some(2) => launch_path("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0"),
-                                Some(3) => launch_path("shutdown.exe", "/r /t 0"),
-                                Some(4) => launch_path("shutdown.exe", "/s /t 0"),
-                                _ => {}
-                            }
+                            actions.push(AppAction::OpenPowerDialog);
                         }
                     }
                 }
@@ -766,7 +809,8 @@ unsafe extern "system" fn launchpad_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_ACTIVATE | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN => {
+        WM_ACTIVATE | WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN
+        | WM_RBUTTONUP => {
             crate::dispatch_launchpad_message(msg, wparam, lparam);
             LRESULT(0)
         }

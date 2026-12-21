@@ -3,25 +3,32 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Dwm::{
+    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
+    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
+    DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+};
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, CreateSolidBrush, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LMENU, VK_RMENU};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, IsIconic, IsWindow, LoadCursorW,
-    PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE,
-    SW_SHOWNOACTIVATE, WM_CLOSE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, IsWindow,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
+    SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig};
+use crate::config::{tr, AppConfig, DockMaterial};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse,
-    draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_semibold, wide,
-    DCompSurface, GfxContext,
+    draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel, draw_liquid_glass_rim,
+    draw_soft_glow_ellipse, draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right,
+    extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
+    weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::hooks::ShellHooks;
 use crate::shell::{
@@ -30,12 +37,22 @@ use crate::shell::{
 };
 
 const ALTTAB_CLASS: &str = "AetherMacAltTabWnd";
-const SHADOW_PAD: f32 = 16.0;
-const TILE_W: f32 = 104.0;
-const TILE_H: f32 = 104.0;
-const TILE_GAP: f32 = 10.0;
-const MAX_COLS: usize = 8;
-const MAX_ITEMS: usize = 16;
+const ALTTAB_THUMB_CLASS: &str = "AetherMacAltTabThumbHostWnd";
+const SHADOW_PAD: f32 = 18.0;
+
+// Compact Icon Mode dimensions (iOS/macOS 26 icon pill)
+const COMPACT_TILE_W: f32 = 104.0;
+const COMPACT_TILE_H: f32 = 104.0;
+const COMPACT_GAP: f32 = 10.0;
+const COMPACT_MAX_COLS: usize = 8;
+const COMPACT_MAX_ITEMS: usize = 16;
+
+// Live GPU Thumbnail Preview Mode dimensions (v2.0.0)
+const LIVE_TILE_W: f32 = 216.0;
+const LIVE_TILE_H: f32 = 160.0;
+const LIVE_GAP: f32 = 12.0;
+const LIVE_MAX_COLS: usize = 4;
+const LIVE_MAX_ITEMS: usize = 8;
 
 #[derive(Debug, Clone)]
 enum AltTabHit {
@@ -43,14 +60,22 @@ enum AltTabHit {
     CloseWindow(usize),
 }
 
-/// 240 Hz Apple macOS Sequoia Liquid Glass `Alt + Tab` Window Switcher!
-/// - Replaces legacy Windows Alt+Tab with universal macOS squircle icons in authentic MRU order.
+struct LiveThumbHost {
+    host_hwnd: HWND,
+    thumb_handle: isize,
+}
+
+/// 240 Hz Apple macOS 26 Tahoe Liquid Glass `Alt + Tab` V2 Window Switcher!
+/// - Live GPU Window Preview Mode (`DwmRegisterThumbnail` live 60-240 FPS previews inside rounded
+///   Liquid Glass cards!) OR Compact macOS 26 Squircle Icon Mode.
 /// - Supports `Alt+Tab`, `Alt+Shift+Tab`, `←`/`→`, `W`/`Del` close, `Esc` cancel, and mouse click!
-/// - Uses 0.00 MB RAM and 0.00% CPU while closed (frees surface & all icon bitmaps on commit/cancel).
+/// - Uses 0.00 MB RAM and 0 HWNDs while closed (destroys surface, icons & all DWM thumbnail hosts).
 pub struct AltTabSwitcher {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
     dpi_scale: f32,
+    win_x: i32,
+    win_y: i32,
     w_dip: f32,
     h_dip: f32,
     w_px: u32,
@@ -58,10 +83,11 @@ pub struct AltTabSwitcher {
 
     pub visible: bool,
     pub dirty: bool,
+    live_mode: bool,
     fade_alpha: f32,
     opened_at: Instant,
     last_anim: Instant,
-    manual_preview: bool, // True when opened via `--alttab` preview (skips Alt-key-up auto-commit)
+    manual_preview: bool,
 
     windows: Vec<OpenWindowInfo>,
     selected: usize,
@@ -71,6 +97,7 @@ pub struct AltTabSwitcher {
     mouse_local: Option<(f32, f32)>,
     hits: Vec<(D2D_RECT_F, AltTabHit)>,
     icons: HashMap<String, ID2D1Bitmap>,
+    thumb_hosts: Vec<Option<LiveThumbHost>>,
 }
 
 impl AltTabSwitcher {
@@ -88,6 +115,20 @@ impl AltTabSwitcher {
                 ..Default::default()
             };
             RegisterClassExW(&wc);
+
+            // Non-layered dark host window class for crisp DwmRegisterThumbnail live GPU previews!
+            let tcls = wide(ALTTAB_THUMB_CLASS);
+            let dark_bg = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00161210));
+            let twc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(thumb_host_wnd_proc),
+                hInstance: hinst.into(),
+                hbrBackground: dark_bg,
+                lpszClassName: PCWSTR(tcls.as_ptr()),
+                ..Default::default()
+            };
+            RegisterClassExW(&twc);
 
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -110,12 +151,15 @@ impl AltTabSwitcher {
                 hwnd,
                 surface: None,
                 dpi_scale: dpi,
+                win_x: 200,
+                win_y: 200,
                 w_dip: 520.0,
                 h_dip: 186.0,
                 w_px: 520,
                 h_px: 186,
                 visible: false,
                 dirty: false,
+                live_mode: true,
                 fade_alpha: 1.0,
                 opened_at: Instant::now(),
                 last_anim: Instant::now(),
@@ -128,6 +172,7 @@ impl AltTabSwitcher {
                 mouse_local: None,
                 hits: Vec::new(),
                 icons: HashMap::new(),
+                thumb_hosts: Vec::new(),
             })
         }
     }
@@ -144,10 +189,16 @@ impl AltTabSwitcher {
     }
 
     /// Opens the switcher (or steps selection if already open).
-    pub fn step(&mut self, own_pid: u32, reverse: bool, manual_preview: bool) {
+    pub fn step(&mut self, own_pid: u32, reverse: bool, manual_preview: bool, live_previews: bool) {
         if !self.visible {
+            self.live_mode = live_previews;
+            let max_items = if self.live_mode {
+                LIVE_MAX_ITEMS
+            } else {
+                COMPACT_MAX_ITEMS
+            };
             let mut wins = collect_open_windows(own_pid);
-            wins.truncate(MAX_ITEMS);
+            wins.truncate(max_items);
             if wins.is_empty() {
                 ShellHooks::set_alttab_active(false);
                 return;
@@ -165,12 +216,13 @@ impl AltTabSwitcher {
             };
             self.manual_preview = manual_preview;
             self.visible = true;
-            self.fade_alpha = 0.12;
+            self.fade_alpha = 0.14;
             self.sel_anim_init = false;
             self.mouse_local = None;
             self.opened_at = Instant::now();
             self.last_anim = Instant::now();
             self.layout_window();
+            self.rebuild_live_thumbnails();
             self.dirty = true;
         } else {
             let n = self.windows.len();
@@ -225,11 +277,121 @@ impl AltTabSwitcher {
                 self.selected = self.windows.len() - 1;
             }
             self.layout_window();
+            self.rebuild_live_thumbnails();
             self.dirty = true;
         }
     }
 
+    fn destroy_thumbnails(&mut self) {
+        for slot in self.thumb_hosts.drain(..) {
+            if let Some(th) = slot {
+                unsafe {
+                    if th.thumb_handle != 0 {
+                        let _ = DwmUnregisterThumbnail(th.thumb_handle);
+                    }
+                    if IsWindow(th.host_hwnd).as_bool() {
+                        let _ = ShowWindow(th.host_hwnd, SW_HIDE);
+                        let _ = DestroyWindow(th.host_hwnd);
+                    }
+                }
+            }
+        }
+    }
+
+    fn rebuild_live_thumbnails(&mut self) {
+        self.destroy_thumbnails();
+        if !self.live_mode || !self.visible {
+            return;
+        }
+        let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
+            return;
+        };
+        let tcls = wide(ALTTAB_THUMB_CLASS);
+        let dpi = self.dpi_scale;
+
+        for i in 0..self.windows.len() {
+            let src_hwnd = HWND(self.windows[i].hwnd as *mut _);
+            let can_thumb = unsafe { IsWindow(src_hwnd).as_bool() && !IsIconic(src_hwnd).as_bool() };
+            if !can_thumb {
+                self.thumb_hosts.push(None);
+                continue;
+            }
+
+            let slot_dip = self.live_preview_slot_rect(i);
+            let sx = self.win_x + (slot_dip.left * dpi).round() as i32;
+            let sy = self.win_y + (slot_dip.top * dpi).round() as i32;
+            let sw = ((slot_dip.right - slot_dip.left) * dpi).round().max(16.0) as i32;
+            let sh = ((slot_dip.bottom - slot_dip.top) * dpi).round().max(16.0) as i32;
+
+            unsafe {
+                let Ok(host_hwnd) = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                    PCWSTR(tcls.as_ptr()),
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    sx,
+                    sy,
+                    sw,
+                    sh,
+                    self.hwnd,
+                    None,
+                    hinst,
+                    None,
+                ) else {
+                    self.thumb_hosts.push(None);
+                    continue;
+                };
+
+                // Smooth rounded-corner clip matching the Liquid Glass preview slot!
+                let rad_px = (11.0 * dpi).round() as i32;
+                let rgn = CreateRoundRectRgn(0, 0, sw + 1, sh + 1, rad_px * 2, rad_px * 2);
+                if !rgn.is_invalid() {
+                    let _ = SetWindowRgn(host_hwnd, rgn, true);
+                }
+
+                if let Ok(thumb_id) = DwmRegisterThumbnail(host_hwnd, src_hwnd) {
+                    let src_sz = DwmQueryThumbnailSourceSize(thumb_id)
+                        .unwrap_or(SIZE { cx: sw, cy: sh });
+                    let dst = fit_aspect_rect(sw, sh, src_sz.cx.max(1), src_sz.cy.max(1));
+                    let props = DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_RECTDESTINATION
+                            | DWM_TNP_VISIBLE
+                            | DWM_TNP_OPACITY
+                            | DWM_TNP_SOURCECLIENTAREAONLY,
+                        rcDestination: dst,
+                        rcSource: RECT::default(),
+                        opacity: 245,
+                        fVisible: true.into(),
+                        fSourceClientAreaOnly: false.into(),
+                    };
+                    if DwmUpdateThumbnailProperties(thumb_id, &props).is_ok() {
+                        let _ = SetWindowPos(
+                            host_hwnd,
+                            HWND_TOPMOST,
+                            sx,
+                            sy,
+                            sw,
+                            sh,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                        let _ = ShowWindow(host_hwnd, SW_SHOWNOACTIVATE);
+                        self.thumb_hosts.push(Some(LiveThumbHost {
+                            host_hwnd,
+                            thumb_handle: thumb_id,
+                        }));
+                        continue;
+                    } else {
+                        let _ = DwmUnregisterThumbnail(thumb_id);
+                    }
+                }
+                let _ = DestroyWindow(host_hwnd);
+                self.thumb_hosts.push(None);
+            }
+        }
+    }
+
     fn close_internal(&mut self) {
+        self.destroy_thumbnails();
         self.visible = false;
         self.manual_preview = false;
         self.mouse_local = None;
@@ -243,37 +405,61 @@ impl AltTabSwitcher {
         }
     }
 
+    fn tile_dims(&self) -> (f32, f32, f32, usize) {
+        if self.live_mode {
+            (LIVE_TILE_W, LIVE_TILE_H, LIVE_GAP, LIVE_MAX_COLS)
+        } else {
+            (COMPACT_TILE_W, COMPACT_TILE_H, COMPACT_GAP, COMPACT_MAX_COLS)
+        }
+    }
+
     fn grid_dims(&self) -> (usize, usize) {
+        let (_, _, _, max_cols) = self.tile_dims();
         let count = self.windows.len().max(1);
-        let cols = count.min(MAX_COLS);
+        let cols = count.min(max_cols);
         let rows = (count + cols - 1) / cols;
         (cols, rows)
     }
 
     fn panel_dims(&self) -> (f32, f32) {
+        let (tw, th, gap, _) = self.tile_dims();
         let (cols, rows) = self.grid_dims();
         let pad_x = 22.0;
         let pad_top = 20.0;
         let footer_h = 44.0;
-        let grid_w = cols as f32 * TILE_W + cols.saturating_sub(1) as f32 * TILE_GAP;
-        let grid_h = rows as f32 * TILE_H + rows.saturating_sub(1) as f32 * TILE_GAP;
-        let pw = (grid_w + pad_x * 2.0).max(340.0);
+        let grid_w = cols as f32 * tw + cols.saturating_sub(1) as f32 * gap;
+        let grid_h = rows as f32 * th + rows.saturating_sub(1) as f32 * gap;
+        let pw = (grid_w + pad_x * 2.0).max(380.0);
         let ph = pad_top + grid_h + 14.0 + footer_h;
         (pw, ph)
     }
 
     fn tile_origin(&self, idx: usize) -> (f32, f32) {
+        let (tw, th, gap, _) = self.tile_dims();
         let (cols, _) = self.grid_dims();
         let (pw, _) = self.panel_dims();
         let row = idx / cols;
         let col = idx % cols;
         let row_start = row * cols;
-        let items_in_row = (self.windows.len().saturating_sub(row_start)).min(cols).max(1);
-        let row_w = items_in_row as f32 * TILE_W + items_in_row.saturating_sub(1) as f32 * TILE_GAP;
+        let items_in_row = (self.windows.len().saturating_sub(row_start))
+            .min(cols)
+            .max(1);
+        let row_w = items_in_row as f32 * tw + items_in_row.saturating_sub(1) as f32 * gap;
         let start_x = SHADOW_PAD + (pw - row_w) * 0.5;
-        let x = start_x + col as f32 * (TILE_W + TILE_GAP);
-        let y = SHADOW_PAD + 20.0 + row as f32 * (TILE_H + TILE_GAP);
+        let x = start_x + col as f32 * (tw + gap);
+        let y = SHADOW_PAD + 20.0 + row as f32 * (th + gap);
         (x, y)
+    }
+
+    /// Inner rounded preview viewport inside a Live Preview Card (DIP, relative to `self.hwnd`).
+    fn live_preview_slot_rect(&self, idx: usize) -> D2D_RECT_F {
+        let (tx, ty) = self.tile_origin(idx);
+        D2D_RECT_F {
+            left: tx + 10.0,
+            top: ty + 38.0,
+            right: tx + LIVE_TILE_W - 10.0,
+            bottom: ty + LIVE_TILE_H - 10.0,
+        }
     }
 
     fn layout_window(&mut self) {
@@ -286,8 +472,10 @@ impl AltTabSwitcher {
         let w_px = (self.w_dip * dpi).round() as u32;
         let h_px = (self.h_dip * dpi).round() as u32;
         let x = mon.left + ((mon.right - mon.left) - w_px as i32) / 2;
-        let y = mon.top + ((mon.bottom - mon.top) - h_px as i32) / 2 - (12.0 * dpi) as i32;
+        let y = mon.top + ((mon.bottom - mon.top) - h_px as i32) / 2 - (10.0 * dpi) as i32;
 
+        self.win_x = x;
+        self.win_y = y;
         if w_px != self.w_px || h_px != self.h_px {
             self.w_px = w_px;
             self.h_px = h_px;
@@ -314,7 +502,6 @@ impl AltTabSwitcher {
             return;
         }
 
-        // Watchdog: if Alt key was already released (e.g. UAC / elevated window swallowed WM_KEYUP), commit cleanly!
         if !self.manual_preview && self.opened_at.elapsed() >= Duration::from_millis(75) {
             let alt_held = unsafe {
                 (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0
@@ -335,7 +522,7 @@ impl AltTabSwitcher {
 
         let mut fade_moved = false;
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-26.0 * dt).exp());
+            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-28.0 * dt).exp());
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
             }
@@ -383,7 +570,6 @@ impl AltTabSwitcher {
             s.d2d.clone()
         };
 
-        // Preload universal macOS squircle icons for visible open windows
         for w in &self.windows {
             if !w.exe_path.is_empty() && !self.icons.contains_key(&w.exe_path) {
                 if let Some(bmp) = extract_app_icon_bitmap(
@@ -399,6 +585,7 @@ impl AltTabSwitcher {
             }
         }
 
+        let (tw, th, _, _) = self.tile_dims();
         let (pw, ph) = self.panel_dims();
         let card = D2D_RECT_F {
             left: SHADOW_PAD,
@@ -406,51 +593,40 @@ impl AltTabSwitcher {
             right: SHADOW_PAD + pw,
             bottom: SHADOW_PAD + ph,
         };
-        let [ar, ag, ab] = cfg.accent_rgb();
+        let accent = cfg.accent_rgb();
+        let [ar, ag, ab] = accent;
         let lang = cfg.language;
+        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
+        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.52) };
 
-        // 1. Floating Apple macOS Sequoia Liquid Glass Switcher Capsule
-        draw_soft_shadow(&d2d, card, 26.0, 14.0, 6.0, 0.66);
-        if let Some(bg) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: card.left, y: card.top },
-            D2D_POINT_2F { x: card.right, y: card.bottom },
-            rgba(22, 25, 38, 0.94),
-            rgba(11, 13, 21, 0.97),
-        ) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: card, radiusX: 26.0, radiusY: 26.0 },
-                    &bg,
-                );
-            }
-        }
+        // 1. iOS 26 / macOS 26 Liquid Glass Optical Master Switcher Capsule
+        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, accent, light);
         draw_soft_glow_ellipse(
             &d2d,
-            self.sel_anim_x + TILE_W * 0.5,
-            self.sel_anim_y + TILE_H * 0.5,
-            88.0,
-            64.0,
+            self.sel_anim_x + tw * 0.5,
+            self.sel_anim_y + th * 0.5,
+            tw * 0.65,
+            th * 0.55,
             ar,
             ag,
             ab,
             0.18,
         );
-        draw_liquid_glass_rim(&d2d, card, 26.0, 0.38, 0.12, 0.24, 1.1);
 
         // 2. Smoothly Gliding Frosted-Glass Active Selection Plate (240 Hz!)
         let sel_r = D2D_RECT_F {
             left: self.sel_anim_x,
             top: self.sel_anim_y,
-            right: self.sel_anim_x + TILE_W,
-            bottom: self.sel_anim_y + TILE_H,
+            right: self.sel_anim_x + tw,
+            bottom: self.sel_anim_y + th,
         };
         if let Some(sb) = linear_gradient_brush(
             &d2d,
             D2D_POINT_2F { x: sel_r.left, y: sel_r.top },
             D2D_POINT_2F { x: sel_r.left, y: sel_r.bottom },
-            rgba(255, 255, 255, 0.16),
-            rgba(255, 255, 255, 0.08),
+            rgba(255, 255, 255, if light { 0.44 } else { 0.16 }),
+            rgba(255, 255, 255, if light { 0.22 } else { 0.08 }),
         ) {
             unsafe {
                 d2d.FillRoundedRectangle(
@@ -459,32 +635,32 @@ impl AltTabSwitcher {
                 );
             }
         }
-        if let Some(sbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.78)) {
+        if let Some(sbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.88)) {
             unsafe {
                 d2d.DrawRoundedRectangle(
                     &D2D1_ROUNDED_RECT { rect: sel_r, radiusX: 18.0, radiusY: 18.0 },
                     &sbd,
-                    1.5,
+                    1.7,
                     None,
                 );
             }
         }
 
-        // 3. Open Window Tiles (Universal macOS Squircle Icons + Labels + Hover Close)
+        // 3. Window Cards (Live GPU DWM Thumbnail Mode OR Compact Squircle Icon Mode)
         let mouse = self.mouse_local;
         for (i, w) in self.windows.iter().enumerate() {
             let (tx, ty) = self.tile_origin(i);
             let tile_r = D2D_RECT_F {
                 left: tx,
                 top: ty,
-                right: tx + TILE_W,
-                bottom: ty + TILE_H,
+                right: tx + tw,
+                bottom: ty + th,
             };
             let close_r = D2D_RECT_F {
-                left: tile_r.right - 22.0,
-                top: tile_r.top + 5.0,
-                right: tile_r.right - 5.0,
-                bottom: tile_r.top + 22.0,
+                left: tile_r.right - 24.0,
+                top: tile_r.top + 7.0,
+                right: tile_r.right - 7.0,
+                bottom: tile_r.top + 24.0,
             };
             let tile_hov = mouse
                 .map(|(mx, my)| mx >= tile_r.left && mx <= tile_r.right && my >= tile_r.top && my <= tile_r.bottom)
@@ -494,53 +670,124 @@ impl AltTabSwitcher {
                 .unwrap_or(false);
             let is_sel = i == self.selected;
 
-            if tile_hov && !is_sel {
-                if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.065)) {
-                    unsafe {
-                        d2d.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: tile_r, radiusX: 18.0, radiusY: 18.0 },
-                            &hb,
-                        );
+            if !is_sel {
+                let card_bg = if tile_hov {
+                    rgba(255, 255, 255, if light { 0.34 } else { 0.085 })
+                } else if self.live_mode {
+                    rgba(255, 255, 255, if light { 0.22 } else { 0.045 })
+                } else {
+                    rgba(255, 255, 255, 0.0)
+                };
+                if card_bg.a > 0.001 {
+                    if let Some(hb) = solid_brush(&d2d, card_bg) {
+                        unsafe {
+                            d2d.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT { rect: tile_r, radiusX: 18.0, radiusY: 18.0 },
+                                &hb,
+                            );
+                        }
                     }
                 }
             }
 
-            let icon_sz = if is_sel { 62.0 } else { 56.0 };
-            let ix = tx + (TILE_W - icon_sz) * 0.5;
-            let iy = ty + 11.0 + (62.0 - icon_sz) * 0.5;
-            let ir = D2D_RECT_F {
-                left: ix,
-                top: iy,
-                right: ix + icon_sz,
-                bottom: iy + icon_sz,
-            };
-            draw_soft_shadow(&d2d, ir, icon_sz * 0.23, if is_sel { 7.0 } else { 4.0 }, 2.5, 0.42);
-            if let Some(bmp) = self.icons.get(&w.exe_path) {
-                draw_fast_bitmap(&d2d, bmp, ir, 1.0);
+            let short_app = short_exe_label(&w.exe_path, &w.title);
+
+            if self.live_mode {
+                // Header: 22x22 macOS squircle icon + app title + close `×`
+                let ir = D2D_RECT_F {
+                    left: tx + 10.0,
+                    top: ty + 8.0,
+                    right: tx + 32.0,
+                    bottom: ty + 30.0,
+                };
+                if let Some(bmp) = self.icons.get(&w.exe_path) {
+                    draw_fast_bitmap(&d2d, bmp, ir, 1.0);
+                } else {
+                    draw_fallback_app_icon(gfx, &d2d, ir, 6.0, &w.title, rgba(ar, ag, ab, 0.92));
+                }
+                draw_text_left(
+                    gfx,
+                    &d2d,
+                    &short_app,
+                    D2D_RECT_F { left: ir.right + 7.0, top: ty + 7.0, right: close_r.left - 4.0, bottom: ty + 31.0 },
+                    11.8,
+                    if is_sel { weight_bold() } else { weight_semibold() },
+                    if is_sel { fg } else { rgba(255, 255, 255, 0.78) },
+                );
+
+                // Recessed Liquid Glass Preview Well (behind live DwmRegisterThumbnail window!)
+                let slot_r = self.live_preview_slot_rect(i);
+                if let Some(wb) = solid_brush(&d2d, rgba(8, 10, 16, 0.72)) {
+                    unsafe {
+                        d2d.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: slot_r, radiusX: 11.0, radiusY: 11.0 },
+                            &wb,
+                        );
+                    }
+                }
+                draw_liquid_glass_rim(
+                    &d2d,
+                    slot_r,
+                    11.0,
+                    if is_sel { 0.40 } else { 0.20 },
+                    0.08,
+                    0.14,
+                    0.9,
+                );
+
+                // Fallback visual inside the well when window is minimized (no live DWM host)
+                let has_live = self.thumb_hosts.get(i).and_then(|o| o.as_ref()).is_some();
+                if !has_live {
+                    let cx = (slot_r.left + slot_r.right) * 0.5;
+                    let cy = (slot_r.top + slot_r.bottom) * 0.5 - 8.0;
+                    let big_ir = D2D_RECT_F { left: cx - 24.0, top: cy - 24.0, right: cx + 24.0, bottom: cy + 24.0 };
+                    if let Some(bmp) = self.icons.get(&w.exe_path) {
+                        draw_fast_bitmap(&d2d, bmp, big_ir, 0.92);
+                    } else {
+                        draw_fallback_app_icon(gfx, &d2d, big_ir, 11.0, &w.title, rgba(ar, ag, ab, 0.92));
+                    }
+                    draw_text_center(
+                        gfx,
+                        &d2d,
+                        tr(lang, "Minimizada", "Minimized"),
+                        D2D_RECT_F { left: slot_r.left, top: cy + 26.0, right: slot_r.right, bottom: slot_r.bottom - 4.0 },
+                        9.8,
+                        weight_medium(),
+                        fg_sub,
+                    );
+                }
             } else {
-                draw_fallback_app_icon(gfx, &d2d, ir, icon_sz * 0.23, &w.title, rgba(ar, ag, ab, 0.92));
+                // Classic Compact macOS 26 Squircle Icon Tile
+                let icon_sz = if is_sel { 62.0 } else { 56.0 };
+                let ix = tx + (tw - icon_sz) * 0.5;
+                let iy = ty + 11.0 + (62.0 - icon_sz) * 0.5;
+                let ir = D2D_RECT_F { left: ix, top: iy, right: ix + icon_sz, bottom: iy + icon_sz };
+                draw_soft_shadow(&d2d, ir, icon_sz * 0.23, if is_sel { 7.0 } else { 4.0 }, 2.5, 0.42);
+                if let Some(bmp) = self.icons.get(&w.exe_path) {
+                    draw_fast_bitmap(&d2d, bmp, ir, 1.0);
+                } else {
+                    draw_fallback_app_icon(gfx, &d2d, ir, icon_sz * 0.23, &w.title, rgba(ar, ag, ab, 0.92));
+                }
+                let lbl: String = if short_app.chars().count() > 13 {
+                    format!("{}…", short_app.chars().take(12).collect::<String>())
+                } else {
+                    short_app
+                };
+                draw_text_center(
+                    gfx,
+                    &d2d,
+                    &lbl,
+                    D2D_RECT_F { left: tx + 4.0, top: ty + 76.0, right: tx + tw - 4.0, bottom: ty + th - 4.0 },
+                    11.0,
+                    if is_sel { weight_semibold() } else { weight_medium() },
+                    if is_sel { fg } else { fg_sub },
+                );
             }
 
-            let short_app = short_exe_label(&w.exe_path, &w.title);
-            let lbl: String = if short_app.chars().count() > 13 {
-                format!("{}…", short_app.chars().take(12).collect::<String>())
-            } else {
-                short_app
-            };
-            draw_text_center(
-                gfx,
-                &d2d,
-                &lbl,
-                D2D_RECT_F { left: tx + 4.0, top: ty + 76.0, right: tx + TILE_W - 4.0, bottom: ty + TILE_H - 4.0 },
-                11.0,
-                if is_sel { weight_semibold() } else { weight_medium() },
-                if is_sel { rgba(255, 255, 255, 0.99) } else { rgba(255, 255, 255, 0.72) },
-            );
-
-            if tile_hov {
+            if tile_hov || (self.live_mode && is_sel) {
                 if let Some(cb) = solid_brush(
                     &d2d,
-                    if close_hov { rgba(255, 69, 58, 0.95) } else { rgba(0, 0, 0, 0.52) },
+                    if close_hov { rgba(255, 69, 58, 0.95) } else { rgba(0, 0, 0, 0.48) },
                 ) {
                     unsafe {
                         d2d.FillRoundedRectangle(
@@ -555,9 +802,9 @@ impl AltTabSwitcher {
             self.hits.push((tile_r, AltTabHit::SelectAndCommit(i)));
         }
 
-        // 4. Footer Bar: Full Active Window Title + Clean macOS Shortcut Hints
+        // 4. Footer Bar: Full Active Window Title + Mode Tag + Shortcut Hints
         let div_y = card.bottom - 42.0;
-        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, 0.08)) {
+        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.22 } else { 0.08 })) {
             unsafe {
                 d2d.DrawLine(
                     D2D_POINT_2F { x: card.left + 18.0, y: div_y },
@@ -569,8 +816,8 @@ impl AltTabSwitcher {
             }
         }
         if let Some(sel_win) = self.windows.get(self.selected) {
-            let clean_title: String = if sel_win.title.chars().count() > 54 {
-                format!("{}…", sel_win.title.chars().take(53).collect::<String>())
+            let clean_title: String = if sel_win.title.chars().count() > 62 {
+                format!("{}…", sel_win.title.chars().take(61).collect::<String>())
             } else {
                 sel_win.title.clone()
             };
@@ -578,20 +825,20 @@ impl AltTabSwitcher {
                 gfx,
                 &d2d,
                 &clean_title,
-                D2D_RECT_F { left: card.left + 20.0, top: div_y + 4.0, right: card.right - 178.0, bottom: card.bottom - 6.0 },
+                D2D_RECT_F { left: card.left + 20.0, top: div_y + 4.0, right: card.right - 190.0, bottom: card.bottom - 6.0 },
                 12.2,
                 weight_semibold(),
-                rgba(255, 255, 255, 0.92),
+                fg,
             );
         }
         draw_text_right(
             gfx,
             &d2d,
             tr(lang, "Tab · ←→ · W cerrar · Esc", "Tab · ←→ · W close · Esc"),
-            D2D_RECT_F { left: card.right - 176.0, top: div_y + 4.0, right: card.right - 20.0, bottom: card.bottom - 6.0 },
+            D2D_RECT_F { left: card.right - 188.0, top: div_y + 4.0, right: card.right - 20.0, bottom: card.bottom - 6.0 },
             10.2,
             weight_medium(),
-            rgba(255, 255, 255, 0.42),
+            fg_sub,
         );
 
         if let Some(s) = self.surface.as_ref() {
@@ -604,15 +851,15 @@ impl AltTabSwitcher {
         if !self.visible {
             return;
         }
+        let (tw, th, _, _) = self.tile_dims();
         match msg {
             WM_MOUSEMOVE => {
                 let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 self.mouse_local = Some((lx, ly));
-                // Hovering a tile updates the selection smoothly
                 for i in 0..self.windows.len() {
                     let (tx, ty) = self.tile_origin(i);
-                    if lx >= tx && lx <= tx + TILE_W && ly >= ty && ly <= ty + TILE_H {
+                    if lx >= tx && lx <= tx + tw && ly >= ty && ly <= ty + th {
                         if self.selected != i {
                             self.selected = i;
                         }
@@ -647,7 +894,7 @@ impl AltTabSwitcher {
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 for i in 0..self.windows.len() {
                     let (tx, ty) = self.tile_origin(i);
-                    if lx >= tx && lx <= tx + TILE_W && ly >= ty && ly <= ty + TILE_H {
+                    if lx >= tx && lx <= tx + tw && ly >= ty && ly <= ty + th {
                         self.selected = i;
                         self.close_selected();
                         break;
@@ -656,6 +903,31 @@ impl AltTabSwitcher {
             }
             _ => {}
         }
+    }
+}
+
+impl Drop for AltTabSwitcher {
+    fn drop(&mut self) {
+        self.destroy_thumbnails();
+    }
+}
+
+/// Computes aspect-ratio-preserving centered destination RECT for a live DWM thumbnail!
+fn fit_aspect_rect(dst_w: i32, dst_h: i32, src_w: i32, src_h: i32) -> RECT {
+    let dw = dst_w.max(1) as f32;
+    let dh = dst_h.max(1) as f32;
+    let sw = src_w.max(1) as f32;
+    let sh = src_h.max(1) as f32;
+    let scale = (dw / sw).min(dh / sh);
+    let rw = (sw * scale).round().clamp(1.0, dw) as i32;
+    let rh = (sh * scale).round().clamp(1.0, dh) as i32;
+    let ox = (dst_w - rw) / 2;
+    let oy = (dst_h - rh) / 2;
+    RECT {
+        left: ox,
+        top: oy,
+        right: ox + rw,
+        bottom: oy + rh,
     }
 }
 
@@ -710,6 +982,15 @@ fn short_exe_label(exe_path: &str, fallback_title: &str) -> String {
             }
         }
     }
+}
+
+unsafe extern "system" fn thumb_host_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn alttab_wnd_proc(

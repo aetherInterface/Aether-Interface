@@ -109,6 +109,33 @@ pub enum WidgetStyle {
     Light,
 }
 
+/// iOS 26 / 27 Lock Screen Clock Styles
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LockClockStyle {
+    LiquidGlass,
+    Classic,
+    Rounded,
+    Editorial,
+}
+
+impl Default for LockClockStyle {
+    fn default() -> Self {
+        LockClockStyle::LiquidGlass
+    }
+}
+
+impl LockClockStyle {
+    #[allow(dead_code)]
+    pub fn all() -> &'static [LockClockStyle] {
+        &[
+            LockClockStyle::LiquidGlass,
+            LockClockStyle::Classic,
+            LockClockStyle::Rounded,
+            LockClockStyle::Editorial,
+        ]
+    }
+}
+
 /// Authentic iPhone iOS 18 Widget Sizes: Small (1x1), Medium (2x1), Large (2x2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WidgetSize {
@@ -155,6 +182,7 @@ pub enum WidgetKind {
     NowPlaying,
     QuickLaunch,
     BatteryPower,
+    GamingHub,
 }
 
 impl WidgetKind {
@@ -172,6 +200,7 @@ impl WidgetKind {
             WidgetKind::NowPlaying,
             WidgetKind::QuickLaunch,
             WidgetKind::BatteryPower,
+            WidgetKind::GamingHub,
         ]
     }
 
@@ -181,7 +210,8 @@ impl WidgetKind {
             | WidgetKind::WorldClocks
             | WidgetKind::SystemMonitor
             | WidgetKind::NowPlaying
-            | WidgetKind::BatteryPower => WidgetSize::Medium,
+            | WidgetKind::BatteryPower
+            | WidgetKind::GamingHub => WidgetSize::Medium,
             _ => WidgetSize::Small,
         }
     }
@@ -241,14 +271,18 @@ pub struct AppConfig {
     pub macos_start_menu: bool,
     pub block_win_key_in_games: bool,
     pub macos_alt_tab: bool,
+    pub alttab_live_previews: bool,
     pub custom_desktop_menu: bool,
     pub show_tray_capsule: bool,
+    pub dnd_enabled: bool,
     pub iphone_lock_screen: bool,
+    pub lock_clock_style: LockClockStyle,
     pub lock_idle_minutes: u32,
     pub siri_enabled: bool,
     pub siri_wake_word: bool,
     pub siri_sensitivity: u8,
     pub siri_voice_reply: bool,
+    pub recent_launchpad_apps: Vec<String>,
     pub desktop_icon_positions: HashMap<String, [i32; 2]>,
     pub start_with_windows: bool,
     pub hot_corners_enabled: bool,
@@ -262,6 +296,7 @@ pub struct AppConfig {
     pub dock_dodge_windows: bool,
     pub dock_auto_hide_fullscreen: bool,
     pub dock_always_auto_hide: bool,
+    pub dock_follow_cursor: bool,
     pub dock_sync_taskbar_pins: bool,
     pub dock_show_spotlight: bool,
     pub dock_show_downloads: bool,
@@ -314,14 +349,18 @@ impl Default for AppConfig {
             macos_start_menu: true,
             block_win_key_in_games: false,
             macos_alt_tab: true,
+            alttab_live_previews: true,
             custom_desktop_menu: true,
             show_tray_capsule: true,
+            dnd_enabled: false,
             iphone_lock_screen: true,
+            lock_clock_style: LockClockStyle::LiquidGlass,
             lock_idle_minutes: 0,
             siri_enabled: true,
             siri_wake_word: true,
             siri_sensitivity: 1,
             siri_voice_reply: true,
+            recent_launchpad_apps: Vec::new(),
             desktop_icon_positions: HashMap::new(),
             start_with_windows: false,
             hot_corners_enabled: false,
@@ -334,6 +373,7 @@ impl Default for AppConfig {
             dock_dodge_windows: true,
             dock_auto_hide_fullscreen: true,
             dock_always_auto_hide: false,
+            dock_follow_cursor: true,
             dock_sync_taskbar_pins: true,
             dock_show_spotlight: true,
             dock_show_downloads: true,
@@ -394,6 +434,7 @@ pub fn default_widget_placements() -> Vec<WidgetPlacement> {
         WidgetPlacement { kind: WidgetKind::NowPlaying, enabled: false, size: WidgetSize::Medium, x: 36, y: 600 },
         WidgetPlacement { kind: WidgetKind::QuickLaunch, enabled: false, size: WidgetSize::Small, x: 608, y: 412 },
         WidgetPlacement { kind: WidgetKind::BatteryPower, enabled: false, size: WidgetSize::Medium, x: 420, y: 788 },
+        WidgetPlacement { kind: WidgetKind::GamingHub, enabled: false, size: WidgetSize::Medium, x: 36, y: 788 },
     ]
 }
 
@@ -525,7 +566,11 @@ mod tests {
     #[test]
     fn config_roundtrip_and_temperature_units() {
         let mut cfg = AppConfig::default();
-        assert_eq!(WidgetKind::all().len(), 12);
+        assert_eq!(WidgetKind::all().len(), 13);
+        assert_eq!(LockClockStyle::all().len(), 4);
+        assert!(cfg.alttab_live_previews);
+        assert!(cfg.dock_follow_cursor);
+        assert_eq!(cfg.lock_clock_style, LockClockStyle::LiquidGlass);
         assert!((cfg.display_temp(0.0) - 0.0).abs() < 1e-4);
         cfg.use_fahrenheit = true;
         assert!((cfg.display_temp(0.0) - 32.0).abs() < 1e-4);
@@ -536,6 +581,9 @@ mod tests {
         let parsed: AppConfig = serde_json::from_str(partial).unwrap();
         assert_eq!(parsed.weather_city, "Barcelona");
         assert!(parsed.hide_taskbar);
+        assert!(parsed.alttab_live_previews);
+        assert!(parsed.dock_follow_cursor);
+        assert_eq!(parsed.lock_clock_style, LockClockStyle::LiquidGlass);
         assert!((parsed.widget_opacity - 1.0).abs() < 1e-4);
         assert!(!parsed.widgets_locked);
     }

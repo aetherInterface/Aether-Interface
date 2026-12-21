@@ -1601,16 +1601,17 @@ pub fn set_keep_awake(enable: bool) {
 
 /// Pixel-perfect Magnet / macOS Window Tiling with invisible Win11 DWM border compensation!
 /// mode: 0 = Left Half, 1 = Right Half, 2 = Maximize, 3 = Centered Studio (76% x 84%)
-pub fn snap_foreground_window(own_pid: u32, mode: u8) -> bool {
+/// Returns the target visible screen `RECT` so `SnapGhostOverlay` can flash a Liquid Glass preview.
+pub fn snap_foreground_window(own_pid: u32, mode: u8) -> Option<RECT> {
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() || !IsWindow(fg).as_bool() || !IsWindowVisible(fg).as_bool() {
-            return false;
+            return None;
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         if pid == 0 || pid == own_pid {
-            return false;
+            return None;
         }
         let mut cls_buf = [0u16; 64];
         let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
@@ -1619,16 +1620,7 @@ pub fn snap_foreground_window(own_pid: u32, mode: u8) -> bool {
             cls.as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
         ) {
-            return false;
-        }
-
-        if mode == 2 {
-            let _ = ShowWindow(fg, SW_MAXIMIZE);
-            return true;
-        }
-
-        if IsZoomed(fg).as_bool() || IsIconic(fg).as_bool() {
-            let _ = ShowWindow(fg, SW_RESTORE);
+            return None;
         }
 
         let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
@@ -1637,9 +1629,19 @@ pub fn snap_foreground_window(own_pid: u32, mode: u8) -> bool {
             ..Default::default()
         };
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return false;
+            return None;
         }
         let wa = mi.rcWork;
+
+        if mode == 2 {
+            let _ = ShowWindow(fg, SW_MAXIMIZE);
+            return Some(wa);
+        }
+
+        if IsZoomed(fg).as_bool() || IsIconic(fg).as_bool() {
+            let _ = ShowWindow(fg, SW_RESTORE);
+        }
+
         let wa_w = (wa.right - wa.left).max(400);
         let wa_h = (wa.bottom - wa.top).max(300);
 
@@ -1691,6 +1693,11 @@ pub fn snap_foreground_window(own_pid: u32, mode: u8) -> bool {
             vis_h + pad_t + pad_b,
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
-        true
+        Some(RECT {
+            left: vis_x,
+            top: vis_y,
+            right: vis_x + vis_w,
+            bottom: vis_y + vis_h,
+        })
     }
 }

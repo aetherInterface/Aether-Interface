@@ -261,6 +261,33 @@ impl SpotlightWindow {
         let q_low = q.to_lowercase();
         self.results.clear();
 
+        // 00. Direct Text-to-Siri Execution (`> <cmd>` or `siri <cmd>`)
+        let siri_cmd_opt = q
+            .strip_prefix('>')
+            .map(str::trim)
+            .or_else(|| {
+                if q_low.starts_with("siri ") {
+                    Some(q[5..].trim())
+                } else {
+                    None
+                }
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(siri_cmd) = siri_cmd_opt {
+            self.results.push(SpotlightResult {
+                title: format!("✦ Siri: \"{}\"", siri_cmd),
+                subtitle: tr(
+                    lang,
+                    "Ejecutar comando local de Siri 2.0 (admite acciones encadenadas con «y»)",
+                    "Execute local Siri 2.0 command (supports chained actions with «and»)",
+                )
+                .to_string(),
+                badge: "SIRI".to_string(),
+                accent: [186, 102, 255],
+                kind: SpotlightKind::Command(AppAction::ExecuteSiriText(siri_cmd.to_string())),
+            });
+        }
+
         // 0. Live HEX Color Previewer (e.g. "#0A84FF" or "#FF375F")
         if let Some((hex_norm, rgb)) = parse_hex_color(q) {
             self.results.push(SpotlightResult {

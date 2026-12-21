@@ -163,6 +163,7 @@ pub struct IslandWindow {
     optimistic_vol: Option<(u64, f32, Instant)>,
     optimistic_seek: Option<(f64, Instant)>,
     last_observed_master_vol: Option<(f32, bool)>,
+    last_observed_output_dev: Option<String>,
     prev_global_lbutton: bool,
 
     // Cached bitmaps & telemetry history
@@ -272,6 +273,7 @@ impl IslandWindow {
                 optimistic_vol: None,
                 optimistic_seek: None,
                 last_observed_master_vol: None,
+                last_observed_output_dev: None,
                 prev_global_lbutton: false,
                 album_art_version: 0,
                 album_art_bmp: None,
@@ -440,6 +442,23 @@ impl IslandWindow {
             }
         }
         self.last_observed_master_vol = Some(cur_mv);
+
+        // AirPods / Audio Output Connected Animated Banner (Dynamic Island 2.0!)
+        if !live.output_device_name.is_empty() {
+            if let Some(ref prev_dev) = self.last_observed_output_dev {
+                if prev_dev != &live.output_device_name && !cfg.dnd_enabled {
+                    let short = short_audio_device_label(&live.output_device_name);
+                    let msg = format!(
+                        "🎧 {}: {}",
+                        tr(cfg.language, "Audio", "Audio"),
+                        short
+                    );
+                    self.toast = Some((msg, [56, 189, 248], now + Duration::from_millis(3200)));
+                    self.dirty = true;
+                }
+            }
+            self.last_observed_output_dev = Some(live.output_device_name.clone());
+        }
 
         // Lightweight ring history for System tab live sparklines (~220 bytes)
         if now.duration_since(self.last_hist_sample) >= Duration::from_millis(900) {

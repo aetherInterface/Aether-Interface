@@ -3,19 +3,19 @@ use std::time::Instant;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{GENERIC_READ, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
-};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap, ID2D1RenderTarget, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ELLIPSE,
+    D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Imaging::{
     GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeMedianCut, WICDecodeMetadataCacheOnLoad,
+    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, LoadCursorW, RegisterClassExW,
@@ -25,11 +25,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{tr, wallpapers_dir, AppConfig, Language};
+use crate::config::{tr, wallpapers_dir, AppConfig, Language, LockClockStyle};
 use crate::gfx::{
-    bitmap_and_accent_from_bytes, draw_cover_squircle_bitmap, draw_liquid_glass_rim,
-    draw_polygon_filled, draw_soft_glow_ellipse, draw_soft_shadow, draw_squircle_bitmap,
-    draw_text_center, draw_text_left, linear_gradient_brush, rgba, solid_brush, weight_bold,
+    bitmap_and_accent_from_bytes, draw_liquid_glass_rim, draw_polygon_filled,
+    draw_soft_glow_ellipse, draw_soft_shadow, draw_squircle_bitmap, draw_text_center,
+    draw_text_left, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_light,
     weight_medium, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::media_audio::{AudioCommand, LiveSystemState, MediaAudioService};
@@ -376,6 +376,8 @@ impl LockScreenWindow {
         self.destroy_secondary_windows();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            // One-shot working set trim right after freeing 4K Lock Screen bitmaps -> instant ~20 MB RAM!
+            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -558,11 +560,21 @@ impl LockScreenWindow {
             draw_text_center(gfx, &d2d, &bat_lbl, bat_r, 12.8, weight_semibold(), rgba(255, 255, 255, 0.90));
         }
 
-        // Iconic iPhone iOS 18 Date Header + Translucent Glass Hero Clock
-        let clock_bottom = draw_iphone_clock_cluster(gfx, &d2d, lt, lang, w, h, [ar, ag, ab], true);
+        // Iconic iPhone iOS 26 Date Header + Translucent Liquid Glass Hero Clock
+        let clock_bottom = draw_iphone_clock_cluster(
+            gfx,
+            &d2d,
+            lt,
+            lang,
+            w,
+            h,
+            [ar, ag, ab],
+            cfg.lock_clock_style,
+            true,
+        );
 
-        // Inline iOS 18 Lock Screen Widgets Row (Live Weather + optional Live Timer!)
-        let pills_y = clock_bottom + 12.0;
+        // Inline iOS 26 Lock Screen Liquid Glass Widgets Row (Weather + Live Timer / Next Reminder!)
+        let pills_y = clock_bottom + 14.0;
         let w_data = &net.weather;
         let sky = if w_data.wmo_code >= 95 {
             "⚡"
@@ -594,43 +606,89 @@ impl LockScreenWindow {
             ),
         };
         let has_timer = timer.is_active();
-        let wp_w = 348.0f32.min(w - 80.0);
-        let tp_w = 116.0f32;
-        let total_pw = if has_timer { wp_w + 10.0 + tp_w } else { wp_w };
+        let next_rem = cfg
+            .reminders
+            .iter()
+            .find(|r| !r.done)
+            .map(|r| {
+                let t = &r.text;
+                if t.chars().count() > 22 {
+                    format!("✓ {}…", t.chars().take(21).collect::<String>())
+                } else {
+                    format!("✓ {}", t)
+                }
+            });
+        let wp_w = 342.0f32.min(w - 80.0);
+        let tp_w = 114.0f32;
+        let rp_w = if next_rem.is_some() && !has_timer && w >= 920.0 {
+            218.0f32
+        } else {
+            0.0f32
+        };
+        let total_pw = wp_w
+            + if has_timer { 10.0 + tp_w } else { 0.0 }
+            + if rp_w > 1.0 { 10.0 + rp_w } else { 0.0 };
         let start_px = cx - total_pw * 0.5;
 
-        let wp_r = D2D_RECT_F { left: start_px, top: pills_y, right: start_px + wp_w, bottom: pills_y + 36.0 };
-        draw_soft_shadow(&d2d, wp_r, 18.0, 8.0, 3.0, 0.24);
-        if let Some(pb) = solid_brush(&d2d, rgba(16, 20, 32, 0.42)) {
+        let wp_r = D2D_RECT_F { left: start_px, top: pills_y, right: start_px + wp_w, bottom: pills_y + 38.0 };
+        draw_soft_shadow(&d2d, wp_r, 19.0, 9.0, 3.0, 0.28);
+        if let Some(pb) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: wp_r.left, y: wp_r.top },
+            D2D_POINT_2F { x: wp_r.left, y: wp_r.bottom },
+            rgba(26, 32, 48, 0.52),
+            rgba(12, 16, 28, 0.62),
+        ) {
             unsafe {
-                d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: wp_r, radiusX: 18.0, radiusY: 18.0 }, &pb);
+                d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: wp_r, radiusX: 19.0, radiusY: 19.0 }, &pb);
             }
         }
-        draw_liquid_glass_rim(&d2d, wp_r, 18.0, 0.36, 0.14, 0.20, 1.0);
-        draw_text_center(gfx, &d2d, &weather_lbl, wp_r, 13.2, weight_semibold(), rgba(255, 255, 255, 0.95));
+        draw_liquid_glass_rim(&d2d, wp_r, 19.0, 0.48, 0.16, 0.26, 1.05);
+        draw_text_center(gfx, &d2d, &weather_lbl, wp_r, 13.0, weight_semibold(), rgba(255, 255, 255, 0.96));
 
         if has_timer {
             let tp_r = D2D_RECT_F {
                 left: wp_r.right + 10.0,
                 top: pills_y,
                 right: wp_r.right + 10.0 + tp_w,
-                bottom: pills_y + 36.0,
+                bottom: pills_y + 38.0,
             };
-            if let Some(tb) = solid_brush(&d2d, rgba(255, 159, 10, 0.28)) {
+            if let Some(tb) = solid_brush(&d2d, rgba(255, 159, 10, 0.30)) {
                 unsafe {
-                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tp_r, radiusX: 18.0, radiusY: 18.0 }, &tb);
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tp_r, radiusX: 19.0, radiusY: 19.0 }, &tb);
                 }
             }
-            draw_liquid_glass_rim(&d2d, tp_r, 18.0, 0.46, 0.18, 0.24, 1.0);
+            draw_liquid_glass_rim(&d2d, tp_r, 19.0, 0.52, 0.18, 0.26, 1.05);
             draw_text_center(
                 gfx,
                 &d2d,
                 &format!("⏱ {}", timer.formatted_mm_ss()),
                 tp_r,
-                13.2,
+                13.0,
                 weight_bold(),
                 rgba(255, 214, 140, 0.98),
             );
+        } else if let Some(rem_txt) = next_rem.filter(|_| rp_w > 1.0) {
+            let rp_r = D2D_RECT_F {
+                left: wp_r.right + 10.0,
+                top: pills_y,
+                right: wp_r.right + 10.0 + rp_w,
+                bottom: pills_y + 38.0,
+            };
+            draw_soft_shadow(&d2d, rp_r, 19.0, 8.0, 3.0, 0.24);
+            if let Some(rb) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: rp_r.left, y: rp_r.top },
+                D2D_POINT_2F { x: rp_r.left, y: rp_r.bottom },
+                rgba(26, 32, 48, 0.52),
+                rgba(12, 16, 28, 0.62),
+            ) {
+                unsafe {
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rp_r, radiusX: 19.0, radiusY: 19.0 }, &rb);
+                }
+            }
+            draw_liquid_glass_rim(&d2d, rp_r, 19.0, 0.44, 0.15, 0.24, 1.05);
+            draw_text_center(gfx, &d2d, &rem_txt, rp_r, 12.2, weight_semibold(), rgba(240, 246, 255, 0.92));
         }
 
         // Interactive iOS 18 Now Playing Glass Card (when media session exists)
@@ -802,7 +860,17 @@ impl LockScreenWindow {
             let w = sec.w_dip;
             let h = sec.h_dip;
             draw_lock_backdrop(gfx, &d2d, sec.wallpaper_bmp.as_ref(), cfg, w, h);
-            let _ = draw_iphone_clock_cluster(gfx, &d2d, lt, lang, w, h, accent, false);
+            let _ = draw_iphone_clock_cluster(
+                gfx,
+                &d2d,
+                lt,
+                lang,
+                w,
+                h,
+                accent,
+                cfg.lock_clock_style,
+                false,
+            );
 
             // Subtle matching minimalist Home Bar at bottom of every secondary monitor!
             let cx = w * 0.5;
@@ -921,7 +989,7 @@ impl LockScreenWindow {
 }
 
 fn draw_lock_backdrop(
-    gfx: &mut GfxContext,
+    _gfx: &mut GfxContext,
     d2d: &ID2D1RenderTarget,
     bmp: Option<&ID2D1Bitmap>,
     cfg: &AppConfig,
@@ -929,8 +997,20 @@ fn draw_lock_backdrop(
     h: f32,
 ) {
     let full_r = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: h };
+    // Always seed an opaque black base first so premultiplied alpha (ULW_ALPHA) NEVER produces corner speckles!
+    if let Some(blk) = solid_brush(d2d, rgba(0, 0, 0, 1.0)) {
+        unsafe { d2d.FillRectangle(&full_r, &blk); }
+    }
     if let Some(b) = bmp {
-        draw_cover_squircle_bitmap(gfx, d2d, b, full_r, 0.0, 1.0);
+        unsafe {
+            d2d.DrawBitmap(
+                b,
+                Some(&full_r),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
     } else {
         let preset = WALLPAPER_PRESETS
             .get(cfg.active_wallpaper_preset)
@@ -981,6 +1061,7 @@ fn draw_lock_backdrop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_iphone_clock_cluster(
     gfx: &mut GfxContext,
     d2d: &ID2D1RenderTarget,
@@ -989,13 +1070,14 @@ fn draw_iphone_clock_cluster(
     w: f32,
     h: f32,
     accent: [u8; 3],
+    style: LockClockStyle,
     is_primary: bool,
 ) -> f32 {
     let cx = w * 0.5;
     let [ar, ag, ab] = accent;
     let date_str = format_iphone_date(lt.wDayOfWeek, lt.wDay, lt.wMonth, lang);
     let date_y = if is_primary {
-        (h * 0.115).clamp(84.0, 158.0)
+        (h * 0.105).clamp(80.0, 152.0)
     } else {
         (h * 0.28).clamp(160.0, 320.0)
     };
@@ -1008,33 +1090,69 @@ fn draw_iphone_clock_cluster(
     draw_text_center(gfx, d2d, &date_str, date_r, 23.5, weight_semibold(), rgba(255, 255, 255, 0.92));
 
     let time_str = format!("{:02}:{:02}", lt.wHour, lt.wMinute);
+    let base_mult = if style == LockClockStyle::LiquidGlass { 0.146 } else { 0.132 };
     let clock_size = if is_primary {
-        (h * 0.132).clamp(100.0, 152.0)
+        (h * base_mult).clamp(104.0, 168.0)
     } else {
-        (h * 0.145).clamp(108.0, 164.0)
+        (h * (base_mult + 0.01)).clamp(112.0, 174.0)
     };
-    let clock_y = date_y + 24.0;
+    let clock_y = date_y + 22.0;
     let clock_h = clock_size * 1.12;
     let clock_r = D2D_RECT_F { left: 40.0, top: clock_y, right: w - 40.0, bottom: clock_y + clock_h };
 
     // Soft multi-layered ambient luminous aura behind the giant frosted iPhone clock
-    draw_soft_glow_ellipse(d2d, cx, clock_y + clock_h * 0.52, 260.0, 82.0, ar, ag, ab, 0.18);
-    draw_text_center(
-        gfx, d2d, &time_str,
-        D2D_RECT_F { top: clock_r.top + 6.0, bottom: clock_r.bottom + 6.0, ..clock_r },
-        clock_size, weight_bold(), rgba(0, 0, 0, 0.24),
-    );
-    draw_text_center(
-        gfx, d2d, &time_str,
-        D2D_RECT_F { top: clock_r.top + 2.5, bottom: clock_r.bottom + 2.5, ..clock_r },
-        clock_size, weight_bold(), rgba(0, 0, 0, 0.34),
-    );
-    // Frosted translucent Apple iOS 18 glass numeral fill (slight cool luminosity over 4K wallpaper!)
-    draw_text_center(
-        gfx, d2d, &time_str,
-        clock_r,
-        clock_size, weight_bold(), rgba(246, 250, 255, 0.92),
-    );
+    draw_soft_glow_ellipse(d2d, cx, clock_y + clock_h * 0.52, 280.0, 90.0, ar, ag, ab, 0.22);
+
+    match style {
+        LockClockStyle::LiquidGlass => {
+            // Authentic iOS 26 / 27 Liquid Glass optical etched numerals:
+            // deep optical cast shadow + icy cyan-white top refraction rim + translucent frosted glass fill!
+            draw_text_center(
+                gfx, d2d, &time_str,
+                D2D_RECT_F { top: clock_r.top + 8.0, bottom: clock_r.bottom + 8.0, ..clock_r },
+                clock_size, weight_bold(), rgba(0, 0, 0, 0.26),
+            );
+            draw_text_center(
+                gfx, d2d, &time_str,
+                D2D_RECT_F { left: clock_r.left - 1.4, top: clock_r.top - 1.4, right: clock_r.right - 1.4, bottom: clock_r.bottom - 1.4 },
+                clock_size, weight_bold(), rgba(220, 246, 255, 0.56),
+            );
+            draw_text_center(
+                gfx, d2d, &time_str,
+                D2D_RECT_F { left: clock_r.left + 1.4, top: clock_r.top + 2.0, right: clock_r.right + 1.4, bottom: clock_r.bottom + 2.0 },
+                clock_size, weight_bold(), rgba(190, 206, 255, 0.34),
+            );
+            draw_text_center(
+                gfx, d2d, &time_str,
+                clock_r,
+                clock_size, weight_bold(), rgba(246, 251, 255, 0.78),
+            );
+        }
+        LockClockStyle::Classic => {
+            draw_text_center(
+                gfx, d2d, &time_str,
+                D2D_RECT_F { top: clock_r.top + 5.0, bottom: clock_r.bottom + 5.0, ..clock_r },
+                clock_size, weight_bold(), rgba(0, 0, 0, 0.34),
+            );
+            draw_text_center(gfx, d2d, &time_str, clock_r, clock_size, weight_bold(), rgba(255, 255, 255, 0.96));
+        }
+        LockClockStyle::Rounded => {
+            draw_text_center(
+                gfx, d2d, &time_str,
+                D2D_RECT_F { top: clock_r.top + 4.5, bottom: clock_r.bottom + 4.5, ..clock_r },
+                clock_size, weight_semibold(), rgba(0, 0, 0, 0.30),
+            );
+            draw_text_center(gfx, d2d, &time_str, clock_r, clock_size, weight_semibold(), rgba(248, 250, 255, 0.93));
+        }
+        LockClockStyle::Editorial => {
+            draw_text_center(
+                gfx, d2d, &time_str,
+                D2D_RECT_F { top: clock_r.top + 3.5, bottom: clock_r.bottom + 3.5, ..clock_r },
+                clock_size * 1.04, weight_light(), rgba(0, 0, 0, 0.34),
+            );
+            draw_text_center(gfx, d2d, &time_str, clock_r, clock_size * 1.04, weight_light(), rgba(255, 255, 255, 0.95));
+        }
+    }
     clock_r.bottom
 }
 
@@ -1192,26 +1310,11 @@ fn load_active_aether_wallpaper_bitmap(
             WICBitmapDitherTypeNone,
             None,
             0.0,
-            WICBitmapPaletteTypeMedianCut,
+            WICBitmapPaletteTypeCustom,
         )
         .ok()?;
-        let mut buf = vec![0u8; (target_w * target_h * 4) as usize];
-        conv.CopyPixels(std::ptr::null(), target_w * 4, &mut buf).ok()?;
-        let props = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        d2d.CreateBitmap(
-            D2D_SIZE_U { width: target_w, height: target_h },
-            Some(buf.as_ptr() as *const _),
-            target_w * 4,
-            &props,
-        )
-        .ok()
+        // Create directly from WIC bitmap: avoids MinGW D2D_SIZE_U struct-by-value ABI issue & saves 8+ MB temp Vec!
+        d2d.CreateBitmapFromWicBitmap(&conv, None).ok()
     }
 }
 

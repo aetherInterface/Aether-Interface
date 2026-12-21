@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
@@ -31,9 +31,10 @@ use crate::gfx::{
 };
 use crate::shared::AppAction;
 use crate::shell::{
-    activate_or_launch_app, close_app_windows, collect_dock_apps, focus_window_hwnd, get_dpi_scale,
-    get_primary_monitor_rect, get_window_title_short, launch_path, open_file_location,
-    query_recycle_bin_items, set_click_through, user_folder_path, AppEntry,
+    activate_or_launch_app, close_app_windows, collect_dock_apps, focus_window_hwnd,
+    get_all_monitor_rects, get_dpi_scale, get_primary_monitor_rect, get_window_title_short,
+    launch_path, open_file_location, query_recycle_bin_items, set_click_through, user_folder_path,
+    AppEntry,
 };
 
 const DOCK_CLASS: &str = "AetherFluidDockWnd";
@@ -57,6 +58,7 @@ struct DockSlot {
 pub struct DockWindow {
     pub hwnd: HWND,
     surface: DCompSurface,
+    active_mon: RECT,
     dpi_scale: f32,
     win_x: i32,
     win_y: i32,
@@ -174,6 +176,7 @@ impl DockWindow {
             let mut dock = Self {
                 hwnd,
                 surface,
+                active_mon: mon,
                 dpi_scale,
                 win_x: x,
                 win_y: y,
@@ -269,7 +272,7 @@ impl DockWindow {
     }
 
     pub fn dock_zone_top_px(&self, cfg: &AppConfig) -> i32 {
-        let mon = get_primary_monitor_rect();
+        let mon = self.active_mon;
         let pill_h = (cfg.dock_icon_size.clamp(34.0, 68.0) + PILL_PAD_Y * 2.0 + DOCK_BOTTOM_PAD + 8.0)
             * self.dpi_scale;
         mon.bottom - pill_h.round() as i32
@@ -349,7 +352,10 @@ impl DockWindow {
 
     /// Computes fixed generous window bounds so hover magnification NEVER triggers a swap-chain resize!
     fn ensure_window_bounds(&mut self, cfg: &AppConfig) {
-        let mon = get_primary_monitor_rect();
+        if !cfg.dock_follow_cursor {
+            self.active_mon = get_primary_monitor_rect();
+        }
+        let mon = self.active_mon;
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
         let mon_w_dip = (mon.right - mon.left) as f32 / dpi;
@@ -449,11 +455,25 @@ impl DockWindow {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let mon = get_primary_monitor_rect();
 
-        // Bottom-edge reveal trigger when hidden (touch bottom 4px of primary monitor)
+        // Multi-Monitor Smart Dock (v2.0.0): smoothly relocate Dock when cursor touches bottom edge of ANY monitor!
+        if cfg.dock_follow_cursor && self.drag_idx.is_none() && !downloads_stack_open {
+            for (mrect, _) in get_all_monitor_rects() {
+                if pt.x >= mrect.left && pt.x <= mrect.right && pt.y >= mrect.bottom - 6 && pt.y <= mrect.bottom + 2 {
+                    if mrect != self.active_mon {
+                        self.active_mon = mrect;
+                        self.ensure_window_bounds(cfg);
+                    }
+                    self.reveal_until = Some(now + std::time::Duration::from_millis(750));
+                    break;
+                }
+            }
+        }
+        let mon = self.active_mon;
+
+        // Bottom-edge reveal trigger when hidden (touch bottom 5px of active monitor)
         let should_auto_hide = cfg.dock_always_auto_hide || should_dodge;
-        if pt.y >= mon.bottom - 4 && pt.x >= mon.left && pt.x <= mon.right {
+        if pt.y >= mon.bottom - 5 && pt.x >= mon.left && pt.x <= mon.right {
             self.reveal_until = Some(now + std::time::Duration::from_millis(700));
         }
 

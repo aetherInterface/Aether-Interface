@@ -1245,6 +1245,54 @@ pub fn resolve_builtin_app_alias(query: &str) -> Option<(&'static str, &'static 
     Some(hit)
 }
 
+/// Siri 2.0 Chained Command Parser: splits multi-step instructions such as
+/// `"abre Spotify y baja el volumen al 40%"` or `"silencia Discord y pon un temporizador de 5 minutos"`
+/// ONLY when BOTH halves independently resolve to valid non-Unknown intents (so song titles or
+/// reminders containing `" y "` like `"cambia la canción a café y ron"` NEVER break!).
+pub fn parse_siri_chain(raw: &str) -> Vec<SiriIntent> {
+    let single = parse_siri_command(raw);
+    let norm = normalize_voice(raw);
+
+    // Protect free-text payload commands whose content legitimately contains "y"/"and"
+    let protect_free_text = matches!(
+        single,
+        SiriIntent::PlaySong { .. }
+            | SiriIntent::AddReminder(_)
+            | SiriIntent::AddNote(_)
+            | SiriIntent::WebSearch { .. }
+            | SiriIntent::MathCalc(_, _)
+    );
+
+    if !protect_free_text {
+        const CONNECTORS: [&str; 8] = [
+            " y luego ",
+            " y despues ",
+            " y tambien ",
+            " luego ",
+            " despues ",
+            " and then ",
+            " y ",
+            " and ",
+        ];
+        for conn in CONNECTORS {
+            if let Some(pos) = norm.find(conn) {
+                let left = norm[..pos].trim();
+                let right = norm[pos + conn.len()..].trim();
+                if left.len() >= 3 && right.len() >= 3 {
+                    let i_left = parse_siri_command(left);
+                    let i_right = parse_siri_command(right);
+                    if !matches!(i_left, SiriIntent::Unknown(_))
+                        && !matches!(i_right, SiriIntent::Unknown(_))
+                    {
+                        return vec![i_left, i_right];
+                    }
+                }
+            }
+        }
+    }
+    vec![single]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1339,5 +1387,34 @@ mod tests {
         } else {
             panic!("Expected percentage MathCalc");
         }
+    }
+
+    #[test]
+    fn parses_siri_2_chained_commands_without_breaking_song_titles() {
+        let chain1 = parse_siri_chain("abre Spotify y pon el volumen al 40 por ciento");
+        assert_eq!(chain1.len(), 2);
+        assert_eq!(chain1[0], SiriIntent::OpenApp("spotify".into()));
+        assert_eq!(chain1[1], SiriIntent::MasterVolumeSet(0.40));
+
+        let chain2 = parse_siri_chain("silencia Discord y luego pon un temporizador de 5 minutos");
+        assert_eq!(chain2.len(), 2);
+        assert_eq!(chain2[0], SiriIntent::AppMute { app_query: "discord".into() });
+        assert_eq!(chain2[1], SiriIntent::StartTimer(300));
+
+        // Song title containing "y" MUST NOT split!
+        let song = parse_siri_chain("cambia la canción a café y ron");
+        assert_eq!(song.len(), 1);
+        assert_eq!(
+            song[0],
+            SiriIntent::PlaySong {
+                query: "cafe y ron".into(),
+                force_youtube: false
+            }
+        );
+
+        // Reminder containing "y" MUST NOT split!
+        let rem = parse_siri_chain("recuérdame comprar pan y leche");
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0], SiriIntent::AddReminder("comprar pan y leche".into()));
     }
 }

@@ -457,7 +457,8 @@ pub fn draw_soft_shadow(
     }
 }
 
-/// Renders an authentic Apple Liquid Glass 3-stop optical specular bezel (bright top refraction, subtle sides, soft bottom bounce).
+/// Renders an authentic Apple iOS 26 / macOS 26 Liquid Glass prismatic optical specular bezel
+/// (crystalline ice-white top refraction, subtle transparent waist, soft chromatic lavender-sky bottom bounce).
 pub fn draw_liquid_glass_rim(
     d2d: &ID2D1RenderTarget,
     rect: D2D_RECT_F,
@@ -469,16 +470,17 @@ pub fn draw_liquid_glass_rim(
 ) {
     unsafe {
         let stops = [
-            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(255, 255, 255, top_alpha) },
-            D2D1_GRADIENT_STOP { position: 0.38, color: rgba(255, 255, 255, mid_alpha) },
-            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(255, 255, 255, bot_alpha) },
+            D2D1_GRADIENT_STOP { position: 0.0, color: rgba(232, 248, 255, top_alpha.min(1.0)) },
+            D2D1_GRADIENT_STOP { position: 0.24, color: rgba(255, 255, 255, (mid_alpha * 1.15).min(1.0)) },
+            D2D1_GRADIENT_STOP { position: 0.62, color: rgba(235, 240, 255, (mid_alpha * 0.85).min(1.0)) },
+            D2D1_GRADIENT_STOP { position: 1.0, color: rgba(214, 226, 255, bot_alpha.min(1.0)) },
         ];
         let Ok(coll) = d2d.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) else {
             return;
         };
         let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
             startPoint: D2D_POINT_2F { x: rect.left, y: rect.top },
-            endPoint: D2D_POINT_2F { x: rect.left, y: rect.bottom },
+            endPoint: D2D_POINT_2F { x: rect.right * 0.25 + rect.left * 0.75, y: rect.bottom },
         };
         if let Ok(brush) = d2d.CreateLinearGradientBrush(&props, None, &coll) {
             let brr = D2D1_ROUNDED_RECT {
@@ -494,6 +496,259 @@ pub fn draw_liquid_glass_rim(
             d2d.DrawRoundedRectangle(&brr, &brush, stroke_w, None);
         }
     }
+}
+
+/// Returns crisp foreground color (pure white or deep obsidian) adapting to any wallpaper/accent luminance.
+#[inline]
+pub fn accent_contrast_fg(rgb: [u8; 3]) -> D2D1_COLOR_F {
+    let lum = 0.299 * rgb[0] as f32 + 0.587 * rgb[1] as f32 + 0.114 * rgb[2] as f32;
+    if lum > 172.0 {
+        rgba(14, 16, 24, 0.96)
+    } else {
+        rgba(255, 255, 255, 0.98)
+    }
+}
+
+/// Renders a full iOS 26 / macOS 26 Tahoe Liquid Glass optical panel:
+/// multi-step ambient shadow + translucent optical glass body + upper liquid-glass lens sheen +
+/// subtle ambient chromatic accent bounce + dark separation hairline + prismatic specular rim!
+pub fn draw_ios26_liquid_glass_panel(
+    gfx: &GfxContext,
+    d2d: &ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    radius: f32,
+    accent_rgb: [u8; 3],
+    light_mode: bool,
+) {
+    draw_soft_shadow(d2d, rect, radius, 14.0, 6.0, if light_mode { 0.34 } else { 0.62 });
+
+    let (c_top, c_bot) = if light_mode {
+        (rgba(250, 252, 255, 0.91), rgba(228, 235, 248, 0.94))
+    } else {
+        (rgba(24, 28, 43, 0.92), rgba(11, 13, 22, 0.965))
+    };
+    let rr = D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius };
+    if let Some(bg) = linear_gradient_brush(
+        d2d,
+        D2D_POINT_2F { x: rect.left, y: rect.top },
+        D2D_POINT_2F { x: rect.right, y: rect.bottom },
+        c_top,
+        c_bot,
+    ) {
+        unsafe {
+            d2d.FillRoundedRectangle(&rr, &bg);
+        }
+    }
+
+    // Clipped optical interior: upper liquid-glass dome highlight + subtle chromatic caustic glow
+    with_rounded_clip(gfx, d2d, rect, radius, || {
+        let [ar, ag, ab] = accent_rgb;
+        let w = (rect.right - rect.left).max(1.0);
+        let h = (rect.bottom - rect.top).max(1.0);
+        draw_soft_glow_ellipse(
+            d2d,
+            rect.left + w * 0.22,
+            rect.top + h * 0.08,
+            w * 0.45,
+            h * 0.28,
+            ar,
+            ag,
+            ab,
+            if light_mode { 0.10 } else { 0.15 },
+        );
+        draw_soft_glow_ellipse(
+            d2d,
+            rect.right - w * 0.16,
+            rect.bottom - h * 0.10,
+            w * 0.34,
+            h * 0.22,
+            162,
+            214,
+            255,
+            if light_mode { 0.14 } else { 0.075 },
+        );
+        let dome_r = D2D_RECT_F {
+            left: rect.left + 1.0,
+            top: rect.top + 1.0,
+            right: rect.right - 1.0,
+            bottom: rect.top + (h * 0.34).clamp(24.0, 92.0),
+        };
+        if let Some(dome) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: dome_r.left, y: dome_r.top },
+            D2D_POINT_2F { x: dome_r.left, y: dome_r.bottom },
+            rgba(255, 255, 255, if light_mode { 0.50 } else { 0.13 }),
+            rgba(255, 255, 255, 0.0),
+        ) {
+            unsafe {
+                d2d.FillRectangle(&dome_r, &dome);
+            }
+        }
+    });
+
+    // Outer ultra-subtle dark separation hairline for crispness over any 4K wallpaper
+    if let Some(dark_rim) = solid_brush(d2d, rgba(0, 0, 0, if light_mode { 0.16 } else { 0.36 })) {
+        let drr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left - 0.5,
+                top: rect.top - 0.5,
+                right: rect.right + 0.5,
+                bottom: rect.bottom + 0.5,
+            },
+            radiusX: radius + 0.5,
+            radiusY: radius + 0.5,
+        };
+        unsafe {
+            d2d.DrawRoundedRectangle(&drr, &dark_rim, 0.9, None);
+        }
+    }
+
+    // Prismatic iOS 26 optical specular bevel
+    draw_liquid_glass_rim(
+        d2d,
+        rect,
+        radius,
+        if light_mode { 0.88 } else { 0.46 },
+        if light_mode { 0.36 } else { 0.14 },
+        if light_mode { 0.50 } else { 0.26 },
+        1.15,
+    );
+
+    // Delicate top-center optical catch-light highlight line
+    let inset = (radius * 0.82).max(16.0);
+    if rect.right - rect.left > inset * 2.0 + 16.0 {
+        if let Some(hl) = solid_brush(d2d, rgba(242, 250, 255, if light_mode { 0.92 } else { 0.36 })) {
+            unsafe {
+                d2d.DrawLine(
+                    D2D_POINT_2F { x: rect.left + inset, y: rect.top + 1.0 },
+                    D2D_POINT_2F { x: rect.right - inset, y: rect.top + 1.0 },
+                    &hl,
+                    0.95,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+/// Renders an authentic iOS 26 Control Center chunky Liquid Glass tactile pill slider.
+pub fn draw_ios26_glass_slider(
+    gfx: &mut GfxContext,
+    d2d: &ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    fraction: f32,
+    icon_glyph: &str,
+    label_right: &str,
+    accent_rgb: [u8; 3],
+    hovered: bool,
+) {
+    let h = (rect.bottom - rect.top).max(18.0);
+    let rad = h * 0.5;
+    let frac = fraction.clamp(0.0, 1.0);
+    let [ar, ag, ab] = accent_rgb;
+
+    // Recessed dark glass track well
+    if let Some(track) = solid_brush(d2d, rgba(255, 255, 255, if hovered { 0.12 } else { 0.085 })) {
+        unsafe {
+            d2d.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad },
+                &track,
+            );
+        }
+    }
+
+    // Crisp luminous liquid-glass fill clipped cleanly to the pill track!
+    let w = (rect.right - rect.left).max(1.0);
+    let fill_w = (w * frac).max(if frac > 0.005 { h * 0.72 } else { 0.0 });
+    if fill_w > 1.0 {
+        with_rounded_clip(gfx, d2d, rect, rad, || {
+            let fill_r = D2D_RECT_F {
+                left: rect.left,
+                top: rect.top,
+                right: (rect.left + fill_w).min(rect.right),
+                bottom: rect.bottom,
+            };
+            if let Some(fg) = linear_gradient_brush(
+                d2d,
+                D2D_POINT_2F { x: fill_r.left, y: fill_r.top },
+                D2D_POINT_2F { x: fill_r.right, y: fill_r.bottom },
+                rgba(255, 255, 255, 0.94),
+                rgba(
+                    ((224 + ar / 8).min(255)) as u8,
+                    ((236 + ag / 12).min(255)) as u8,
+                    ((252 + ab / 40).min(255)) as u8,
+                    0.90,
+                ),
+            ) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: fill_r, radiusX: rad, radiusY: rad },
+                        &fg,
+                    );
+                }
+            }
+        });
+    }
+
+    draw_liquid_glass_rim(d2d, rect, rad, if hovered { 0.42 } else { 0.28 }, 0.10, 0.16, 0.95);
+
+    // Left icon adapts contrast automatically whether the luminous fill covers it or not!
+    let left_filled = frac > 0.14;
+    let icon_col = if left_filled {
+        rgba(18, 22, 34, 0.92)
+    } else {
+        rgba(255, 255, 255, 0.88)
+    };
+    if icon_glyph == "SUN" {
+        // Crisp vector Apple iOS 26 Brightness Sun (center disc + 8 radial rays!)
+        let cx = rect.left + h * 0.54;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        if let Some(sb) = solid_brush(d2d, icon_col) {
+            unsafe {
+                d2d.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 4.1, radiusY: 4.1 },
+                    &sb,
+                );
+                for k in 0..8 {
+                    let ang = (k as f32) * std::f32::consts::FRAC_PI_4;
+                    let (ca, sa) = (ang.cos(), ang.sin());
+                    d2d.DrawLine(
+                        D2D_POINT_2F { x: cx + ca * 6.0, y: cy + sa * 6.0 },
+                        D2D_POINT_2F { x: cx + ca * 8.2, y: cy + sa * 8.2 },
+                        &sb,
+                        1.6,
+                        &gfx.round_stroke,
+                    );
+                }
+            }
+        }
+    } else {
+        draw_text_center(
+            gfx,
+            d2d,
+            icon_glyph,
+            D2D_RECT_F { left: rect.left + 6.0, top: rect.top, right: rect.left + h + 2.0, bottom: rect.bottom },
+            13.5,
+            weight_semibold(),
+            icon_col,
+        );
+    }
+
+    let right_filled = frac > 0.82;
+    let pct_col = if right_filled {
+        rgba(18, 22, 34, 0.88)
+    } else {
+        rgba(255, 255, 255, 0.78)
+    };
+    draw_text_right(
+        gfx,
+        d2d,
+        label_right,
+        D2D_RECT_F { left: rect.left + h, top: rect.top, right: rect.right - 12.0, bottom: rect.bottom },
+        11.2,
+        weight_semibold(),
+        pct_col,
+    );
 }
 
 /// True continuous Direct2D radial gradient glow (zero stepped concentric rings!).
