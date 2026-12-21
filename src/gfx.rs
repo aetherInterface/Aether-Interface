@@ -34,20 +34,21 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, AC_SRC_ALPHA,
     AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP,
-    HDC, HGDIOBJ,
+    HDC, HGDIOBJ, HPALETTE,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder,
-    IWICFormatConverter, IWICImagingFactory, WICBitmapDitherTypeNone,
-    WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+    IWICFormatConverter, IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapIgnoreAlpha,
+    WICBitmapPaletteTypeCustom, WICBitmapUseAlpha, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
-    ExtractIconExW, SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGFI_SYSICONINDEX, SHIL_EXTRALARGE, SHIL_JUMBO,
+    ExtractIconExW, IShellItemImageFactory, SHCreateItemFromParsingName, SHGetFileInfoW,
+    SHGetImageList, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE,
+    SHIL_JUMBO, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, UpdateLayeredWindow, HICON, ULW_ALPHA,
@@ -1558,6 +1559,17 @@ pub fn extract_app_icon_with_index(
         return None;
     }
     let tint_rgb = tint.tint_rgb(wallpaper_accent);
+    let low_path = file_path.to_lowercase();
+    if low_path.starts_with("shell:") {
+        if macos_icons {
+            if let Some(custom) = build_macos_app_icon(gfx, d2d, file_path, tint_rgb) {
+                return Some(custom);
+            }
+        }
+        if let Some(bmp) = bitmap_from_shell_item_image(gfx, d2d, file_path, tint_rgb, macos_icons) {
+            return Some(bmp);
+        }
+    }
     if macos_icons {
         if Path::new(file_path).is_dir() {
             return build_macos_folder_icon(gfx, d2d, tint_rgb);
@@ -1774,21 +1786,34 @@ fn build_macos_app_icon(
     file_path: &str,
     tint_rgb: Option<[u8; 3]>,
 ) -> Option<ID2D1Bitmap> {
+    let low_full = file_path.to_lowercase();
     let stem = Path::new(file_path)
         .file_stem()
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default();
 
-    let kind = match stem.as_str() {
-        "explorer" => 1, // macOS Finder style
-        "notepad" => 2,  // macOS Notes style
-        "wt" | "windowsterminal" | "cmd" | "powershell" | "pwsh" => 3, // macOS Terminal style
-        "calc" | "calculator" | "calculatorapp" => 4, // macOS Calculator style
-        "taskmgr" | "perfmon" => 5, // macOS Activity Monitor style
-        "mspaint" | "photos" | "photosapp" => 6, // Apple Photos 8-petal rainbow flower
-        "snippingtool" | "screenclippinghost" => 7, // macOS Screenshot viewfinder
-        "aether-interface" => 8, // Aether Interface Pro studio macOS squircle logo
-        _ => return None,
+    let kind = if low_full.contains("microsoft.windowscalculator") {
+        4
+    } else if low_full.contains("microsoft.windowsnotepad") {
+        2
+    } else if low_full.contains("microsoft.windowsterminal") {
+        3
+    } else if low_full.contains("microsoft.screensketch") {
+        7
+    } else if low_full.contains("microsoft.windows.photos") {
+        6
+    } else {
+        match stem.as_str() {
+            "explorer" => 1, // macOS Finder style
+            "notepad" => 2,  // macOS Notes style
+            "wt" | "windowsterminal" | "cmd" | "powershell" | "pwsh" => 3, // macOS Terminal style
+            "calc" | "calculator" | "calculatorapp" => 4, // macOS Calculator style
+            "taskmgr" | "perfmon" => 5, // macOS Activity Monitor style
+            "mspaint" | "photos" | "photosapp" => 6, // Apple Photos 8-petal rainbow flower
+            "snippingtool" | "screenclippinghost" => 7, // macOS Screenshot viewfinder
+            "aether-interface" => 8, // Aether Interface Pro studio macOS squircle logo
+            _ => return None,
+        }
     };
 
     let sz: u32 = 128;
@@ -2301,6 +2326,68 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
     (sz, sz, dst)
 }
 
+/// Extracts a crisp 128×128 icon directly from Windows `IShellItemImageFactory` for any
+/// `shell:AppsFolder\<AUMID>` UWP/MSIX/Microsoft Store/NVIDIA Control Panel app and frames it in macOS 26 style!
+fn bitmap_from_shell_item_image(
+    gfx: &GfxContext,
+    d2d: &ID2D1RenderTarget,
+    parsing_path: &str,
+    tint_rgb: Option<[u8; 3]>,
+    macos_icons: bool,
+) -> Option<ID2D1Bitmap> {
+    let wpath = wide(parsing_path);
+    unsafe {
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(wpath.as_ptr()), None).ok()?;
+        let sz = SIZE { cx: 128, cy: 128 };
+        let hbmp = factory
+            .GetImage(sz, SIIGBF_BIGGERSIZEOK)
+            .or_else(|_| factory.GetImage(sz, SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY))
+            .ok()?;
+        if hbmp.is_invalid() {
+            return None;
+        }
+        let decode_with = |alpha_opt| -> Option<(u32, u32, Vec<u8>)> {
+            let wic_bmp = gfx
+                .wic
+                .CreateBitmapFromHBITMAP(hbmp, HPALETTE::default(), alpha_opt)
+                .ok()?;
+            let converter: IWICFormatConverter = gfx.wic.CreateFormatConverter().ok()?;
+            converter
+                .Initialize(
+                    &wic_bmp,
+                    &GUID_WICPixelFormat32bppPBGRA,
+                    WICBitmapDitherTypeNone,
+                    None,
+                    0.0,
+                    WICBitmapPaletteTypeCustom,
+                )
+                .ok()?;
+            let (mut w, mut h) = (0u32, 0u32);
+            converter.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let stride = w * 4;
+            let mut pixels = vec![0u8; (stride * h) as usize];
+            converter.CopyPixels(std::ptr::null(), stride, &mut pixels).ok()?;
+            Some((w, h, pixels))
+        };
+
+        let decoded = decode_with(WICBitmapUseAlpha).and_then(|(w, h, px)| {
+            let has_alpha = px.chunks_exact(4).any(|c| c[3] > 8);
+            if has_alpha {
+                Some((w, h, px))
+            } else {
+                decode_with(WICBitmapIgnoreAlpha)
+            }
+        });
+        let _ = DeleteObject(hbmp);
+        let (w, h, pixels) = decoded?;
+        finalize_icon_pixels(gfx, d2d, w, h, pixels, tint_rgb, macos_icons)
+    }
+}
+
 fn bitmap_from_hicon(
     gfx: &GfxContext,
     d2d: &ID2D1RenderTarget,
@@ -2333,75 +2420,86 @@ fn bitmap_from_hicon(
         converter
             .CopyPixels(std::ptr::null(), stride, &mut pixels)
             .ok()?;
-
-        let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
-        for y in 0..h {
-            for x in 0..w {
-                let a = pixels[((y * w + x) * 4 + 3) as usize];
-                if a > 8 {
-                    if x < min_x { min_x = x; }
-                    if y < min_y { min_y = y; }
-                    if x > max_x { max_x = x; }
-                    if y > max_y { max_y = y; }
-                }
-            }
-        }
-
-        let (mut out_w, mut out_h, mut out_pixels) = if max_x >= min_x && max_y >= min_y {
-            let bw = max_x - min_x + 1;
-            let bh = max_y - min_y + 1;
-            if (bw < (w * 86) / 100 || bh < (h * 86) / 100) && bw >= 12 && bh >= 12 {
-                let side = bw.max(bh);
-                let pad = (side / 20).max(1);
-                let dst_side = side + pad * 2;
-                let mut cropped = vec![0u8; (dst_side * dst_side * 4) as usize];
-                let off_x = (dst_side - bw) / 2;
-                let off_y = (dst_side - bh) / 2;
-                for sy in 0..bh {
-                    for sx in 0..bw {
-                        let src_i = (((min_y + sy) * w + (min_x + sx)) * 4) as usize;
-                        let dst_i = (((off_y + sy) * dst_side + (off_x + sx)) * 4) as usize;
-                        cropped[dst_i..dst_i + 4].copy_from_slice(&pixels[src_i..src_i + 4]);
-                    }
-                }
-                (dst_side, dst_side, cropped)
-            } else {
-                (w, h, pixels)
-            }
-        } else {
-            return None;
-        };
-
-        if macos_icons {
-            let (fw, fh, framed) = frame_as_macos_squircle_tile(&out_pixels, out_w, out_h);
-            out_w = fw;
-            out_h = fh;
-            out_pixels = framed;
-        }
-
-        if let Some([tr, tg, tb]) = tint_rgb {
-            for chunk in out_pixels.chunks_exact_mut(4) {
-                let a = chunk[3] as f32 / 255.0;
-                if a > 0.004 {
-                    let b = (chunk[0] as f32 / 255.0) / a;
-                    let g = (chunk[1] as f32 / 255.0) / a;
-                    let r = (chunk[2] as f32 / 255.0) / a;
-                    let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
-                    let factor = 0.25 + 0.85 * lum;
-                    let nr = ((tr as f32 / 255.0) * factor).min(1.0);
-                    let ng = ((tg as f32 / 255.0) * factor).min(1.0);
-                    let nb = ((tb as f32 / 255.0) * factor).min(1.0);
-                    chunk[2] = ((nr * a) * 255.0).round() as u8;
-                    chunk[1] = ((ng * a) * 255.0).round() as u8;
-                    chunk[0] = ((nb * a) * 255.0).round() as u8;
-                }
-            }
-        }
-
-        // Pre-bake smooth macOS squircle corners directly into the icon bitmap ONCE!
-        bake_squircle_mask(&mut out_pixels, out_w, out_h);
-        d2d_bitmap_from_pbgra(gfx, d2d, out_w, out_h, &out_pixels)
+        finalize_icon_pixels(gfx, d2d, w, h, pixels, tint_rgb, macos_icons)
     }
+}
+
+fn finalize_icon_pixels(
+    gfx: &GfxContext,
+    d2d: &ID2D1RenderTarget,
+    w: u32,
+    h: u32,
+    pixels: Vec<u8>,
+    tint_rgb: Option<[u8; 3]>,
+    macos_icons: bool,
+) -> Option<ID2D1Bitmap> {
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
+    for y in 0..h {
+        for x in 0..w {
+            let a = pixels[((y * w + x) * 4 + 3) as usize];
+            if a > 8 {
+                if x < min_x { min_x = x; }
+                if y < min_y { min_y = y; }
+                if x > max_x { max_x = x; }
+                if y > max_y { max_y = y; }
+            }
+        }
+    }
+
+    let (mut out_w, mut out_h, mut out_pixels) = if max_x >= min_x && max_y >= min_y {
+        let bw = max_x - min_x + 1;
+        let bh = max_y - min_y + 1;
+        if (bw < (w * 86) / 100 || bh < (h * 86) / 100) && bw >= 12 && bh >= 12 {
+            let side = bw.max(bh);
+            let pad = (side / 20).max(1);
+            let dst_side = side + pad * 2;
+            let mut cropped = vec![0u8; (dst_side * dst_side * 4) as usize];
+            let off_x = (dst_side - bw) / 2;
+            let off_y = (dst_side - bh) / 2;
+            for sy in 0..bh {
+                for sx in 0..bw {
+                    let src_i = (((min_y + sy) * w + (min_x + sx)) * 4) as usize;
+                    let dst_i = (((off_y + sy) * dst_side + (off_x + sx)) * 4) as usize;
+                    cropped[dst_i..dst_i + 4].copy_from_slice(&pixels[src_i..src_i + 4]);
+                }
+            }
+            (dst_side, dst_side, cropped)
+        } else {
+            (w, h, pixels)
+        }
+    } else {
+        return None;
+    };
+
+    if macos_icons {
+        let (fw, fh, framed) = frame_as_macos_squircle_tile(&out_pixels, out_w, out_h);
+        out_w = fw;
+        out_h = fh;
+        out_pixels = framed;
+    }
+
+    if let Some([tr, tg, tb]) = tint_rgb {
+        for chunk in out_pixels.chunks_exact_mut(4) {
+            let a = chunk[3] as f32 / 255.0;
+            if a > 0.004 {
+                let b = (chunk[0] as f32 / 255.0) / a;
+                let g = (chunk[1] as f32 / 255.0) / a;
+                let r = (chunk[2] as f32 / 255.0) / a;
+                let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                let factor = 0.25 + 0.85 * lum;
+                let nr = ((tr as f32 / 255.0) * factor).min(1.0);
+                let ng = ((tg as f32 / 255.0) * factor).min(1.0);
+                let nb = ((tb as f32 / 255.0) * factor).min(1.0);
+                chunk[2] = ((nr * a) * 255.0).round() as u8;
+                chunk[1] = ((ng * a) * 255.0).round() as u8;
+                chunk[0] = ((nb * a) * 255.0).round() as u8;
+            }
+        }
+    }
+
+    // Pre-bake smooth macOS squircle corners directly into the icon bitmap ONCE!
+    bake_squircle_mask(&mut out_pixels, out_w, out_h);
+    d2d_bitmap_from_pbgra(gfx, d2d, out_w, out_h, &out_pixels)
 }
 
 pub fn draw_fallback_app_icon(

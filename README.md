@@ -1,6 +1,15 @@
-# 🚀 Aether Interface Pro — v2.1.0 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
+# 🚀 Aether Interface Pro — v2.1.1 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
 
-Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–18 MB` de RAM en reposo, `0.00%` CPU idle, **146+ tests unitarios**, 0 warnings).
+Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–18 MB` de RAM en reposo, `0.00%` CPU idle, **149+ tests unitarios**, 0 warnings).
+
+## ✨ Novedades v2.1.1 (*Hotfix · Wallpaper Engine + Catálogo Completo de Apps*)
+- **🎞️ Compatibilidad 100% con Wallpaper Engine y fondos animados (Windows 10 y Windows 11 24H2 / 25H2 / 26H2):**
+  - Los iconos nativos de Windows ahora se ocultan limpiamente mediante región vacía (`SetWindowRgn`) manteniendo `SysListView32` visible (`WS_VISIBLE`), evitando que Windows 11 Raised Desktop desmonte el `WorkerW` de Wallpaper Engine o congele los fondos animados.
+  - Anclaje dinámico de Z-order (`desktop_anchor_insert_after`) que coloca Widgets e Iconos macOS siempre por encima de `Progman` y del `WorkerW` de Wallpaper Engine/Lively y por debajo de todas tus apps.
+  - Exclusión inteligente de superficies de fondos animados en el detector de pantalla completa, auto-ocultado del Dock, Barra de Menú, Alt+Tab y Mission Control, además de clic derecho y selección por arrastre funcionando directamente sobre fondos animados.
+- **📱 Launchpad (`Win`), Spotlight y Siri con TODAS tus apps (UWP / MSIX / Microsoft Store / Drivers):**
+  - Indexación nativa por Shell COM (`FOLDERID_AppsFolder`) en ~10 ms que incluye **Microsoft Store**, **NVIDIA Control Panel**, **NVIDIA App**, **Xbox**, **WhatsApp**, **Paint**, **Fotos**, **Reloj**, **Calculadora**, **Configuración** y todas las apps Win32 y de la Tienda.
+  - Extracción de iconos HD (`IShellItemImageFactory` 128×128) enmarcados automáticamente en squircle *Liquid Glass* macOS 26, lanzamiento nativo vía `shell:AppsFolder` y posibilidad de anclar apps de la Store al Fluid Dock.
 
 ## ✨ Novedades v2.1.0 (*Mega Update · iOS 26 / macOS 26 Tahoe*)
 - **🎛️ Centro de Control 3.5 (`Ctrl + Alt + N`):** diseño simétrico *Liquid Glass* con brillo real por hardware (`dxva2.dll` DDC/CI + WMI), **Luz Nocturna (Night Shift)** por rampa gamma real, volumen WASAPI, **botón rápido de silencio de micrófono** (`V` micro, `C` cuentagotas), selector de salidas/entradas de audio en vivo, reproductor compacto y telemetría CPU/RAM clicable al Administrador de tareas (`0,00 MB` RAM al cerrarse).
@@ -12,9 +21,9 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 - **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
 ## 📦 Instalación y actualización rápida
-1. Descarga **`AetherInterface-2.1.0-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.0.0 conservando tus ajustes).
-3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.0` automáticamente con verificación SHA-256.
+1. Descarga **`AetherInterface-2.1.1-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.0 conservando tus ajustes).
+3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.1` automáticamente con verificación SHA-256.
 
 ## ⌨️ Atajos globales
 | Atajo | Acción |
@@ -34,5 +43,5 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 | `Ctrl + Alt + V` / `C` | Historial de portapapeles fijado / Cuentagotas 2.0 (`Tab` alterna HEX/RGB/HSL/CSS) |
 
 ## 🛠️ Compilar desde código fuente
-- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.0-x64.msi`, `.sha256` y `dist\version.json`).
+- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.1-x64.msi`, `.sha256` y `dist\version.json`).
 - **Restauración de emergencia:** ejecuta `Restaurar_Windows.bat` o `aether-interface.exe --restore`.

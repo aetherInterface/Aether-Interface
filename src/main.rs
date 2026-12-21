@@ -99,13 +99,13 @@ use crate::settings::{SettingsTab, SettingsWindow};
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
     collect_open_windows, copy_text_to_clipboard, empty_recycle_bin,
-    enforce_taskbar_hidden_if_enabled, focus_window_hwnd, foreground_top_bar_info,
-    get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
-    is_foreground_true_fullscreen, launch_path, launch_snipping_tool, lock_workstation,
-    open_recycle_bin, query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
-    set_desktop_icons_visible,
-    set_keep_awake, set_start_with_windows, set_windows_power_plan, should_dock_auto_hide,
-    snap_foreground_window, snap_window_hwnd, unclip_cursor_if_stuck,
+    enforce_desktop_icons_hidden_if_enabled, enforce_taskbar_hidden_if_enabled, focus_window_hwnd,
+    foreground_top_bar_info, get_cursor_monitor_rect, get_primary_monitor_rect,
+    hide_windows_taskbar, idle_time_secs, is_foreground_true_fullscreen, launch_path,
+    launch_snipping_tool, lock_workstation, open_recycle_bin, query_active_power_plan,
+    restore_all_windows_ui, restore_windows_taskbar, set_desktop_icons_visible, set_keep_awake,
+    set_start_with_windows, set_windows_power_plan, should_dock_auto_hide, snap_foreground_window,
+    snap_window_hwnd, unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
@@ -1513,6 +1513,9 @@ fn tick_frame(app: &mut AppState) -> bool {
         // Never touch Explorer taskbar or refresh Dock while a DX11/Vulkan game is true fullscreen!
         if !app.is_true_fullscreen {
             enforce_taskbar_hidden_if_enabled(app.cfg.hide_taskbar);
+            enforce_desktop_icons_hidden_if_enabled(
+                app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons,
+            );
             app.dock.refresh_apps(&app.gfx, &app.cfg);
         }
         app.spotlight.poll_clipboard_history();

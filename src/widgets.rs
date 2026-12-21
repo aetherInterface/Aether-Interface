@@ -3880,7 +3880,7 @@ unsafe extern "system" fn widget_wnd_proc(
     if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
         let wp = &mut *(lparam.0 as *mut WINDOWPOS);
         if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
-            wp.hwndInsertAfter = HWND_BOTTOM;
+            wp.hwndInsertAfter = crate::shell::desktop_anchor_insert_after(hwnd);
         }
         return LRESULT(0);
     }

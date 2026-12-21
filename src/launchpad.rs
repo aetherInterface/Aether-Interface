@@ -83,6 +83,7 @@ pub struct LaunchpadWindow {
     last_anim: Instant,
 
     all_apps: Vec<IndexedApp>,
+    last_indexed_at: Option<Instant>,
     filtered: Vec<usize>,
     cat: LaunchpadCat,
     query: String,
@@ -143,6 +144,7 @@ impl LaunchpadWindow {
                 fade_alpha: 1.0,
                 last_anim: Instant::now(),
                 all_apps: Vec::new(),
+                last_indexed_at: None,
                 filtered: Vec::new(),
                 cat: LaunchpadCat::All,
                 query: String::new(),
@@ -177,6 +179,7 @@ impl LaunchpadWindow {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         self.all_apps = apps;
+        self.last_indexed_at = Some(Instant::now());
     }
 
     pub fn toggle(&mut self, cfg: &AppConfig) {
@@ -188,7 +191,11 @@ impl LaunchpadWindow {
     }
 
     pub fn open(&mut self, cfg: &AppConfig) {
-        if self.all_apps.is_empty() {
+        let stale = self
+            .last_indexed_at
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+            .unwrap_or(true);
+        if self.all_apps.is_empty() || stale {
             self.load_sorted_apps();
         }
         self.query.clear();
@@ -286,18 +293,21 @@ impl LaunchpadWindow {
                 LaunchpadCat::All | LaunchpadCat::Favorites | LaunchpadCat::Recent => true,
                 LaunchpadCat::Games => {
                     nl.contains("game")
+                        || nl.contains("juego")
                         || nl.contains("steam")
                         || nl.contains("epic")
                         || nl.contains("rocket")
                         || nl.contains("valorant")
                         || nl.contains("roblox")
                         || nl.contains("xbox")
+                        || nl.contains("solitaire")
                         || nl.contains("riot")
                         || nl.contains("fortnite")
                         || nl.contains("minecraft")
                         || pl.contains("steam")
                         || pl.contains("epic games")
                         || pl.contains("riot")
+                        || pl.contains("gamingapp")
                 }
                 LaunchpadCat::Tools => {
                     nl.contains("config")
@@ -308,6 +318,12 @@ impl LaunchpadWindow {
                         || nl.contains("calc")
                         || nl.contains("notas")
                         || nl.contains("paint")
+                        || nl.contains("fotos")
+                        || nl.contains("photos")
+                        || nl.contains("reloj")
+                        || nl.contains("clock")
+                        || nl.contains("store")
+                        || nl.contains("panel")
                         || nl.contains("explorador")
                         || nl.contains("recortes")
                         || nl.contains("aether")
@@ -848,7 +864,9 @@ impl LaunchpadWindow {
                     if let Some(app) = self.all_apps.get(idx).cloned() {
                         let lang = cfg.language;
                         let is_fav = cfg.launchpad_favorites.iter().any(|f| f.eq_ignore_ascii_case(&app.name));
-                        let items = vec![
+                        let is_virtual = app.launch_path.to_lowercase().starts_with("shell:")
+                            || app.launch_path.to_lowercase().starts_with("ms-");
+                        let mut items = vec![
                             GlassMenuItem::item(1, format!("{} {}", tr(lang, "Abrir", "Open"), app.name)),
                             GlassMenuItem::item(
                                 4,
@@ -859,9 +877,14 @@ impl LaunchpadWindow {
                                 },
                             ),
                             GlassMenuItem::item(2, tr(lang, "Anclar al Fluid Dock", "Pin to Fluid Dock")),
-                            GlassMenuItem::separator(),
-                            GlassMenuItem::item(3, tr(lang, "Abrir ubicación del archivo", "Open file location")),
                         ];
+                        if !is_virtual {
+                            items.push(GlassMenuItem::separator());
+                            items.push(GlassMenuItem::item(
+                                3,
+                                tr(lang, "Abrir ubicación del archivo", "Open file location"),
+                            ));
+                        }
                         if let Some(cmd) = show_glass_context_menu(
                             gfx,
                             cursor_screen_point(),
@@ -990,12 +1013,20 @@ fn app_launchpad_priority(app: &IndexedApp) -> u8 {
         || n.contains("roblox")
         || n.contains("whatsapp")
         || n.contains("nvidia")
+        || n.contains("microsoft store")
+        || n.contains("xbox")
         || n.contains("antigravity")
         || n.contains("finder")
+        || n.contains("explorador")
         || n.contains("calculadora")
         || n.contains("bloc de notas")
+        || n.contains("paint")
+        || n.contains("reloj")
+        || n.contains("fotos")
+        || n.contains("outlook")
         || n.contains("terminal")
         || n.contains("configuraci")
+        || n.contains("recortes")
         || n.contains("obs")
         || n.contains("vlc")
         || n.contains("visual studio")

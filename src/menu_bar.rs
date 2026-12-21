@@ -66,6 +66,7 @@ pub struct MenuBarWindow {
 
     pub visible: bool,
     hidden_for_fs: bool,
+    slid_hidden: bool,
     hide_progress: f32, // 0.0 = shown, 1.0 = tucked above top screen edge
     reveal_until: Option<Instant>,
     last_frame: Instant,
@@ -154,6 +155,7 @@ impl MenuBarWindow {
                 h_px: 0,
                 visible: cfg.show_menu_bar,
                 hidden_for_fs: false,
+                slid_hidden: false,
                 hide_progress: 0.0,
                 reveal_until: None,
                 last_frame: Instant::now(),
@@ -316,6 +318,22 @@ impl MenuBarWindow {
         let ct = self.hide_progress > 0.65;
         set_click_through(self.left_hwnd, ct);
         set_click_through(self.right_hwnd, ct);
+
+        let want_slid_hide = self.hide_progress >= 0.99;
+        if want_slid_hide != self.slid_hidden {
+            self.slid_hidden = want_slid_hide;
+            let cmd = if self.slid_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
+            unsafe {
+                let _ = ShowWindow(self.left_hwnd, cmd);
+                let _ = ShowWindow(self.right_hwnd, cmd);
+            }
+            if !self.slid_hidden {
+                self.mark_dirty();
+            }
+        }
+        if self.slid_hidden {
+            return;
+        }
 
         if !in_left && self.left_mouse.is_some() {
             self.left_mouse = None;

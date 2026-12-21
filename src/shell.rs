@@ -4,16 +4,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgnBox,
+    MonitorFromPoint, MonitorFromWindow, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN,
+    RDW_INVALIDATE, RDW_UPDATENOW, RGN_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
-use windows::Win32::System::Com::{CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
     SetClipboardData,
@@ -35,21 +39,23 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
-    IShellLinkW, SHEmptyRecycleBinW, SHFileOperationW, SHQueryRecycleBinW,
+    BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW,
+    SHEmptyRecycleBinW, SHFileOperationW, SHGetKnownFolderItem, SHQueryRecycleBinW,
     SHQueryUserNotificationState, ShellExecuteW, ShellLink, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_SILENT, FO_DELETE, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW, SHQUERYRBINFO,
-    SLGP_RAWPATH,
+    FOF_SILENT, FO_DELETE, KF_FLAG_DEFAULT, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    SHFILEOPSTRUCTW, SHQUERYRBINFO, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, ClipCursor, EnumWindows, FindWindowExW, FindWindowW, GetClassNameW,
-    GetClipCursor, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowLongW,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_BOTTOM, HWND_TOP,
-    SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    BringWindowToTop, ClipCursor, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW,
+    GetAncestor, GetClassNameW, GetClipCursor, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER,
+    HWND_BOTTOM, HWND_TOP, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_THICKFRAME,
 };
 
 use crate::config::{AppConfig, RecoveryState};
@@ -198,14 +204,195 @@ pub fn set_click_through(hwnd: HWND, click_through: bool) {
     }
 }
 
-/// Keeps a desktop widget pinned at the very bottom of the normal Z-order band (`HWND_BOTTOM`),
-/// which on Windows 10/11 sits immediately ABOVE `Progman` (the `ZBID_DESKTOP` band) and strictly
-/// BEHIND every application window, avoiding UIPI `ERROR_ACCESS_DENIED` on elevated system windows.
+/// Returns true if an executable filename belongs to a live wallpaper engine (Wallpaper Engine, Lively, Sucrose, etc.).
+pub fn is_live_wallpaper_process_name(exe_name_lower: &str) -> bool {
+    matches!(
+        exe_name_lower,
+        "wallpaper32.exe"
+            | "wallpaper64.exe"
+            | "webwallpaper32.exe"
+            | "webwallpaper64.exe"
+            | "lively.exe"
+    ) || exe_name_lower.starts_with("lively.player.")
+        || exe_name_lower.starts_with("sucrose.player.")
+}
+
+/// Returns true if `hwnd` is a Windows desktop surface or an animated live-wallpaper canvas
+/// (Wallpaper Engine, Lively Wallpaper, `Progman`, `WorkerW`, `WPEDesktop*`, etc.),
+/// while returning false for normal user settings dialogs (e.g., Wallpaper Engine browser UI with `WS_CAPTION`).
+pub fn is_live_wallpaper_window(hwnd: HWND, pid: u32) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    unsafe {
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "WPWorkerW" | "SHELLDLL_DefView" | "SysListView32"
+        ) || cls.starts_with("WPEDesktop")
+        {
+            return true;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if !root.0.is_null() && root != hwnd {
+            let rlen = GetClassNameW(root, &mut cls_buf) as usize;
+            let rcls = String::from_utf16_lossy(&cls_buf[..rlen]);
+            if matches!(rcls.as_str(), "Progman" | "WorkerW" | "WPWorkerW")
+                || rcls.starts_with("WPEDesktop")
+            {
+                return true;
+            }
+        }
+        let p = if pid != 0 {
+            pid
+        } else {
+            let mut tp = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut tp));
+            tp
+        };
+        if p != 0 {
+            if let Some(exe) = get_process_exe_path(p) {
+                let fname = Path::new(&exe)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if is_live_wallpaper_process_name(&fname) {
+                    // Only treat borderless wallpaper canvases (not normal titled settings windows) as wallpaper surfaces.
+                    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                    if (style & WS_CAPTION.0) == 0 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+/// Detects whether a top-level visible `WorkerW` window hosting Wallpaper Engine / Lively / `SHELLDLL_DefView`
+/// sits in the normal Z-order band (Windows 10 & Windows 11 21H2–23H2 legacy WorkerW mode).
+/// On Windows 11 24H2/25H2/26H2 Raised Desktop, Wallpaper Engine's `WorkerW` is a child of `Progman`
+/// (`ZBID_DESKTOP`), so this fast-returns `None` and `HWND_BOTTOM` keeps everything strictly above it!
+fn find_toplevel_wallpaper_workerw() -> Option<HWND> {
+    struct WwCtx {
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn child_is_live_wp(child: HWND, lparam: LPARAM) -> BOOL {
+        let matched = &mut *(lparam.0 as *mut bool);
+        let mut cls_buf = [0u16; 64];
+        let n = GetClassNameW(child, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..n]);
+        if cls == "SHELLDLL_DefView"
+            || cls.starts_with("WPEDesktop")
+            || cls == "SDL_app"
+            || cls == "CefBrowserWindow"
+            || cls == "Chrome_WidgetWin_0"
+        {
+            *matched = true;
+            return BOOL(0);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(child, Some(&mut pid));
+        if pid != 0 {
+            if let Some(exe) = get_process_exe_path(pid) {
+                let fname = Path::new(&exe)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if is_live_wallpaper_process_name(&fname) {
+                    *matched = true;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    unsafe extern "system" fn enum_top_ww(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut WwCtx);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 32];
+        let n = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..n]);
+        if cls != "WorkerW" && cls != "WPWorkerW" {
+            return BOOL(1);
+        }
+        let mut has_wp_child = false;
+        let _ = EnumChildWindows(
+            hwnd,
+            Some(child_is_live_wp),
+            LPARAM(&mut has_wp_child as *mut bool as isize),
+        );
+        if has_wp_child {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = WwCtx { found: None };
+    unsafe {
+        let _ = EnumWindows(Some(enum_top_ww), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+/// Computes the exact `hwndInsertAfter` anchor keeping Aether desktop widgets & macOS icons
+/// strictly ABOVE both `Progman` AND any Wallpaper Engine `WorkerW` canvas, and strictly BEHIND every normal app!
+pub fn desktop_anchor_insert_after(self_hwnd: HWND) -> HWND {
+    if let Some(worker_w) = find_toplevel_wallpaper_workerw() {
+        unsafe {
+            let mut cur = worker_w;
+            for _ in 0..64 {
+                let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                    break;
+                };
+                if prev.0.is_null() {
+                    break;
+                }
+                cur = prev;
+                if prev == self_hwnd {
+                    continue;
+                }
+                let mut cls_buf = [0u16; 64];
+                let n = GetClassNameW(prev, &mut cls_buf) as usize;
+                let cls = String::from_utf16_lossy(&cls_buf[..n]);
+                if matches!(
+                    cls.as_str(),
+                    "Progman"
+                        | "WorkerW"
+                        | "WPWorkerW"
+                        | "AetherDesktopWidgetWnd"
+                        | "AetherDesktopIconWnd"
+                        | "AetherDesktopMarqueeWnd"
+                ) {
+                    continue;
+                }
+                if !IsWindowVisible(prev).as_bool() {
+                    continue;
+                }
+                // Insert immediately behind this lowest normal window -> strictly ABOVE Wallpaper Engine WorkerW!
+                return prev;
+            }
+            // No normal windows above WorkerW -> place at top of non-topmost band (above WorkerW, below Dock/Island!)
+            return HWND_TOP;
+        }
+    }
+    HWND_BOTTOM
+}
+
+/// Keeps a desktop widget/icon pinned strictly ABOVE `Progman` & Wallpaper Engine (`WorkerW`)
+/// and strictly BEHIND every normal application window!
 pub fn anchor_widget_above_desktop(hwnd: HWND) {
+    let insert_after = desktop_anchor_insert_after(hwnd);
     unsafe {
         let _ = SetWindowPos(
             hwnd,
-            HWND_BOTTOM,
+            insert_after,
             0,
             0,
             0,
@@ -395,11 +582,41 @@ fn find_desktop_listview() -> Option<HWND> {
     None
 }
 
+/// Hides or restores native Windows desktop icons WITHOUT ever calling `ShowWindow(SysListView32, SW_HIDE)`.
+/// On Windows 11 24H2 / 25H2 / 26H2 (Raised Desktop), `SW_HIDE` on `SysListView32` causes DWM to tear down
+/// `Progman`'s child `WorkerW`, breaking Wallpaper Engine & Lively animated wallpapers!
+/// Using an empty `SetWindowRgn(0,0,0,0)` keeps `IsWindowVisible(SysListView32) == TRUE` so Wallpaper Engine
+/// renders at full FPS while native Windows desktop icons draw 0 pixels and intercept 0 clicks!
+fn apply_listview_icon_visibility(lv: HWND, visible: bool) {
+    unsafe {
+        if visible {
+            let _ = SetWindowRgn(lv, HRGN::default(), true);
+            let _ = ShowWindow(lv, SW_SHOW);
+            let _ = RedrawWindow(
+                lv,
+                None,
+                None,
+                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        } else {
+            // Heal any legacy SW_HIDE state FIRST so Win11 24H2+ Raised Desktop WorkerW stays alive!
+            if !IsWindowVisible(lv).as_bool() {
+                let _ = ShowWindow(lv, SW_SHOW);
+            }
+            let empty_rgn = CreateRectRgn(0, 0, 0, 0);
+            if !empty_rgn.is_invalid() {
+                // On success Windows takes ownership of `empty_rgn`; only delete if SetWindowRgn failed.
+                if SetWindowRgn(lv, empty_rgn, true) == 0 {
+                    let _ = DeleteObject(empty_rgn);
+                }
+            }
+        }
+    }
+}
+
 pub fn set_desktop_icons_visible(visible: bool) {
     if let Some(lv) = find_desktop_listview() {
-        unsafe {
-            let _ = ShowWindow(lv, if visible { SW_SHOW } else { SW_HIDE });
-        }
+        apply_listview_icon_visibility(lv, visible);
     }
     DESKTOP_ICONS_HIDDEN.store(!visible, Ordering::SeqCst);
     let orig = ORIGINAL_WORK_AREA
@@ -410,6 +627,29 @@ pub fn set_desktop_icons_visible(visible: bool) {
         RecoveryState::clear();
     } else {
         save_recovery_snapshot(TASKBAR_HIDDEN.load(Ordering::SeqCst), !visible, orig);
+    }
+}
+
+/// Lightweight 900ms guard: re-applies the empty region clip ONLY if `explorer.exe` reset it
+/// (e.g. after display change or Explorer restart), while keeping `SysListView32` `WS_VISIBLE` for Wallpaper Engine!
+pub fn enforce_desktop_icons_hidden_if_enabled(hide_native: bool) {
+    if !hide_native {
+        return;
+    }
+    if let Some(lv) = find_desktop_listview() {
+        unsafe {
+            let vis = IsWindowVisible(lv).as_bool();
+            let mut rgn_rc = RECT::default();
+            let rgn_kind = GetWindowRgnBox(lv, &mut rgn_rc);
+            let already_empty = rgn_kind != RGN_ERROR
+                && rgn_rc.left == 0
+                && rgn_rc.top == 0
+                && rgn_rc.right == 0
+                && rgn_rc.bottom == 0;
+            if !vis || !already_empty {
+                apply_listview_icon_visibility(lv, false);
+            }
+        }
     }
 }
 
@@ -494,7 +734,8 @@ pub fn is_foreground_true_fullscreen(own_pid: u32) -> bool {
         if matches!(
             cls.as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
-        ) {
+        ) || is_live_wallpaper_window(fg, pid)
+        {
             return false;
         }
 
@@ -559,7 +800,7 @@ pub fn should_dock_auto_hide(
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == ctx.own_pid {
+        if pid == 0 || pid == ctx.own_pid || is_live_wallpaper_window(hwnd, pid) {
             return BOOL(1);
         }
 
@@ -588,7 +829,8 @@ pub fn should_dock_auto_hide(
                 | "NotifyIconOverflowWindow"
                 | "ForegroundStaging"
                 | "ApplicationManager_DesktopShellWindow"
-        ) {
+        ) || is_live_wallpaper_window(hwnd, pid)
+        {
             return BOOL(1);
         }
 
@@ -654,7 +896,8 @@ pub fn foreground_top_bar_info(own_pid: u32) -> (String, bool) {
         if matches!(
             cls.as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
-        ) {
+        ) || is_live_wallpaper_window(fg, pid)
+        {
             return ("Finder".to_string(), false);
         }
 
@@ -956,7 +1199,7 @@ pub fn collect_dock_apps(cfg: &AppConfig) -> Vec<AppEntry> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == ctx.own_pid {
+        if pid == 0 || pid == ctx.own_pid || is_live_wallpaper_window(hwnd, pid) {
             return BOOL(1);
         }
         let title = String::from_utf16_lossy(&title_buf[..tlen]);
@@ -993,7 +1236,9 @@ pub fn collect_dock_apps(cfg: &AppConfig) -> Vec<AppEntry> {
             .map(|s| s.to_string_lossy().to_lowercase())
             .unwrap_or_default();
 
-        if ignored_exes.contains(&file_name_lower.as_str()) {
+        if ignored_exes.contains(&file_name_lower.as_str())
+            || is_live_wallpaper_window(hwnd, pid)
+        {
             continue;
         }
         if file_name_lower == "explorer.exe" && title == "Program Manager" {
@@ -1076,6 +1321,22 @@ pub fn activate_or_launch_app(entry: &AppEntry) -> bool {
 
 pub fn launch_path(target_path: &str, args: &str) {
     let op = wide("open");
+    // Native UWP / MSIX / Microsoft Store / AppsFolder entries launch reliably via `explorer.exe shell:AppsFolder\<AUMID>`
+    if target_path.to_lowercase().starts_with("shell:appsfolder\\") {
+        let explorer = wide("explorer.exe");
+        let params = wide(target_path);
+        unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR(op.as_ptr()),
+                PCWSTR(explorer.as_ptr()),
+                PCWSTR(params.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        return;
+    }
     let file = wide(target_path);
     let params = wide(args);
     unsafe {
@@ -1130,6 +1391,36 @@ pub struct IndexedApp {
     pub args: String,
 }
 
+fn is_ignored_app_name(low: &str) -> bool {
+    low.is_empty()
+        || low.contains("uninstall")
+        || low.contains("desinstalar")
+        || low.contains("readme")
+        || low.contains("léeme")
+        || low.contains("leeme")
+        || low.contains("help")
+        || low.contains("documentation")
+        || low.contains("documentación")
+        || low.contains("release notes")
+        || low.contains("website")
+}
+
+/// Normalizes an app name for smart cross-source deduplication (`.lnk` vs `shell:AppsFolder`).
+fn app_dedup_key(name: &str) -> String {
+    name.trim()
+        .to_lowercase()
+        .replace('á', "a")
+        .replace('é', "e")
+        .replace('í', "i")
+        .replace('ó', "o")
+        .replace('ú', "u")
+        .replace('ñ', "n")
+        .replace('®', "")
+        .replace('™', "")
+        .trim()
+        .to_string()
+}
+
 fn scan_lnk_dir(dir: &Path, depth: u32, seen: &mut HashSet<String>, out: &mut Vec<IndexedApp>) {
     if depth > 3 || !dir.exists() {
         return;
@@ -1150,15 +1441,8 @@ fn scan_lnk_dir(dir: &Path, depth: u32, seen: &mut HashSet<String>, out: &mut Ve
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
-            let low = name.to_lowercase();
-            if low.is_empty()
-                || low.contains("uninstall")
-                || low.contains("desinstalar")
-                || low.contains("readme")
-                || low.contains("help")
-                || low.contains("documentation")
-                || seen.contains(&low)
-            {
+            let low = app_dedup_key(&name);
+            if is_ignored_app_name(&low) || seen.contains(&low) {
                 continue;
             }
             let (target, args) = resolve_lnk(&path)
@@ -1180,31 +1464,81 @@ fn scan_lnk_dir(dir: &Path, depth: u32, seen: &mut HashSet<String>, out: &mut Ve
     }
 }
 
-/// Indexes installed Windows Start Menu & Desktop applications cleanly in ~15ms for Spotlight.
+/// Natively enumerates Windows `FOLDERID_AppsFolder` (`shell:AppsFolder`) via Shell COM in ~8ms,
+/// capturing ALL UWP / MSIX / Microsoft Store / Driver / System apps (Microsoft Store, NVIDIA Control Panel,
+/// NVIDIA App, Xbox, WhatsApp, Paint, Reloj, Fotos, Calculadora, Configuración, etc.)!
+fn scan_apps_folder(seen: &mut HashSet<String>, out: &mut Vec<IndexedApp>) {
+    unsafe {
+        let Ok(folder) =
+            SHGetKnownFolderItem::<_, IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, HANDLE::default())
+        else {
+            return;
+        };
+        let Ok(enumerator) = folder.BindToHandler::<_, IEnumShellItems>(None, &BHID_EnumItems) else {
+            return;
+        };
+        loop {
+            let mut batch: [Option<IShellItem>; 16] = Default::default();
+            let mut fetched = 0u32;
+            let hr = enumerator.Next(&mut batch, Some(&mut fetched));
+            if fetched == 0 {
+                break;
+            }
+            for item in batch.into_iter().take(fetched as usize).flatten() {
+                let name = match item.GetDisplayName(SIGDN_NORMALDISPLAY) {
+                    Ok(pw) if !pw.is_null() => {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0 as *const _));
+                        s
+                    }
+                    _ => continue,
+                };
+                let parsing = match item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) {
+                    Ok(pw) if !pw.is_null() => {
+                        let s = pw.to_string().unwrap_or_default();
+                        CoTaskMemFree(Some(pw.0 as *const _));
+                        s
+                    }
+                    _ => continue,
+                };
+                let name = name.trim().to_string();
+                let parsing = parsing.trim().to_string();
+                if name.is_empty() || parsing.is_empty() {
+                    continue;
+                }
+                let low = app_dedup_key(&name);
+                if is_ignored_app_name(&low) || seen.contains(&low) {
+                    continue;
+                }
+                seen.insert(low.clone());
+                let shell_uri = format!("shell:AppsFolder\\{}", parsing);
+                let subtitle = if parsing.contains('!') {
+                    "App Store".to_string()
+                } else {
+                    "App".to_string()
+                };
+                out.push(IndexedApp {
+                    name,
+                    subtitle,
+                    launch_path: shell_uri.clone(),
+                    icon_path: shell_uri,
+                    args: String::new(),
+                });
+            }
+            if hr.is_err() || fetched < 16 {
+                break;
+            }
+        }
+    }
+}
+
+/// Indexes ALL installed Windows apps: Start Menu `.lnk`, Desktop shortcuts, AND native `FOLDERID_AppsFolder`
+/// (Microsoft Store, NVIDIA Control Panel, Xbox, WhatsApp, Paint, Fotos, Reloj, Calculadora, etc.) in ~15ms!
 pub fn index_installed_apps() -> Vec<IndexedApp> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
 
-    let builtins = [
-        ("Finder / Explorador", "Archivos", r"C:\Windows\explorer.exe", ""),
-        ("Terminal", "Consola", r"C:\Windows\System32\cmd.exe", ""),
-        ("Bloc de notas / Notas", "Texto", r"C:\Windows\System32\notepad.exe", ""),
-        ("Calculadora", "Utilidad", r"C:\Windows\System32\calc.exe", ""),
-        ("Administrador de tareas", "Sistema", r"C:\Windows\System32\Taskmgr.exe", ""),
-        ("Configuración de Windows", "Sistema", "ms-settings:", ""),
-        ("Papelera de reciclaje", "Sistema", "shell:RecycleBinFolder", ""),
-    ];
-    for (name, sub, path, args) in builtins {
-        seen.insert(name.to_lowercase());
-        out.push(IndexedApp {
-            name: name.to_string(),
-            subtitle: sub.to_string(),
-            launch_path: path.to_string(),
-            icon_path: path.to_string(),
-            args: args.to_string(),
-        });
-    }
-
+    // 1. Scan classic Start Menu & Desktop `.lnk` shortcuts FIRST so Win32 apps retain direct `.exe` paths.
     if let Ok(appdata) = std::env::var("APPDATA") {
         scan_lnk_dir(
             &Path::new(&appdata).join(r"Microsoft\Windows\Start Menu\Programs"),
@@ -1224,6 +1558,35 @@ pub fn index_installed_apps() -> Vec<IndexedApp> {
     if let Ok(profile) = std::env::var("USERPROFILE") {
         scan_lnk_dir(&Path::new(&profile).join("Desktop"), 2, &mut seen, &mut out);
     }
+
+    // 2. Scan Windows `FOLDERID_AppsFolder` (`shell:AppsFolder`) to capture ALL UWP / MSIX / Store / Driver apps!
+    scan_apps_folder(&mut seen, &mut out);
+
+    // 3. Ensure core macOS-friendly Windows utilities are always available (without duplicating AppsFolder entries).
+    let builtins = [
+        ("Finder / Explorador", "Archivos", r"C:\Windows\explorer.exe", "", &["explorador de archivos", "file explorer"][..]),
+        ("Terminal", "Consola", r"C:\Windows\System32\cmd.exe", "", &["terminal", "windows terminal"][..]),
+        ("Bloc de notas", "Texto", r"C:\Windows\System32\notepad.exe", "", &["bloc de notas", "notepad"][..]),
+        ("Calculadora", "Utilidad", r"C:\Windows\System32\calc.exe", "", &["calculadora", "calculator"][..]),
+        ("Administrador de tareas", "Sistema", r"C:\Windows\System32\Taskmgr.exe", "", &["administrador de tareas", "task manager"][..]),
+        ("Configuración", "Sistema", "ms-settings:", "", &["configuracion", "settings"][..]),
+        ("Papelera de reciclaje", "Sistema", "shell:RecycleBinFolder", "", &["papelera de reciclaje", "recycle bin"][..]),
+    ];
+    for (name, sub, path, args, aliases) in builtins {
+        let key = app_dedup_key(name);
+        let already = seen.contains(&key) || aliases.iter().any(|a| seen.contains(*a));
+        if !already {
+            seen.insert(key);
+            out.push(IndexedApp {
+                name: name.to_string(),
+                subtitle: sub.to_string(),
+                launch_path: path.to_string(),
+                icon_path: path.to_string(),
+                args: args.to_string(),
+            });
+        }
+    }
+
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     out
 }
@@ -1481,7 +1844,7 @@ pub fn collect_open_windows(own_pid: u32) -> Vec<OpenWindowInfo> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == ctx.own_pid {
+        if pid == 0 || pid == ctx.own_pid || is_live_wallpaper_window(hwnd, pid) {
             return BOOL(1);
         }
         let Some(exe_path) = get_process_exe_path(pid) else {
@@ -1777,7 +2140,7 @@ pub fn is_snappable_window(hwnd: HWND, own_pid: u32) -> bool {
                 | "Windows.UI.Core.CoreWindow"
                 | "Xaml_WindowedPopupClass"
                 | "NotifyIconOverflowWindow"
-        )
+        ) && !is_live_wallpaper_window(hwnd, pid)
     }
 }
 
@@ -2015,5 +2378,59 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn live_wallpaper_process_names_detect_wallpaper_engine_and_lively() {
+        assert!(is_live_wallpaper_process_name("wallpaper32.exe"));
+        assert!(is_live_wallpaper_process_name("wallpaper64.exe"));
+        assert!(is_live_wallpaper_process_name("webwallpaper32.exe"));
+        assert!(is_live_wallpaper_process_name("lively.exe"));
+        assert!(is_live_wallpaper_process_name("lively.player.mpv.exe"));
+        assert!(is_live_wallpaper_process_name("sucrose.player.webview.exe"));
+        // Normal user apps & Wallpaper Engine settings UI must NOT be misclassified
+        assert!(!is_live_wallpaper_process_name("ui32.exe"));
+        assert!(!is_live_wallpaper_process_name("chrome.exe"));
+        assert!(!is_live_wallpaper_process_name("explorer.exe"));
+    }
+
+    #[test]
+    fn app_dedup_key_and_ignore_filter_handle_spanish_and_trademarks() {
+        assert_eq!(app_dedup_key("  Configuración  "), "configuracion");
+        assert_eq!(app_dedup_key("Rocket League®"), "rocket league");
+        assert!(is_ignored_app_name("uninstall brave"));
+        assert!(is_ignored_app_name("desinstalar discord"));
+        assert!(!is_ignored_app_name("microsoft store"));
+        assert!(!is_ignored_app_name("nvidia control panel"));
+    }
+
+    #[test]
+    fn index_installed_apps_enumerates_apps_folder_uwp_and_win32_apps() {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            );
+        }
+        let apps = index_installed_apps();
+        assert!(
+            apps.len() >= 15,
+            "Expected comprehensive Windows + AppsFolder catalog, got only {}",
+            apps.len()
+        );
+        // Verify zero duplicate normalized names
+        let mut seen = HashSet::new();
+        for a in &apps {
+            let k = app_dedup_key(&a.name);
+            assert!(seen.insert(k.clone()), "Duplicate app indexed: {}", a.name);
+        }
+        // Verify native AppsFolder UWP/Store entries are present
+        let has_apps_folder = apps
+            .iter()
+            .any(|a| a.launch_path.starts_with("shell:AppsFolder\\"));
+        assert!(
+            has_apps_folder,
+            "Expected shell:AppsFolder UWP/Store apps to be indexed!"
+        );
     }
 }

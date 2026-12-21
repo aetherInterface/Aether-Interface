@@ -100,15 +100,22 @@ fn is_empty_desktop_window(hwnd: HWND) -> bool {
         let direct = String::from_utf16_lossy(&cls[..n]);
         if matches!(
             direct.as_str(),
-            "SysListView32" | "SHELLDLL_DefView" | "Progman" | "WorkerW"
-        ) {
-            let root = GetAncestor(hwnd, GA_ROOT);
-            let mut rcls = [0u16; 64];
-            let rn = GetClassNameW(root, &mut rcls) as usize;
-            let rname = String::from_utf16_lossy(&rcls[..rn]);
-            return rname == "Progman" || rname == "WorkerW";
+            "SysListView32" | "SHELLDLL_DefView" | "Progman" | "WorkerW" | "WPWorkerW"
+        ) || direct.starts_with("WPEDesktop")
+        {
+            return true;
         }
-        false
+        // Wallpaper Engine & Lively render inside child windows (e.g. SDL_app / CefBrowserWindow / DX11 canvas)
+        // parented to `Progman` or `WorkerW` -> checking `GA_ROOT` keeps right-click glass menu 100% working!
+        let root = GetAncestor(hwnd, GA_ROOT);
+        if !root.0.is_null() {
+            let rn = GetClassNameW(root, &mut cls) as usize;
+            let rname = String::from_utf16_lossy(&cls[..rn]);
+            if matches!(rname.as_str(), "Progman" | "WorkerW" | "WPWorkerW") {
+                return true;
+            }
+        }
+        crate::shell::is_live_wallpaper_window(hwnd, 0)
     }
 }
 

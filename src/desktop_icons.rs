@@ -1482,13 +1482,19 @@ fn is_desktop_hwnd(hwnd: HWND) -> bool {
             return false;
         }
         let cls = String::from_utf16_lossy(&buf[..n as usize]);
-        matches!(cls.as_str(), "Progman" | "WorkerW" | "SHELLDLL_DefView" | "SysListView32")
+        matches!(
+            cls.as_str(),
+            "Progman" | "WorkerW" | "WPWorkerW" | "SHELLDLL_DefView" | "SysListView32"
+        ) || cls.starts_with("WPEDesktop")
     };
     if check_cls(hwnd) {
         return true;
     }
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    check_cls(root)
+    if check_cls(root) {
+        return true;
+    }
+    crate::shell::is_live_wallpaper_window(hwnd, 0)
 }
 
 /// Renders an authentic macOS Sequoia translucent glass rubber-band selection box (`UpdateLayeredWindow`, 0 MB idle!).
@@ -1602,9 +1608,10 @@ fn render_marquee_overlay(hwnd: HWND, r: [i32; 4], accent: [u8; 3]) {
                     Some(&blend),
                     ULW_ALPHA,
                 );
+                let anchor = crate::shell::desktop_anchor_insert_after(hwnd);
                 let _ = SetWindowPos(
                     hwnd,
-                    HWND_BOTTOM,
+                    anchor,
                     r[0],
                     r[1],
                     w,
@@ -1629,7 +1636,7 @@ unsafe extern "system" fn marquee_wnd_proc(
     if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
         let wp = &mut *(lparam.0 as *mut WINDOWPOS);
         if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
-            wp.hwndInsertAfter = HWND_BOTTOM;
+            wp.hwndInsertAfter = crate::shell::desktop_anchor_insert_after(hwnd);
         }
         return LRESULT(0);
     }
@@ -1645,7 +1652,7 @@ unsafe extern "system" fn desktop_icon_wnd_proc(
     if msg == WM_WINDOWPOSCHANGING && lparam.0 != 0 {
         let wp = &mut *(lparam.0 as *mut WINDOWPOS);
         if (wp.flags.0 & SWP_NOZORDER.0) == 0 {
-            wp.hwndInsertAfter = HWND_BOTTOM;
+            wp.hwndInsertAfter = crate::shell::desktop_anchor_insert_after(hwnd);
         }
         return LRESULT(0);
     }
