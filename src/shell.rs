@@ -459,7 +459,7 @@ fn find_all_taskbars() -> Vec<HWND> {
 
 /// Completely hides the original Windows taskbar(s) and reclaims full screen work area.
 pub fn hide_windows_taskbar(reclaim_work_area: bool) {
-    let mut orig_guard = ORIGINAL_WORK_AREA.lock().unwrap();
+    let mut orig_guard = ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
     if orig_guard.is_none() {
         if let Some(prev) = RecoveryState::load() {
             let r = prev.original_work_area;
@@ -474,7 +474,7 @@ pub fn hide_windows_taskbar(reclaim_work_area: bool) {
             *orig_guard = Some(wa);
         }
     }
-    let orig = orig_guard.unwrap();
+    let orig = orig_guard.unwrap_or_else(get_primary_work_area);
     drop(orig_guard);
 
     save_recovery_snapshot(true, DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst), orig);
@@ -502,7 +502,7 @@ pub fn hide_windows_taskbar(reclaim_work_area: bool) {
 
 pub fn restore_windows_taskbar() {
     let orig = {
-        let guard = ORIGINAL_WORK_AREA.lock().unwrap();
+        let guard = ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
         guard.or_else(|| {
             RecoveryState::load().map(|r| RECT {
                 left: r.original_work_area[0],
@@ -667,7 +667,7 @@ pub fn set_desktop_icons_visible(visible: bool) {
     DESKTOP_ICONS_HIDDEN.store(!visible, Ordering::SeqCst);
     let orig = ORIGINAL_WORK_AREA
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .unwrap_or_else(get_primary_work_area);
     if visible && !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
         RecoveryState::clear();

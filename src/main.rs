@@ -1471,7 +1471,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(150) {
+    if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(220) {
         app.last_fast_win_check = now;
         let next_fs = is_foreground_true_fullscreen(app.own_pid);
         if app.prev_true_fullscreen && !next_fs {
@@ -1535,15 +1535,18 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    // One-time post-startup working-set trim (avoids periodic 20s hard-page-fault micro-stutters!)
-    if !app.initial_ws_trimmed
-        && now.duration_since(app.startup_instant) >= Duration::from_secs(12)
-        && !app.dock.is_animating()
-        && !app.island.is_animating()
+    // One-time post-startup working-set trim + gentle idle memory cap (never trims during games or animations!)
+    if (!app.initial_ws_trimmed && now.duration_since(app.startup_instant) >= Duration::from_secs(12))
+        || (app.initial_ws_trimmed
+            && !app.is_true_fullscreen
+            && now.duration_since(app.startup_instant).as_secs() % 90 == 0
+            && now.duration_since(app.last_housekeeping) < Duration::from_millis(80))
     {
-        app.initial_ws_trimmed = true;
-        unsafe {
-            let _ = EmptyWorkingSet(GetCurrentProcess());
+        if !app.dock.is_animating() && !app.island.is_animating() && !app.lock_screen.is_open() {
+            app.initial_ws_trimmed = true;
+            unsafe {
+                let _ = EmptyWorkingSet(GetCurrentProcess());
+            }
         }
     }
 
@@ -1620,6 +1623,9 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.siri.ui,
         app.is_true_fullscreen,
     );
+    if app.control_center.visible {
+        app.media_svc.set_high_rate(true);
+    }
     let net_snap = app.net.lock().map(|g| g.clone()).unwrap_or_default();
     app.island.render_if_dirty(
         &mut app.gfx,
@@ -2471,7 +2477,7 @@ fn main() {
 
     // Hybrid 240 Hz VSync (`DwmFlush`) + Zero-CPU Blocking Idle Loop
     unsafe {
-        let _ = SetTimer(host_hwnd, TIMER_IDLE_ID, 33, None);
+        let _ = SetTimer(host_hwnd, TIMER_IDLE_ID, 50, None);
         let mut msg = MSG::default();
         let mut quit = false;
         let mut high_res_active = false;

@@ -414,7 +414,7 @@ fn transcode_to_lossless_png(src: &Path, dst: &Path) -> windows::core::Result<()
         let mut frame_out = None;
         let mut props = None;
         encoder.CreateNewFrame(&mut frame_out, &mut props)?;
-        let frame_out = frame_out.unwrap();
+        let frame_out = frame_out.ok_or_else(windows::core::Error::from_win32)?;
         frame_out.Initialize(props.as_ref())?;
         frame_out.SetSize(w, h)?;
         let mut fmt = GUID_WICPixelFormat32bppBGRA;
@@ -562,7 +562,7 @@ fn render_silk_preset_png(
         let mut frame = None;
         let mut props = None;
         encoder.CreateNewFrame(&mut frame, &mut props)?;
-        let frame = frame.unwrap();
+        let frame = frame.ok_or_else(windows::core::Error::from_win32)?;
         frame.Initialize(props.as_ref())?;
         frame.SetSize(width, height)?;
         let mut fmt = GUID_WICPixelFormat32bppBGRA;

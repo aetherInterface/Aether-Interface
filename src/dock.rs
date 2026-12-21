@@ -66,7 +66,7 @@ pub struct DockWindow {
     win_h_dip: f32,
 
     slots: Vec<DockSlot>,
-    icon_cache: HashMap<String, ID2D1Bitmap>,
+    icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
     cached_tint: IconTint,
     cached_accent: [u8; 3],
     cached_macos_icons: bool,
@@ -268,7 +268,8 @@ impl DockWindow {
     }
 
     pub fn icon_counts(&self) -> (usize, usize) {
-        (self.slots.len(), self.icon_cache.len())
+        let loaded = self.icon_cache.values().filter(|v| v.is_some()).count();
+        (self.slots.len(), loaded)
     }
 
     pub fn dock_zone_top_px(&self, cfg: &AppConfig) -> i32 {
@@ -340,21 +341,25 @@ impl DockWindow {
             .map(|s| (s.entry.id.clone(), (s.scale, s.bounce_phase)))
             .collect();
 
+        // Retain cache entries only for currently active/pinned apps so closed ephemeral apps don't accumulate GPU bitmaps!
+        let active_ids: std::collections::HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+        self.icon_cache.retain(|k, _| active_ids.contains(k.as_str()));
+
         self.slots = entries
             .into_iter()
             .map(|entry| {
                 let (scale, bounce) = old_state.remove(&entry.id).unwrap_or((1.0, None));
                 if !self.icon_cache.contains_key(&entry.id) {
-                    if let Some(bmp) = extract_app_icon_bitmap(
+                    let bmp = extract_app_icon_bitmap(
                         gfx,
                         &self.surface.d2d,
                         &entry.target_path,
                         cfg.icon_tint,
                         cfg.wallpaper_accent_rgb,
                         cfg.macos_app_icons,
-                    ) {
-                        self.icon_cache.insert(entry.id.clone(), bmp);
-                    }
+                    );
+                    // Cache None misses too so a missing icon NEVER causes an infinite 900ms re-extraction/redraw loop!
+                    self.icon_cache.insert(entry.id.clone(), bmp);
                 }
                 DockSlot {
                     entry,
@@ -1134,7 +1139,7 @@ impl DockWindow {
                     if is_dragged || Some(i) == self.hovered_idx { 0.52 } else { 0.24 },
                 );
 
-                if let Some(bmp) = self.icon_cache.get(&self.slots[i].entry.id) {
+                if let Some(Some(bmp)) = self.icon_cache.get(&self.slots[i].entry.id) {
                     // Ultra-fast 0-layer draw: squircle rounding is already baked into the bitmap!
                     draw_fast_bitmap(&d2d, bmp, icon_rect, 1.0);
                 } else {
@@ -1692,7 +1697,14 @@ impl DockWindow {
                     tr(lang, "Anclar al Dock", "Pin to Dock")
                 },
             ));
-            items.push(GlassMenuItem::item(103, tr(lang, "Abrir ubicación del archivo", "Open file location")));
+            let is_virtual = entry.target_path.to_lowercase().starts_with("shell:")
+                || entry.target_path.to_lowercase().starts_with("ms-");
+            if !is_virtual {
+                items.push(GlassMenuItem::item(
+                    103,
+                    tr(lang, "Abrir ubicación del archivo", "Open file location"),
+                ));
+            }
             if entry.is_running {
                 items.push(GlassMenuItem::separator());
                 items.push(

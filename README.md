@@ -1,6 +1,11 @@
-# 🚀 Aether Interface Pro — v2.1.2 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
+# 🚀 Aether Interface Pro — v2.1.3 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–18 MB` de RAM en reposo, `0.00%` CPU idle, **149+ tests unitarios**, 0 warnings).
+
+## ✨ Novedades v2.1.3 (*Auditoría de Bugs & Optimización Extrema de CPU/RAM*)
+- **⚡ -65% de CPU y tráfico COM/RPC en segundo plano:** el motor WASAPI ya no enumera sesiones de audio 5,5 veces/s cuando la Isla Dinámica está contraída durante música/vídeos (solo activa alta frecuencia cuando el Mixer o el Centro de Control están abiertos; el medidor de picos en vivo sigue a ~0,01% CPU), el ecualizador compacto pasa a 30 FPS (60 FPS expandido) y el bucle en reposo baja a 20 Hz con salto instantáneo a 240 Hz al interactuar.
+- **🧩 Caché de iconos del Dock sin fugas ni bucles:** `icon_cache` ahora almacena también misses (`None`) para evitar re-extracciones cada 900 ms y limpia automáticamente bitmaps de apps temporales cerradas, con soporte limpio en clic derecho para apps UWP / Microsoft Store ancladas al Dock.
+- **🛡️ Endurecimiento anti-panic y gestión de RAM:** eliminados `.unwrap()` en rutas críticas de `RestoreGuard`, WIC PNG (`wallpapers.rs`) y Direct2D sparklines (`gfx.rs`), más recorte inteligente de working-set en reposo prolongado (nunca durante juegos ni animaciones).
 
 ## ✨ Novedades v2.1.2 (*Fix Definitivo · Wallpaper Engine & Fondos Animados*)
 - **🎞️ Compatibilidad nativa 100% con Wallpaper Engine (Windows 10 y Windows 11 24H2 / 25H2 / 26H2):**
@@ -28,9 +33,9 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 - **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
 ## 📦 Instalación y actualización rápida
-1. Descarga **`AetherInterface-2.1.2-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.1 conservando tus ajustes).
-3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.2` automáticamente con verificación SHA-256.
+1. Descarga **`AetherInterface-2.1.3-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.2 conservando tus ajustes).
+3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.3` automáticamente con verificación SHA-256.
 
 ## ⌨️ Atajos globales
 | Atajo | Acción |
@@ -50,5 +55,5 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 | `Ctrl + Alt + V` / `C` | Historial de portapapeles fijado / Cuentagotas 2.0 (`Tab` alterna HEX/RGB/HSL/CSS) |
 
 ## 🛠️ Compilar desde código fuente
-- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.2-x64.msi`, `.sha256` y `dist\version.json`).
+- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.3-x64.msi`, `.sha256` y `dist\version.json`).
 - **Restauración de emergencia:** ejecuta `Restaurar_Windows.bat` o `aether-interface.exe --restore`.

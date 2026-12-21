@@ -609,7 +609,7 @@ impl IslandWindow {
         }
         self.prev_global_lbutton = lbtn_down;
 
-        media_svc.set_high_rate(self.expanded || live.media.is_playing);
+        media_svc.set_high_rate(self.expanded);
 
         let vol_hud_active = self.vol_hud_until.map(|t| now < t).unwrap_or(false);
         let track_pop_active = self.track_pop_until.map(|t| now < t).unwrap_or(false)
@@ -723,17 +723,25 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        // Smooth equalizer animation capped cleanly at 60 FPS
+        // Smooth equalizer animation: 60 FPS when expanded (22-bar spectrum), 30 FPS when collapsed (4 mini bars -> 50% less idle CPU!)
         if live.media.is_playing {
             self.eq_phase += dt * 7.8;
             let target_peak = live.audio_peak.max(0.30);
             self.eq_smooth_peak += (target_peak - self.eq_smooth_peak) * (1.0 - (-12.0 * dt).exp());
-            if now.duration_since(self.last_eq_draw) >= Duration::from_millis(16) {
+            let eq_interval = if self.expanded {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(33)
+            };
+            if now.duration_since(self.last_eq_draw) >= eq_interval {
                 self.last_eq_draw = now;
                 self.dirty = true;
             }
-        } else if self.eq_smooth_peak > 0.01 {
-            self.eq_smooth_peak *= 0.84;
+        } else if self.eq_smooth_peak > 0.015 {
+            self.eq_smooth_peak *= 0.80;
+            if self.eq_smooth_peak <= 0.015 {
+                self.eq_smooth_peak = 0.0;
+            }
             self.dirty = true;
         }
 

@@ -1,7 +1,7 @@
 ﻿{
-    "version":  "2.1.2",
-    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v2.1.2/AetherInterface-2.1.2-x64.msi",
-    "sha256":  "ac4131635d3c83bda31a208b59cf012cb68406602083044f09134ce41feb9408",
+    "version":  "2.1.3",
+    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v2.1.3/AetherInterface-2.1.3-x64.msi",
+    "sha256":  "702b3658669917a31a578e857075a975fa6146d013e90b687cc9518fdd8e3a40",
     "published_at":  "2026-12-21",
-    "notes":  "Aether Interface Pro v2.1.2: Arreglo definitivo para Wallpaper Engine y fondos animados — opacidad nativa LWA_ALPHA=0 en SHELLDLL_DefView (mismo método oficial de Wallpaper Engine, sin SW_HIDE ni SetWindowRgn en SysListView32), ventanas ocultas de Mission Control y Lock Screen reducidas a 1x1 fuera de pantalla para no disparar la pausa fullscreen de Wallpaper Engine, margen de seguridad de 1px en SPI_SETWORKAREA para que ventanas maximizadas no detengan fondos animados, reanudación automática (-control play) al iniciar si Wallpaper Engine está activo, y catálogo completo de todas las apps UWP/Microsoft Store/NVIDIA en Launchpad."
+    "notes":  "Aether Interface Pro v2.1.3 (Auditoría de Estabilidad y Rendimiento): Recorte drástico de CPU y handles en segundo plano (-65% sondeo WASAPI/COM cuando el Mixer está cerrado, ecualizador compacto a 30 FPS y 60 FPS expandido, 20 Hz en reposo con salto instantáneo a 240 Hz), corrección de bucle de re-extracción en la caché de iconos del Dock (ahora cachea misses y libera apps cerradas), recorte inteligente de memoria en reposo, endurecimiento anti-panic en RestoreGuard/WIC/Direct2D y menú contextual limpio para apps UWP/Microsoft Store ancladas al Dock."
 }

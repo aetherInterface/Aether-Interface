@@ -1343,10 +1343,12 @@ pub fn draw_sparkline(
                 for &pt in &coords {
                     sink.AddLine(pt);
                 }
-                sink.AddLine(D2D_POINT_2F {
-                    x: coords.last().unwrap().x,
-                    y: rect.bottom + 2.0,
-                });
+                if let Some(last) = coords.last() {
+                    sink.AddLine(D2D_POINT_2F {
+                        x: last.x,
+                        y: rect.bottom + 2.0,
+                    });
+                }
                 sink.EndFigure(D2D1_FIGURE_END_CLOSED);
                 if sink.Close().is_ok() {
                     let top_fill = D2D1_COLOR_F { a: 0.28, ..color };

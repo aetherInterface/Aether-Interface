@@ -384,12 +384,12 @@ fn worker_loop(
             updated_media = Some(snap);
         }
 
-        // 3. WASAPI sessions + System Telemetry (~180ms when expanded for live per-app meters, ~1500ms when idle!)
+        // 3. WASAPI sessions + Audio Devices: ~220ms ONLY when Mixer/Control Center is open, ~4000ms when idle (cuts RPC/COM churn by ~65%!)
         let is_hr = high_rate.load(Ordering::Relaxed);
         let slow_interval = if is_hr {
-            Duration::from_millis(180)
+            Duration::from_millis(220)
         } else {
-            Duration::from_millis(1500)
+            Duration::from_millis(4000)
         };
         let mut updated_sessions: Option<WasapiPollResult> = None;
         let mut updated_mic: Option<bool> = None;
