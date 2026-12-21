@@ -23,7 +23,7 @@ use crate::gfx::{
     weight_medium, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::shared::AppAction;
-use crate::shell::{copy_text_to_clipboard, get_dpi_scale, get_primary_monitor_rect};
+use crate::shell::{copy_text_to_clipboard, get_dpi_scale, get_monitor_rect_for_point};
 
 const PICKER_CLASS: &str = "AetherColorPickerLoupeWnd";
 const CARD_W: f32 = 212.0;
@@ -182,8 +182,8 @@ impl ColorPickerLoupe {
         self.last_cursor = (pt.x, pt.y);
         self.sample_grid(pt.x, pt.y);
 
-        // Position loupe neatly beside cursor without ever leaving screen bounds
-        let mon = get_primary_monitor_rect();
+        // Position loupe neatly beside cursor on whichever monitor the cursor currently sits on!
+        let mon = get_monitor_rect_for_point(pt);
         let off = (22.0 * self.dpi_scale).round() as i32;
         let mut wx = pt.x + off;
         let mut wy = pt.y + off;

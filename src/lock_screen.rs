@@ -105,6 +105,7 @@ pub struct LockScreenWindow {
     hits: Vec<LockHit>,
 
     last_minute: u16,
+    last_timer_sec: u64,
     last_unlocked_cue: bool,
     last_frame: Instant,
     content_dirty: bool,
@@ -172,6 +173,7 @@ impl LockScreenWindow {
                 mouse_local: None,
                 hits: Vec::new(),
                 last_minute: 99,
+                last_timer_sec: u64::MAX,
                 last_unlocked_cue: false,
                 last_frame: Instant::now(),
                 content_dirty: false,
@@ -300,6 +302,7 @@ impl LockScreenWindow {
         self.album_art_ver = 0;
         self.album_bmp = None;
         self.last_minute = 99;
+        self.last_timer_sec = u64::MAX;
         self.last_unlocked_cue = false;
         self.last_frame = Instant::now();
         self.content_dirty = true;
@@ -397,7 +400,13 @@ impl LockScreenWindow {
             self.last_minute = lt.wMinute;
             self.content_dirty = true;
         }
-        if timer.running {
+        let t_sec = if timer.is_active() {
+            timer.remaining_secs.ceil() as u64
+        } else {
+            u64::MAX
+        };
+        if t_sec != self.last_timer_sec {
+            self.last_timer_sec = t_sec;
             self.content_dirty = true;
         }
 

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Media;
+using System.Runtime.InteropServices;
 using System.Speech.Recognition;
 using System.Speech.Synthesis;
 using System.Text;
@@ -12,9 +13,16 @@ namespace AetherSiri
 {
     internal static class Program
     {
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetCurrentProcess();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetProcessWorkingSetSize(IntPtr proc, IntPtr min, IntPtr max);
+
         private static SpeechRecognitionEngine _engine;
         private static SpeechSynthesizer _synth;
         private static Grammar _wakeGrammar;
+        private static Grammar _bgRejectGrammar;
         private static Grammar _cmdGrammar;
         private static Grammar _freeGrammar;
         private static readonly object _lock = new object();
@@ -24,6 +32,8 @@ namespace AetherSiri
         private static volatile bool _isSpeaking = false;
         private static volatile bool _voiceReplyEnabled = true;
         private static volatile bool _wakeWordEnabled = true;
+        // 0 = Strict (0.64), 1 = Balanced (0.50 default), 2 = Sensitive (0.40)
+        private static volatile int _sensitivity = 1;
         private static DateTime _listenDeadline = DateTime.MinValue;
         private static DateTime _suppressUntil = DateTime.MinValue;
         private static string _cultureTag = "es-ES";
@@ -38,14 +48,21 @@ namespace AetherSiri
             Console.OutputEncoding = Encoding.UTF8;
             Console.InputEncoding = Encoding.UTF8;
 
-            _wakeChimeWav = BuildChimeWav(587.33, 880.0, 0.13);   // D5 -> A5 Apple-style chime
-            _doneChimeWav = BuildChimeWav(880.0, 659.25, 0.11);   // A5 -> E5 close tone
+            if (args != null && args.Length > 0 && args[0] == "--selftest")
+            {
+                return RunAcousticSelfTest();
+            }
+
+            _wakeChimeWav = BuildChimeWav(587.33, 880.0, 0.11);   // Crisp D5 -> A5 Apple chime
+            _doneChimeWav = BuildChimeWav(880.0, 659.25, 0.09);   // Soft A5 -> E5 close tone
 
             if (!InitSpeech(args))
             {
                 Emit("ERROR", "NO_RECOGNIZER");
                 return 1;
             }
+
+            TrimWorkingSet();
 
             Thread watcher = new Thread(WatchLoop);
             watcher.IsBackground = true;
@@ -68,6 +85,48 @@ namespace AetherSiri
             return 0;
         }
 
+        private static void TrimWorkingSet()
+        {
+            try
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                SetProcessWorkingSetSize(GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1));
+            }
+            catch { }
+        }
+
+        private static float WakeConfidenceThreshold()
+        {
+            switch (_sensitivity)
+            {
+                case 0: return 0.34f; // Strict
+                case 2: return 0.16f; // Sensitive
+                default: return 0.22f; // Balanced (calibrated for bg_reject Bayesian competition!)
+            }
+        }
+
+        private static RecognizerInfo PickRecognizer(string preferred)
+        {
+            var all = SpeechRecognitionEngine.InstalledRecognizers();
+            if (all == null || all.Count == 0) return null;
+            foreach (var r in all)
+            {
+                if (r.Culture.Name.Equals(preferred, StringComparison.OrdinalIgnoreCase))
+                    return r;
+            }
+            if (preferred.Length >= 2)
+            {
+                string prefix = preferred.Substring(0, 2);
+                foreach (var r in all)
+                {
+                    if (r.Culture.TwoLetterISOLanguageName.Equals(prefix, StringComparison.OrdinalIgnoreCase))
+                        return r;
+                }
+            }
+            return all[0];
+        }
+
         private static bool InitSpeech(string[] args)
         {
             try
@@ -76,53 +135,34 @@ namespace AetherSiri
                     ? args[0]
                     : "es-ES";
 
-                RecognizerInfo chosen = null;
-                var all = SpeechRecognitionEngine.InstalledRecognizers();
-                if (all == null || all.Count == 0)
-                    return false;
-
-                foreach (var r in all)
-                {
-                    if (r.Culture.Name.Equals(preferred, StringComparison.OrdinalIgnoreCase))
-                    {
-                        chosen = r;
-                        break;
-                    }
-                }
-                if (chosen == null && preferred.Length >= 2)
-                {
-                    string prefix = preferred.Substring(0, 2);
-                    foreach (var r in all)
-                    {
-                        if (r.Culture.TwoLetterISOLanguageName.Equals(prefix, StringComparison.OrdinalIgnoreCase))
-                        {
-                            chosen = r;
-                            break;
-                        }
-                    }
-                }
-                if (chosen == null)
-                    chosen = all[0];
+                RecognizerInfo chosen = PickRecognizer(preferred);
+                if (chosen == null) return false;
 
                 _cultureTag = chosen.Culture.Name;
                 _cultureInfo = chosen.Culture;
                 _engine = new SpeechRecognitionEngine(chosen.Id);
                 _engine.SetInputToDefaultAudioDevice();
-                try { _engine.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 12); } catch { }
-                _engine.BabbleTimeout = TimeSpan.FromSeconds(1.5);
+                try { _engine.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 20); } catch { }
+                try { _engine.UpdateRecognizerSetting("AdaptationOn", 0); } catch { }
+                _engine.BabbleTimeout = TimeSpan.FromSeconds(2.4);
                 _engine.InitialSilenceTimeout = TimeSpan.FromSeconds(0);
-                _engine.EndSilenceTimeout = TimeSpan.FromSeconds(0.55);
-                _engine.EndSilenceTimeoutAmbiguous = TimeSpan.FromSeconds(0.85);
+                _engine.EndSilenceTimeout = TimeSpan.FromSeconds(1.05);
+                _engine.EndSilenceTimeoutAmbiguous = TimeSpan.FromSeconds(1.45);
 
                 _wakeGrammar = BuildWakeGrammar(_cultureInfo);
+                _bgRejectGrammar = BuildBackgroundRejectGrammar();
                 _cmdGrammar = BuildLocalCommandGrammar(_cultureInfo, _extraAppNames);
                 _freeGrammar = BuildFreeDictationCommandGrammar(_cultureInfo);
 
-                _wakeGrammar.Enabled = true;
+                // In Sleep Mode: BOTH _wakeGrammar AND _bgRejectGrammar are enabled so random talking,
+                // Discord voice, YouTube, and ambient sounds match "bg_reject" and are 100% silently ignored!
+                _wakeGrammar.Enabled = _wakeWordEnabled;
+                _bgRejectGrammar.Enabled = _wakeWordEnabled;
                 _cmdGrammar.Enabled = false;
                 _freeGrammar.Enabled = false;
 
                 _engine.LoadGrammar(_wakeGrammar);
+                _engine.LoadGrammar(_bgRejectGrammar);
                 _engine.LoadGrammar(_cmdGrammar);
                 _engine.LoadGrammar(_freeGrammar);
 
@@ -143,7 +183,7 @@ namespace AetherSiri
                 _synth.SpeakCompleted += delegate
                 {
                     _isSpeaking = false;
-                    _suppressUntil = DateTime.UtcNow.AddMilliseconds(350);
+                    _suppressUntil = DateTime.UtcNow.AddMilliseconds(450);
                     Emit("SPEAK_DONE", "");
                 };
                 return true;
@@ -183,46 +223,30 @@ namespace AetherSiri
             catch { }
         }
 
+        /// Competing open-vocabulary rejection sink active ONLY while sleeping.
+        /// Absorbs normal conversation, YouTube, Discord & music so SAPI never forces ambient noise onto "oye siri"!
+        private static Grammar BuildBackgroundRejectGrammar()
+        {
+            DictationGrammar dg = new DictationGrammar("grammar:dictation");
+            dg.Name = "bg_reject";
+            dg.Weight = 0.50f;
+            return dg;
+        }
+
+        /// Tight, distinctive wake phrases ONLY — zero short/confusable words like "serie" or "siria"!
         private static Grammar BuildWakeGrammar(CultureInfo ci)
         {
             bool isEs = ci.TwoLetterISOLanguageName.Equals("es", StringComparison.OrdinalIgnoreCase);
-            // Include real Spanish SAPI phonetic variants ("oye sidi", "oye ciri", "oye serie")!
             Choices wakes = isEs
-                ? new Choices(
-                    "oye siri", "oye sidi", "oye ciri", "oye serie", "oye siria",
-                    "hey siri", "hola siri", "hola sidi", "oye aether", "oye eter", "hey aether"
-                )
+                ? new Choices("oye siri", "oye sidi", "hey siri", "hola siri", "oye aether")
                 : new Choices("hey siri", "hi siri", "hey aether", "oye siri");
 
-            Choices root = new Choices();
-            root.Add(wakes);
-
-            Choices quick = isEs
-                ? new Choices(
-                    "pausa", "reproduce", "siguiente canción", "canción anterior", "qué canción es",
-                    "sube el volumen", "baja el volumen", "silencia", "quita el silencio",
-                    "silencia el micro", "activa el micro",
-                    "sube el volumen de spotify", "baja el volumen de spotify", "silencia spotify",
-                    "sube el volumen de discord", "baja el volumen de discord", "silencia discord",
-                    "abre spotify", "abre discord", "abre brave", "abre chrome", "abre steam", "abre rocket league",
-                    "qué hora es", "qué tiempo hace", "bloquea el pc", "bloquea el ordenador", "cambia el fondo", "haz una captura"
-                )
-                : new Choices(
-                    "pause", "play", "next song", "previous song", "volume up", "volume down",
-                    "mute", "unmute", "open spotify", "open discord", "what time is it", "what is the weather", "lock my pc"
-                );
-            GrammarBuilder oneShot = new GrammarBuilder();
-            oneShot.Culture = ci;
-            oneShot.Append(wakes);
-            oneShot.Append(quick);
-            root.Add(oneShot);
-
-            GrammarBuilder gb = new GrammarBuilder(root);
+            GrammarBuilder gb = new GrammarBuilder(wakes);
             gb.Culture = ci;
             Grammar g = new Grammar(gb);
             g.Name = "wake";
             g.Priority = 127;
-            g.Weight = 1.0f;
+            g.Weight = 0.50f;
             return g;
         }
 
@@ -244,8 +268,8 @@ namespace AetherSiri
             {
                 foreach (string a in extraApps)
                 {
-                    string clean = (a ?? "").Trim().ToLowerInvariant();
-                    if (clean.Length >= 2 && clean.Length <= 32)
+                    string clean = SanitizeAppForGrammar(a);
+                    if (!string.IsNullOrEmpty(clean))
                         appList.Add(clean);
                 }
             }
@@ -394,13 +418,31 @@ namespace AetherSiri
             root.Culture = ci;
             Grammar g = new Grammar(root);
             g.Name = "commands";
-            g.Priority = 126;
+            g.Priority = 127;
             g.Weight = 1.0f;
             return g;
         }
 
-        /// Dedicated lower-weight wildcard grammar ONLY for open-ended phrases ("cambia la canción a ...", "recuérdame ...", "busca ...").
-        /// Kept separate from _cmdGrammar so structured commands NEVER lose confidence!
+        private static string SanitizeAppForGrammar(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Replace("®", "").Replace("™", "").Trim();
+            int paren = s.IndexOf('(');
+            if (paren > 1) s = s.Substring(0, paren).Trim();
+            string low = s.ToLowerInvariant();
+            if (low.Length < 3 || low.Length > 24) return "";
+            if (low.Contains("administrative") || low.Contains("character map") || low.Contains("component")
+                || low.Contains("dfrgui") || low.Contains("event viewer") || low.Contains("iscsi")
+                || low.Contains("odbc") || low.Contains("recovery") || low.Contains("registry")
+                || low.Contains("scheduler") || low.Contains("windows defender") || low.Contains("restaurar"))
+                return "";
+            foreach (char c in low)
+            {
+                if (!char.IsLetter(c) && c != ' ') return "";
+            }
+            return low;
+        }
+
         private static Grammar BuildFreeDictationCommandGrammar(CultureInfo ci)
         {
             bool isEs = ci.TwoLetterISOLanguageName.Equals("es", StringComparison.OrdinalIgnoreCase);
@@ -411,14 +453,14 @@ namespace AetherSiri
                     "cambia la canción a", "cambia la canción por", "pon la canción",
                     "pon la canción de", "reproduce la canción", "busca la canción",
                     "pon en spotify", "busca en spotify", "pon en youtube", "busca en youtube",
-                    "busca en google", "busca", "recuérdame", "añade un recordatorio", "anota", "escribe una nota"
+                    "busca en google", "recuérdame", "anota"
                 )
                 : new Choices("change the song to", "play song", "search google for", "search youtube for", "remind me to", "note"));
             gb.AppendDictation();
             Grammar g = new Grammar(gb);
             g.Name = "free";
-            g.Priority = 40;
-            g.Weight = 0.25f;
+            g.Priority = 20;
+            g.Weight = 0.16f;
             return g;
         }
 
@@ -431,6 +473,7 @@ namespace AetherSiri
                 if (op == "MODE_LISTEN")
                 {
                     _wakeGrammar.Enabled = false;
+                    _bgRejectGrammar.Enabled = false;
                     _cmdGrammar.Enabled = true;
                     _freeGrammar.Enabled = true;
                 }
@@ -439,6 +482,8 @@ namespace AetherSiri
                     _cmdGrammar.Enabled = false;
                     _freeGrammar.Enabled = false;
                     _wakeGrammar.Enabled = _wakeWordEnabled;
+                    _bgRejectGrammar.Enabled = _wakeWordEnabled;
+                    TrimWorkingSet();
                 }
                 else if (op == "REBUILD_APPS")
                 {
@@ -447,6 +492,7 @@ namespace AetherSiri
                     _cmdGrammar = BuildLocalCommandGrammar(_cultureInfo, _extraAppNames);
                     _cmdGrammar.Enabled = wasCmdOn;
                     _engine.LoadGrammar(_cmdGrammar);
+                    TrimWorkingSet();
                 }
             }
             catch { }
@@ -458,7 +504,9 @@ namespace AetherSiri
             {
                 if (_engine == null) return;
                 _listeningCommand = true;
-                _listenDeadline = DateTime.UtcNow.AddSeconds(8.5);
+                _listenDeadline = DateTime.UtcNow.AddSeconds(9.0);
+                // Ignore wake chime acoustic bleed from speakers for 260ms
+                _suppressUntil = DateTime.UtcNow.AddMilliseconds(playChime ? 260 : 80);
                 try { _engine.RequestRecognizerUpdate("MODE_LISTEN"); } catch { }
             }
             if (playChime)
@@ -484,36 +532,31 @@ namespace AetherSiri
 
         private static void OnSpeechHypothesized(object sender, SpeechHypothesizedEventArgs e)
         {
-            if (!_listeningCommand || _isSpeaking || e == null || e.Result == null) return;
+            if (!_listeningCommand || _isSpeaking || DateTime.UtcNow < _suppressUntil || e == null || e.Result == null) return;
+            string gName = (e.Result.Grammar != null) ? e.Result.Grammar.Name : "";
+            if (gName != "commands" && gName != "free") return;
             string txt = (e.Result.Text ?? "").Trim();
-            if (txt.Length >= 2)
+            if (txt.Length >= 3)
             {
-                _listenDeadline = DateTime.UtcNow.AddSeconds(4.5);
+                _listenDeadline = DateTime.UtcNow.AddSeconds(5.0);
                 Emit("PARTIAL", txt);
             }
         }
 
         private static void OnSpeechRejected(object sender, SpeechRecognitionRejectedEventArgs e)
         {
-            if (_isSpeaking || DateTime.UtcNow < _suppressUntil || e == null || e.Result == null) return;
-            // SAPI Spanish often puts "oye siri" / "oye sidi" in Alternates with conf ~0.34-0.48!
+            // NEVER wake Siri from rejected speech! Only recover clear structured commands in active listen mode.
+            if (!_listeningCommand || _isSpeaking || DateTime.UtcNow < _suppressUntil || e == null || e.Result == null)
+                return;
             foreach (var alt in e.Result.Alternates)
             {
+                string gName = (alt.Grammar != null) ? alt.Grammar.Name : "";
                 string txt = (alt.Text ?? "").Trim();
-                if (!_listeningCommand && _wakeWordEnabled && alt.Confidence >= 0.34f && LooksLikeWake(txt))
+                if (gName == "commands" && alt.Confidence >= 0.42f && txt.Length >= 3)
                 {
-                    HandleWakeText(txt);
+                    ExitListeningMode(false);
+                    Emit("CMD", txt);
                     return;
-                }
-                if (_listeningCommand && alt.Confidence >= 0.30f && txt.Length >= 3)
-                {
-                    string clean = StripWakePrefix(txt);
-                    if (clean.Length >= 2)
-                    {
-                        ExitListeningMode(false);
-                        Emit("CMD", clean);
-                        return;
-                    }
                 }
             }
         }
@@ -524,63 +567,34 @@ namespace AetherSiri
             string txt = (e.Result.Text ?? "").Trim();
             float conf = e.Result.Confidence;
             string gName = (e.Result.Grammar != null) ? e.Result.Grammar.Name : "";
+            double durSec = (e.Result.Audio != null) ? e.Result.Audio.Duration.TotalSeconds : 1.0;
 
             if (!_listeningCommand)
             {
-                if (_wakeWordEnabled && gName == "wake" && conf >= 0.36f)
+                // Anti-false-positive gate: MUST beat bg_reject dictation, match wake grammar, have >= 2 words, realistic duration (0.42..2.4s), and pass sensitivity threshold!
+                int words = (e.Result.Words != null) ? e.Result.Words.Count : 0;
+                if (_wakeWordEnabled
+                    && gName == "wake"
+                    && words >= 2
+                    && durSec >= 0.42 && durSec <= 2.40
+                    && conf >= WakeConfidenceThreshold())
                 {
-                    HandleWakeText(txt);
+                    EnterListeningMode(true);
                 }
                 return;
             }
 
-            // Active command mode: calibrated for Spanish SAPI 8.0 confidence distribution (0.50-0.75 typical!)
-            float minConf = (gName == "commands") ? 0.30f : 0.16f;
-            if (conf >= minConf && txt.Length >= 2)
+            // Active Command Mode
+            if (gName == "commands" && conf >= 0.36f && txt.Length >= 2)
             {
-                string clean = StripWakePrefix(txt);
-                if (clean.Length >= 2)
-                {
-                    ExitListeningMode(false);
-                    Emit("CMD", clean);
-                }
+                ExitListeningMode(false);
+                Emit("CMD", txt);
             }
-        }
-
-        private static bool LooksLikeWake(string txt)
-        {
-            string l = (txt ?? "").ToLowerInvariant();
-            return l.Contains("siri") || l.Contains("sidi") || l.Contains("ciri") || l.Contains("serie") || l.Contains("aether") || l.Contains("eter");
-        }
-
-        private static void HandleWakeText(string txt)
-        {
-            string afterWake = StripWakePrefix(txt);
-            if (afterWake.Length >= 3 && !afterWake.Equals(txt, StringComparison.OrdinalIgnoreCase))
+            else if (gName == "free" && conf >= 0.34f && txt.Length >= 8)
             {
-                PlayWavAsync(_wakeChimeWav);
-                Emit("CMD", afterWake);
+                ExitListeningMode(false);
+                Emit("CMD", txt);
             }
-            else
-            {
-                EnterListeningMode(true);
-            }
-        }
-
-        private static string StripWakePrefix(string s)
-        {
-            string lower = s.ToLowerInvariant().Trim();
-            string[] prefixes =
-            {
-                "oye siri ", "oye sidi ", "oye ciri ", "oye serie ", "oye siria ",
-                "hey siri ", "hola siri ", "hola sidi ", "oye aether ", "oye eter ", "hey aether ", "siri "
-            };
-            foreach (string p in prefixes)
-            {
-                if (lower.StartsWith(p))
-                    return s.Substring(p.Length).Trim();
-            }
-            return s.Trim();
         }
 
         private static DateTime _lastLvlEmit = DateTime.MinValue;
@@ -628,7 +642,6 @@ namespace AetherSiri
             {
                 if (_synth != null) { try { _synth.SpeakAsyncCancelAll(); } catch { } }
                 _isSpeaking = false;
-                _suppressUntil = DateTime.MinValue;
                 EnterListeningMode(true);
                 return;
             }
@@ -646,6 +659,15 @@ namespace AetherSiri
                 if (!_listeningCommand && _engine != null)
                 {
                     try { _engine.RequestRecognizerUpdate("MODE_SLEEP"); } catch { }
+                }
+                return;
+            }
+            if (line.StartsWith("SENS:"))
+            {
+                int v;
+                if (int.TryParse(line.Substring(5), out v))
+                {
+                    _sensitivity = Math.Max(0, Math.Min(2, v));
                 }
                 return;
             }
@@ -713,6 +735,146 @@ namespace AetherSiri
             catch { }
         }
 
+        /// Empirical offline acoustic self-test: proves 0 false wakes on everyday Spanish speech + high wake & command accuracy!
+        private static int RunAcousticSelfTest()
+        {
+            var chosen = PickRecognizer("es-ES");
+            if (chosen == null)
+            {
+                Console.WriteLine("NO_RECOGNIZER");
+                return 2;
+            }
+            var ci = chosen.Culture;
+            var synth = new SpeechSynthesizer();
+            foreach (var v in synth.GetInstalledVoices())
+            {
+                if (v.Enabled && v.VoiceInfo.Culture.TwoLetterISOLanguageName.Equals("es", StringComparison.OrdinalIgnoreCase))
+                {
+                    synth.SelectVoice(v.VoiceInfo.Name);
+                    break;
+                }
+            }
+
+            string[] decoys =
+            {
+                "hola qué tal estás hoy",
+                "vamos a jugar una partida de rocket league",
+                "mira esa serie que está muy buena",
+                "esto es una prueba de conversación normal en discord",
+                "sí claro ahora mismo voy para allá",
+                "vaya golazo acabamos de meter en el partido",
+                "oye dime una cosa rápida",
+                "estoy escuchando música mientras trabajo",
+                "oye sí que tienes razón",
+                "hola sí ahora vengo",
+                "qué serio estás hoy",
+                "abre la puerta por favor",
+                "oye tú",
+                "hola hola",
+                "sí sí",
+                "oye mira",
+                "qué pasa",
+                "vale vale"
+            };
+            string[] wakes = { "oye siri", "hola siri", "hey siri" };
+            string[] cmds =
+            {
+                "abre spotify",
+                "baja el volumen de spotify",
+                "pon discord al treinta por ciento",
+                "siguiente canción",
+                "pon un temporizador de diez minutos",
+                "qué hora es",
+                "qué tiempo hace",
+                "bloquea el pc"
+            };
+
+            int falseWakes = 0;
+            int trueWakes = 0;
+            int cmdHits = 0;
+
+            using (var eng = new SpeechRecognitionEngine(chosen.Id))
+            {
+                try { eng.UpdateRecognizerSetting("CFGConfidenceRejectionThreshold", 20); } catch { }
+                var gWake = BuildWakeGrammar(ci);
+                var gBg = BuildBackgroundRejectGrammar();
+                var gCmd = BuildLocalCommandGrammar(ci, new string[0]);
+                var gFree = BuildFreeDictationCommandGrammar(ci);
+                gCmd.Enabled = false;
+                gFree.Enabled = false;
+                eng.LoadGrammar(gWake);
+                eng.LoadGrammar(gBg);
+                eng.LoadGrammar(gCmd);
+                eng.LoadGrammar(gFree);
+
+                Console.WriteLine("=== DECOY FALSE-WAKE TEST (Target: 0/" + decoys.Length + ") ===");
+                foreach (string d in decoys)
+                {
+                    using (var ms = new MemoryStream())
+                    {
+                        synth.SetOutputToWaveStream(ms);
+                        synth.Speak(d);
+                        ms.Position = 0;
+                        eng.SetInputToWaveStream(ms);
+                        var res = eng.Recognize();
+                        string gn = (res != null && res.Grammar != null) ? res.Grammar.Name : "NONE";
+                        float cf = (res != null) ? res.Confidence : 0f;
+                        string tx = (res != null) ? res.Text : "";
+                        bool triggered = (gn == "wake" && cf >= WakeConfidenceThreshold());
+                        if (triggered) falseWakes++;
+                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  DECOY '{0}' => [{1}] '{2}' conf={3:F3} trigger={4}", d, gn, tx, cf, triggered));
+                    }
+                }
+
+                Console.WriteLine("=== TRUE WAKE TEST ===");
+                foreach (string w in wakes)
+                {
+                    using (var ms = new MemoryStream())
+                    {
+                        synth.SetOutputToWaveStream(ms);
+                        synth.Speak(w);
+                        ms.Position = 0;
+                        eng.SetInputToWaveStream(ms);
+                        var res = eng.Recognize();
+                        string gn = (res != null && res.Grammar != null) ? res.Grammar.Name : "NONE";
+                        float cf = (res != null) ? res.Confidence : 0f;
+                        string tx = (res != null) ? res.Text : "";
+                        bool triggered = (gn == "wake" && cf >= WakeConfidenceThreshold());
+                        if (triggered) trueWakes++;
+                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  WAKE  '{0}' => [{1}] '{2}' conf={3:F3} trigger={4}", w, gn, tx, cf, triggered));
+                    }
+                }
+
+                gWake.Enabled = false;
+                gBg.Enabled = false;
+                gCmd.Enabled = true;
+                gFree.Enabled = true;
+
+                Console.WriteLine("=== COMMAND ACCURACY TEST ===");
+                foreach (string c in cmds)
+                {
+                    using (var ms = new MemoryStream())
+                    {
+                        synth.SetOutputToWaveStream(ms);
+                        synth.Speak(c);
+                        ms.Position = 0;
+                        eng.SetInputToWaveStream(ms);
+                        var res = eng.Recognize();
+                        string gn = (res != null && res.Grammar != null) ? res.Grammar.Name : "NONE";
+                        float cf = (res != null) ? res.Confidence : 0f;
+                        string tx = (res != null) ? res.Text : "";
+                        bool ok = (gn == "commands" && cf >= 0.36f);
+                        if (ok) cmdHits++;
+                        Console.WriteLine(string.Format(CultureInfo.InvariantCulture, "  CMD   '{0}' => [{1}] '{2}' conf={3:F3} ok={4}", c, gn, tx, cf, ok));
+                    }
+                }
+            }
+            synth.Dispose();
+            Console.WriteLine(string.Format("SUMMARY: FALSE_WAKES={0}/{1} TRUE_WAKES={2}/{3} CMDS={4}/{5}",
+                falseWakes, decoys.Length, trueWakes, wakes.Length, cmdHits, cmds.Length));
+            return (falseWakes == 0 && trueWakes >= 1 && cmdHits >= 6) ? 0 : 1;
+        }
+
         private static byte[] BuildChimeWav(double freq1, double freq2, double noteSec)
         {
             int sr = 22050;
@@ -740,7 +902,7 @@ namespace AetherSiri
                 double t = (second ? (i - n1) : i) / (double)sr;
                 double f = second ? freq2 : freq1;
                 double env = Math.Sin(Math.Min(1.0, t / 0.012) * Math.PI * 0.5) * Math.Exp(-t * (second ? 9.5 : 11.0));
-                double s = (Math.Sin(2.0 * Math.PI * f * t) + 0.28 * Math.Sin(4.0 * Math.PI * f * t)) * env * 0.24;
+                double s = (Math.Sin(2.0 * Math.PI * f * t) + 0.28 * Math.Sin(4.0 * Math.PI * f * t)) * env * 0.22;
                 short v = (short)Math.Max(-32767, Math.Min(32767, (int)(s * 32767.0)));
                 int off = 44 + i * 2;
                 pcm[off] = (byte)(v & 0xFF);

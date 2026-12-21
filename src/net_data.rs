@@ -2,8 +2,8 @@ use serde_json::Value;
 use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
@@ -126,6 +126,7 @@ pub(crate) fn winhttp_get(host: &str, path: &str) -> Option<String> {
         if h_session.is_null() {
             return None;
         }
+        let _ = WinHttpSetTimeouts(h_session, 6000, 6000, 8000, 8000);
 
         let whost = wide(host);
         let h_connect = WinHttpConnect(h_session, PCWSTR(whost.as_ptr()), 443, 0);

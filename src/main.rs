@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alt_tab;
 mod color_picker;
 mod config;
 mod context_menu;
@@ -57,6 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
+use crate::alt_tab::AltTabSwitcher;
 use crate::color_picker::ColorPickerLoupe;
 use crate::config::{
     default_widget_placements, tr, AppConfig, CustomPin, Language, ReminderItem, WidgetKind,
@@ -66,7 +68,10 @@ use crate::context_menu::{show_glass_context_menu, GlassMenuItem};
 use crate::desktop_icons::DesktopIconManager;
 use crate::dock::DockWindow;
 use crate::gfx::{open_file_dialog, save_file_dialog, wide, GfxContext};
-use crate::hooks::{ShellHooks, WM_DESKTOP_GLASS_MENU, WM_TOGGLE_LAUNCHPAD};
+use crate::hooks::{
+    ShellHooks, WM_ALTTAB_CANCEL, WM_ALTTAB_CLOSE_SEL, WM_ALTTAB_COMMIT, WM_ALTTAB_STEP,
+    WM_DESKTOP_GLASS_MENU, WM_TOGGLE_LAUNCHPAD,
+};
 use crate::island::IslandWindow;
 use crate::launchpad::LaunchpadWindow;
 use crate::lock_screen::{format_iphone_date, LockScreenWindow};
@@ -140,6 +145,7 @@ struct AppState {
     settings: SettingsWindow,
     spotlight: SpotlightWindow,
     launchpad: LaunchpadWindow,
+    alt_tab: AltTabSwitcher,
     tray_capsule: TrayCapsuleWindow,
     downloads_stack: DownloadsStackPopup,
     color_picker: ColorPickerLoupe,
@@ -157,7 +163,8 @@ struct AppState {
 
     last_fast_win_check: Instant,
     last_housekeeping: Instant,
-    last_ws_trim: Instant,
+    initial_ws_trimmed: bool,
+    startup_instant: Instant,
     last_net_refresh: Instant,
     hot_corner_state: Option<(u8, Instant, bool)>,
     should_dodge_dock: bool,
@@ -346,6 +353,16 @@ pub fn dispatch_launchpad_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
                     .handle_message(&mut app.gfx, msg, wparam, lparam, &app.cfg, &mut actions);
                 app.pending_actions.extend(actions);
                 process_actions_inner(app);
+            }
+        }
+    });
+}
+
+pub fn dispatch_alttab_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                app.alt_tab.handle_message(msg, wparam, lparam);
             }
         }
     });
@@ -589,7 +606,7 @@ fn process_actions_inner(app: &mut AppState) {
                 app.cfg.macos_cursor = !app.cfg.macos_cursor;
                 app.cfg.save();
                 if app.cfg.macos_cursor {
-                    macos_cursor::apply_macos_cursors();
+                    macos_cursor::apply_macos_cursors(app.cfg.cursor_scale);
                     app.island.show_toast(
                         tr(app.cfg.language, "Cursor macOS activado (0% CPU)", "macOS Cursor enabled (0% CPU)").into(),
                         [48, 209, 88],
@@ -599,6 +616,20 @@ fn process_actions_inner(app: &mut AppState) {
                     app.island.show_toast(
                         tr(app.cfg.language, "Cursor de Windows restaurado", "Windows cursor restored").into(),
                         [142, 142, 147],
+                    );
+                }
+                app.settings.dirty = true;
+            }
+            AppAction::ApplyMacosCursorScale => {
+                if app.cfg.macos_cursor {
+                    macos_cursor::apply_macos_cursors(app.cfg.cursor_scale);
+                    app.island.show_toast(
+                        format!(
+                            "{}: {:.0}%",
+                            tr(app.cfg.language, "Tamaño cursor", "Cursor size"),
+                            app.cfg.cursor_scale * 100.0
+                        ),
+                        app.cfg.accent_rgb(),
                     );
                 }
                 app.settings.dirty = true;
@@ -646,11 +677,18 @@ fn process_actions_inner(app: &mut AppState) {
                 app.tray_capsule.sync_config(&app.cfg);
                 ShellHooks::update_flags(
                     app.cfg.macos_start_menu,
+                    app.cfg.block_win_key_in_games,
                     app.cfg.custom_desktop_menu,
+                    app.cfg.macos_alt_tab,
                     app.is_true_fullscreen,
                 );
-                app.siri
-                    .sync_config(app.cfg.siri_enabled, app.cfg.siri_voice_reply, app.cfg.language);
+                app.siri.sync_config(
+                    app.cfg.siri_enabled,
+                    app.cfg.siri_wake_word,
+                    app.cfg.siri_sensitivity,
+                    app.cfg.siri_voice_reply,
+                    app.cfg.language,
+                );
             }
             AppAction::ApplyWallpaperPreset(idx) => {
                 if let Some(accent) = apply_preset_wallpaper_async(idx) {
@@ -783,6 +821,7 @@ fn process_actions_inner(app: &mut AppState) {
                     app.settings.close();
                     app.spotlight.close();
                     app.launchpad.close();
+                    app.alt_tab.cancel();
                     app.tray_capsule.close_popover();
                     app.downloads_stack.close();
                     app.lock_screen.lock(&app.gfx, &app.cfg);
@@ -799,8 +838,13 @@ fn process_actions_inner(app: &mut AppState) {
                 app.island.mark_dirty();
             }
             AppAction::SyncSiriConfig => {
-                app.siri
-                    .sync_config(app.cfg.siri_enabled, app.cfg.siri_voice_reply, app.cfg.language);
+                app.siri.sync_config(
+                    app.cfg.siri_enabled,
+                    app.cfg.siri_wake_word,
+                    app.cfg.siri_sensitivity,
+                    app.cfg.siri_voice_reply,
+                    app.cfg.language,
+                );
                 app.island.mark_dirty();
             }
             AppAction::Screenshot => launch_snipping_tool(),
@@ -972,7 +1016,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(65) {
+    if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(150) {
         app.last_fast_win_check = now;
         let next_fs = is_foreground_true_fullscreen(app.own_pid);
         if app.prev_true_fullscreen && !next_fs {
@@ -983,16 +1027,23 @@ fn tick_frame(app: &mut AppState) -> bool {
         app.is_true_fullscreen = next_fs;
         ShellHooks::update_flags(
             app.cfg.macos_start_menu,
+            app.cfg.block_win_key_in_games,
             app.cfg.custom_desktop_menu,
+            app.cfg.macos_alt_tab,
             app.is_true_fullscreen,
         );
-        let zone_top = app.dock.dock_zone_top_px(&app.cfg);
-        app.should_dodge_dock = should_dock_auto_hide(
-            app.own_pid,
-            zone_top,
-            app.cfg.dock_dodge_windows,
-            app.cfg.dock_auto_hide_fullscreen,
-        );
+        // Skip expensive EnumWindows window-dodge sweep while in true fullscreen (Dock is already SW_HIDE!)
+        app.should_dodge_dock = if app.is_true_fullscreen {
+            true
+        } else {
+            let zone_top = app.dock.dock_zone_top_px(&app.cfg);
+            should_dock_auto_hide(
+                app.own_pid,
+                zone_top,
+                app.cfg.dock_dodge_windows,
+                app.cfg.dock_auto_hide_fullscreen,
+            )
+        };
     }
 
     if now.duration_since(app.last_housekeeping) >= Duration::from_millis(900) {
@@ -1019,11 +1070,13 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    if now.duration_since(app.last_ws_trim) >= Duration::from_secs(20)
+    // One-time post-startup working-set trim (avoids periodic 20s hard-page-fault micro-stutters!)
+    if !app.initial_ws_trimmed
+        && now.duration_since(app.startup_instant) >= Duration::from_secs(12)
         && !app.dock.is_animating()
         && !app.island.is_animating()
     {
-        app.last_ws_trim = now;
+        app.initial_ws_trimmed = true;
         unsafe {
             let _ = EmptyWorkingSet(GetCurrentProcess());
         }
@@ -1105,6 +1158,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         .render_if_dirty(&mut app.gfx, &app.cfg, &live_snap, &upd_status);
     app.spotlight.render_if_dirty(&mut app.gfx, &app.cfg);
     app.launchpad.render_if_dirty(&mut app.gfx, &app.cfg);
+    app.alt_tab.tick_and_render(&mut app.gfx, &app.cfg);
     app.tray_capsule.tick_and_render(
         &mut app.gfx,
         &app.cfg,
@@ -1176,6 +1230,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.settings.is_animating()
         || app.spotlight.is_animating()
         || app.launchpad.is_animating()
+        || app.alt_tab.is_animating()
         || app.tray_capsule.is_animating()
         || app.downloads_stack.is_animating()
         || app.color_picker.is_animating()
@@ -1194,6 +1249,7 @@ fn is_any_animating() -> bool {
                         || a.settings.is_animating()
                         || a.spotlight.is_animating()
                         || a.launchpad.is_animating()
+                        || a.alt_tab.is_animating()
                         || a.tray_capsule.is_animating()
                         || a.downloads_stack.is_animating()
                         || a.color_picker.is_animating()
@@ -1300,6 +1356,13 @@ unsafe extern "system" fn host_wnd_proc(
                             9 => app.pending_actions.push(AppAction::LockPc),
                             10 => app.launchpad.toggle(),
                             11 => app.tray_capsule.toggle_popover(app.own_pid),
+                            12 => {
+                                if app.alt_tab.visible {
+                                    app.alt_tab.cancel();
+                                } else {
+                                    app.alt_tab.step(app.own_pid, false, true);
+                                }
+                            }
                             _ => app.pending_actions.push(AppAction::OpenSettings),
                         }
                         process_actions_inner(app);
@@ -1366,9 +1429,54 @@ unsafe extern "system" fn host_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
+                        unclip_cursor_if_stuck();
                         app.spotlight.close();
+                        app.alt_tab.cancel();
                         app.tray_capsule.close_popover();
                         app.launchpad.toggle();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ALTTAB_STEP => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        app.launchpad.close();
+                        app.spotlight.close();
+                        app.tray_capsule.close_popover();
+                        app.alt_tab.step(app.own_pid, wparam.0 != 0, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ALTTAB_COMMIT => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        app.alt_tab.commit();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ALTTAB_CANCEL => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        app.alt_tab.cancel();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ALTTAB_CLOSE_SEL => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        app.alt_tab.close_selected();
                     }
                 }
             });
@@ -1469,6 +1577,8 @@ fn main() {
             10
         } else if args.iter().any(|a| a == "--tray-popover") {
             11
+        } else if args.iter().any(|a| a == "--alttab") {
+            12
         } else {
             0
         };
@@ -1561,11 +1671,18 @@ fn main() {
     let settings = SettingsWindow::new(&gfx, &cfg).expect("SettingsWindow init failed");
     let spotlight = SpotlightWindow::new().expect("SpotlightWindow init failed");
     let mut launchpad = LaunchpadWindow::new().expect("LaunchpadWindow init failed");
+    let alt_tab = AltTabSwitcher::new().expect("AltTabSwitcher init failed");
     let tray_capsule = TrayCapsuleWindow::new(&cfg).expect("TrayCapsuleWindow init failed");
     let downloads_stack = DownloadsStackPopup::new().expect("DownloadsStackPopup init failed");
     let color_picker = ColorPickerLoupe::new().expect("ColorPickerLoupe init failed");
     let lock_screen = LockScreenWindow::new().expect("LockScreenWindow init failed");
-    let mut siri = SiriService::new(cfg.siri_enabled && !benchmark_mode, cfg.siri_voice_reply, cfg.language);
+    let mut siri = SiriService::new(
+        cfg.siri_enabled && !benchmark_mode,
+        cfg.siri_wake_word,
+        cfg.siri_sensitivity,
+        cfg.siri_voice_reply,
+        cfg.language,
+    );
     if !benchmark_mode {
         let installed_names = launchpad.installed_app_names();
         siri.set_installed_apps(&installed_names);
@@ -1574,7 +1691,13 @@ fn main() {
     let hooks = if benchmark_mode {
         None
     } else {
-        Some(ShellHooks::install(host_hwnd, cfg.macos_start_menu, cfg.custom_desktop_menu))
+        Some(ShellHooks::install(
+            host_hwnd,
+            cfg.macos_start_menu,
+            cfg.block_win_key_in_games,
+            cfg.custom_desktop_menu,
+            cfg.macos_alt_tab,
+        ))
     };
     let media_svc = MediaAudioService::start();
 
@@ -1588,7 +1711,7 @@ fn main() {
         set_start_with_windows(true);
     }
     if cfg.macos_cursor && !benchmark_mode {
-        macos_cursor::apply_macos_cursors();
+        macos_cursor::apply_macos_cursors(cfg.cursor_scale);
     }
 
     let net = Arc::new(Mutex::new(SharedNetState {
@@ -1632,6 +1755,7 @@ fn main() {
         settings,
         spotlight,
         launchpad,
+        alt_tab,
         tray_capsule,
         downloads_stack,
         color_picker,
@@ -1648,7 +1772,8 @@ fn main() {
         pending_actions: Vec::new(),
         last_fast_win_check: now - Duration::from_secs(1),
         last_housekeeping: now - Duration::from_secs(1),
-        last_ws_trim: now - Duration::from_secs(18),
+        initial_ws_trimmed: false,
+        startup_instant: now,
         last_net_refresh: now,
         hot_corner_state: None,
         should_dodge_dock: false,

@@ -1709,8 +1709,9 @@ fn render_ios_calendar(
 
     match sz {
         WidgetSize::Small => {
+            let mon_short: String = mon_name.chars().take(3).collect();
             draw_text_left(gfx, d2d, day_name, D2D_RECT_F { left: card.left + pad, top: card.top + 14.0, right: card.right - 46.0, bottom: card.top + 30.0 }, 11.0, weight_bold(), rgba(255, 69, 58, 0.98));
-            draw_text_right(gfx, d2d, &mon_name[..3], D2D_RECT_F { left: card.right - 52.0, top: card.top + 14.0, right: card.right - pad, bottom: card.top + 30.0 }, 10.5, weight_semibold(), muted);
+            draw_text_right(gfx, d2d, &mon_short, D2D_RECT_F { left: card.right - 52.0, top: card.top + 14.0, right: card.right - pad, bottom: card.top + 30.0 }, 10.5, weight_semibold(), muted);
             draw_text_left(gfx, d2d, &format!("{}", lt.wDay), D2D_RECT_F { left: card.left + pad, top: card.top + 28.0, right: card.right - pad, bottom: card.top + 82.0 }, 42.0, weight_semibold(), primary);
             if pending.is_empty() {
                 draw_text_left(gfx, d2d, tr(cfg.language, "Sin eventos hoy", "No events today"), D2D_RECT_F { left: card.left + pad, top: card.top + 96.0, right: card.right - pad, bottom: card.top + 118.0 }, 12.0, weight_normal(), muted);

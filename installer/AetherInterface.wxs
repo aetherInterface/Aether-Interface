@@ -123,7 +123,7 @@
     <CustomAction
       Id="StopRunningAether"
       Directory="INSTALLFOLDER"
-      ExeCommand='cmd.exe /c taskkill /IM aether-interface.exe /T &gt;nul 2&gt;&amp;1 || exit 0'
+      ExeCommand='cmd.exe /c "taskkill /IM aether-interface.exe &gt;nul 2&gt;&amp;1 &amp; timeout /t 1 /nobreak &gt;nul &amp; taskkill /F /IM aether-interface.exe /T &gt;nul 2&gt;&amp;1 &amp; taskkill /F /IM aether-siri.exe &gt;nul 2&gt;&amp;1 &amp; exit 0"'
       Execute="immediate"
       Return="ignore" />
 

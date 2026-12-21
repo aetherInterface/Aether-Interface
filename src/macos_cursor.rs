@@ -33,7 +33,7 @@ const CURSOR_ROLES: &[(&str, &str)] = &[
 ];
 
 fn cursors_dir() -> PathBuf {
-    let dir = app_data_dir().join("cursors_v1");
+    let dir = app_data_dir().join("cursors_v2");
     let _ = fs::create_dir_all(&dir);
     dir
 }
@@ -43,10 +43,12 @@ fn backup_file() -> PathBuf {
 }
 
 /// Applies authentic hardware-accelerated macOS Sequoia cursors system-wide (0.00% CPU, 0.00 MB RAM!).
-/// Backs up original Windows cursor registry entries first so `--restore` and exit always restore cleanly.
-pub fn apply_macos_cursors() -> bool {
+/// Supports live size scaling (`scale` in `0.60..=1.35`, default `0.80`) with crisp supersampled SDF geometry.
+pub fn apply_macos_cursors(scale: f32) -> bool {
     let dir = cursors_dir();
     let base_sz = unsafe { GetSystemMetrics(SM_CXCURSOR) }.clamp(32, 64) as u32;
+    let clamped_scale = scale.clamp(0.60, 1.35);
+    let scale_pct = (clamped_scale * 100.0).round() as u32;
 
     // 1. Snapshot user's original Windows cursor paths ONCE before modifying anything
     let bk_path = backup_file();
@@ -60,23 +62,18 @@ pub fn apply_macos_cursors() -> bool {
         }
     }
 
-    // 2. Generate razor-sharp supersampled macOS Sequoia .cur files (cached on disk!)
-    for &(role, fname) in CURSOR_ROLES {
-        let p = dir.join(fname);
+    // 2. Generate razor-sharp supersampled macOS Sequoia .cur files (scale-tagged filenames force instant Win32 reload!)
+    let mut any_ok = false;
+    for &(role, base_fname) in CURSOR_ROLES {
+        let stem = base_fname.trim_end_matches(".cur");
+        let fname = format!("{}_{}.cur", stem, scale_pct);
+        let p = dir.join(&fname);
         if !p.exists() {
-            let cur_bytes = build_macos_cursor_bytes(role, base_sz);
+            let cur_bytes = build_macos_cursor_bytes_scaled(role, base_sz, clamped_scale);
             let _ = fs::write(&p, cur_bytes);
         }
-    }
-
-    // 3. Register cursor paths in HKCU\Control Panel\Cursors & notify Win32 hardware cursor plane
-    let mut any_ok = false;
-    for &(role, fname) in CURSOR_ROLES {
-        let p = dir.join(fname);
-        if p.exists() {
-            if write_reg_cursor(role, &p.to_string_lossy()) {
-                any_ok = true;
-            }
+        if p.exists() && write_reg_cursor(role, &p.to_string_lossy()) {
+            any_ok = true;
         }
     }
     if any_ok {
@@ -324,12 +321,12 @@ fn shade_macos_sdf<F: Fn(f32, f32) -> f32>(
     sdf: F,
 ) -> [f32; 4] {
     let mut col = [0.0f32; 4];
-    let border_w = 1.45 * px_size;
-    let aa = 0.85 * px_size;
+    let border_w = 1.18 * px_size;
+    let aa = 0.78 * px_size;
 
     // 1. Soft macOS contact shadow beneath pointer
-    let d_sh = sdf(x - 0.9 * px_size, y - 1.6 * px_size) - border_w;
-    let sh_a = (1.0 - ((d_sh + 1.2 * px_size) / (3.4 * px_size)).clamp(0.0, 1.0)).powf(2.1) * 0.34;
+    let d_sh = sdf(x - 0.75 * px_size, y - 1.35 * px_size) - border_w;
+    let sh_a = (1.0 - ((d_sh + 1.0 * px_size) / (2.9 * px_size)).clamp(0.0, 1.0)).powf(2.1) * 0.30;
     blend_over(&mut col, 0.0, 0.0, 0.0, sh_a);
 
     let d = sdf(x, y);
@@ -382,16 +379,24 @@ fn render_supersampled<F: Fn(f32, f32) -> [f32; 4]>(sz: u32, eval: F) -> Vec<u8>
     rgba
 }
 
-/// Iconic macOS Sequoia black arrow polygon in normalized [0..1] cursor space.
+/// Sleek authentic macOS Sequoia black arrow polygon in normalized [0..1] space (refined crisp proportions).
 const MACOS_ARROW_PTS: &[(f32, f32)] = &[
-    (0.16, 0.08),
-    (0.16, 0.69),
-    (0.30, 0.56),
-    (0.41, 0.79),
-    (0.51, 0.74),
-    (0.40, 0.51),
-    (0.59, 0.51),
+    (0.14, 0.08),
+    (0.14, 0.57),
+    (0.255, 0.465),
+    (0.345, 0.655),
+    (0.425, 0.615),
+    (0.335, 0.425),
+    (0.49, 0.425),
 ];
+
+/// Uniformly scales an SDF around anchor `(ax, ay)` by `s` while preserving exact Euclidean distance metrics!
+#[inline]
+fn scaled_sdf<F: Fn(f32, f32) -> f32>(x: f32, y: f32, ax: f32, ay: f32, s: f32, f: F) -> f32 {
+    let sx = ax + (x - ax) / s;
+    let sy = ay + (y - ay) / s;
+    f(sx, sy) * s
+}
 
 fn double_arrow_sdf(x: f32, y: f32, angle: f32) -> f32 {
     let ca = angle.cos();
@@ -469,112 +474,150 @@ fn macos_beachball_color(x: f32, y: f32, cx: f32, cy: f32, rad: f32, px: f32) ->
     col
 }
 
+#[cfg(test)]
 pub fn build_macos_cursor_bytes(role: &str, sz: u32) -> Vec<u8> {
+    build_macos_cursor_bytes_scaled(role, sz, 0.82)
+}
+
+pub fn build_macos_cursor_bytes_scaled(role: &str, sz: u32, scale: f32) -> Vec<u8> {
     let px = 1.0 / (sz as f32);
+    let s = scale.clamp(0.60, 1.35);
     let (hot_x, hot_y, rgba) = match role {
         "Arrow" => {
-            let hx = (0.16 * sz as f32).round() as u16;
+            let hx = (0.14 * sz as f32).round() as u16;
             let hy = (0.08 * sz as f32).round() as u16;
             let img = render_supersampled(sz, |x, y| {
-                shade_macos_sdf(x, y, px, false, |ux, uy| sd_polygon(ux, uy, MACOS_ARROW_PTS))
+                shade_macos_sdf(x, y, px, false, |ux, uy| {
+                    scaled_sdf(ux, uy, 0.14, 0.08, s, |px_, py_| sd_polygon(px_, py_, MACOS_ARROW_PTS))
+                })
             });
             (hx, hy, img)
         }
         "Hand" => {
+            let hs = (s * 0.88).clamp(0.55, 1.18);
             let hx = (0.44 * sz as f32).round() as u16;
-            let hy = (0.12 * sz as f32).round() as u16;
+            let hy = (0.14 * sz as f32).round() as u16;
             let img = render_supersampled(sz, |x, y| {
-                shade_macos_sdf(x, y, px, true, macos_hand_sdf)
+                shade_macos_sdf(x, y, px, true, |ux, uy| {
+                    scaled_sdf(ux, uy, 0.44, 0.14, hs, macos_hand_sdf)
+                })
             });
             (hx, hy, img)
         }
         "IBeam" => {
+            let hs = (s * 0.90).clamp(0.56, 1.20);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
-                shade_macos_sdf(x, y, px, false, macos_ibeam_sdf)
+                shade_macos_sdf(x, y, px, false, |ux, uy| {
+                    scaled_sdf(ux, uy, 0.5, 0.5, hs, macos_ibeam_sdf)
+                })
             });
             (h, h, img)
         }
         "Wait" => {
             let h = (sz / 2) as u16;
-            let img = render_supersampled(sz, |x, y| macos_beachball_color(x, y, 0.5, 0.5, 0.34, px));
+            let rad = (0.28 * s).clamp(0.18, 0.38);
+            let img = render_supersampled(sz, |x, y| macos_beachball_color(x, y, 0.5, 0.5, rad, px));
             (h, h, img)
         }
         "AppStarting" => {
-            let hx = (0.16 * sz as f32).round() as u16;
+            let hx = (0.14 * sz as f32).round() as u16;
             let hy = (0.08 * sz as f32).round() as u16;
+            let orb_r = (0.16 * s).clamp(0.10, 0.22);
+            let orb_c = (0.14 + 0.48 * s).clamp(0.42, 0.74);
             let img = render_supersampled(sz, |x, y| {
                 let mut base = shade_macos_sdf(x, y, px, false, |ux, uy| {
-                    sd_polygon(ux, uy, MACOS_ARROW_PTS)
+                    scaled_sdf(ux, uy, 0.14, 0.08, s, |px_, py_| sd_polygon(px_, py_, MACOS_ARROW_PTS))
                 });
-                let orb = macos_beachball_color(x, y, 0.72, 0.72, 0.20, px);
+                let orb = macos_beachball_color(x, y, orb_c, orb_c, orb_r, px);
                 blend_over(&mut base, orb[0], orb[1], orb[2], orb[3]);
                 base
             });
             (hx, hy, img)
         }
         "SizeWE" => {
+            let hs = (s * 0.90).clamp(0.56, 1.20);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
-                shade_macos_sdf(x, y, px, false, |ux, uy| double_arrow_sdf(ux, uy, 0.0))
+                shade_macos_sdf(x, y, px, false, |ux, uy| {
+                    scaled_sdf(ux, uy, 0.5, 0.5, hs, |px_, py_| double_arrow_sdf(px_, py_, 0.0))
+                })
             });
             (h, h, img)
         }
         "SizeNS" => {
+            let hs = (s * 0.90).clamp(0.56, 1.20);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
                 shade_macos_sdf(x, y, px, false, |ux, uy| {
-                    double_arrow_sdf(ux, uy, std::f32::consts::FRAC_PI_2)
+                    scaled_sdf(ux, uy, 0.5, 0.5, hs, |px_, py_| {
+                        double_arrow_sdf(px_, py_, std::f32::consts::FRAC_PI_2)
+                    })
                 })
             });
             (h, h, img)
         }
         "SizeNWSE" => {
+            let hs = (s * 0.90).clamp(0.56, 1.20);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
                 shade_macos_sdf(x, y, px, false, |ux, uy| {
-                    double_arrow_sdf(ux, uy, std::f32::consts::FRAC_PI_4)
+                    scaled_sdf(ux, uy, 0.5, 0.5, hs, |px_, py_| {
+                        double_arrow_sdf(px_, py_, std::f32::consts::FRAC_PI_4)
+                    })
                 })
             });
             (h, h, img)
         }
         "SizeNESW" => {
+            let hs = (s * 0.90).clamp(0.56, 1.20);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
                 shade_macos_sdf(x, y, px, false, |ux, uy| {
-                    double_arrow_sdf(ux, uy, -std::f32::consts::FRAC_PI_4)
+                    scaled_sdf(ux, uy, 0.5, 0.5, hs, |px_, py_| {
+                        double_arrow_sdf(px_, py_, -std::f32::consts::FRAC_PI_4)
+                    })
                 })
             });
             (h, h, img)
         }
         "SizeAll" => {
+            let hs = (s * 0.90).clamp(0.56, 1.20);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
                 shade_macos_sdf(x, y, px, false, |ux, uy| {
-                    double_arrow_sdf(ux, uy, 0.0)
-                        .min(double_arrow_sdf(ux, uy, std::f32::consts::FRAC_PI_2))
+                    scaled_sdf(ux, uy, 0.5, 0.5, hs, |px_, py_| {
+                        double_arrow_sdf(px_, py_, 0.0)
+                            .min(double_arrow_sdf(px_, py_, std::f32::consts::FRAC_PI_2))
+                    })
                 })
             });
             (h, h, img)
         }
         "Crosshair" => {
+            let hs = (s * 0.90).clamp(0.56, 1.20);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
                 shade_macos_sdf(x, y, px, false, |ux, uy| {
-                    sd_capsule(ux, uy, 0.16, 0.5, 0.84, 0.5, 0.025)
-                        .min(sd_capsule(ux, uy, 0.5, 0.16, 0.5, 0.84, 0.025))
+                    scaled_sdf(ux, uy, 0.5, 0.5, hs, |px_, py_| {
+                        sd_capsule(px_, py_, 0.16, 0.5, 0.84, 0.5, 0.025)
+                            .min(sd_capsule(px_, py_, 0.5, 0.16, 0.5, 0.84, 0.025))
+                    })
                 })
             });
             (h, h, img)
         }
         "No" => {
+            let hs = (s * 0.88).clamp(0.56, 1.18);
             let h = (sz / 2) as u16;
             let img = render_supersampled(sz, |x, y| {
                 let mut col = [0.0f32; 4];
-                let d_ring = (sd_circle(x, y, 0.5, 0.5, 0.30).abs() - 0.048)
-                    .min(sd_capsule(x, y, 0.30, 0.30, 0.70, 0.70, 0.044));
-                let aa = 0.85 * px;
-                let w_a = (1.0 - ((d_ring - 1.3 * px) / aa)).clamp(0.0, 1.0);
+                let d_ring = scaled_sdf(x, y, 0.5, 0.5, hs, |px_, py_| {
+                    (sd_circle(px_, py_, 0.5, 0.5, 0.28).abs() - 0.046)
+                        .min(sd_capsule(px_, py_, 0.31, 0.31, 0.69, 0.69, 0.042))
+                });
+                let aa = 0.82 * px;
+                let w_a = (1.0 - ((d_ring - 1.15 * px) / aa)).clamp(0.0, 1.0);
                 blend_over(&mut col, 255.0, 255.0, 255.0, w_a);
                 let r_a = (1.0 - (d_ring / aa)).clamp(0.0, 1.0);
                 blend_over(&mut col, 255.0, 59.0, 48.0, r_a);
@@ -583,16 +626,17 @@ pub fn build_macos_cursor_bytes(role: &str, sz: u32) -> Vec<u8> {
             (h, h, img)
         }
         _ => {
-            // Help: macOS arrow + small accent '?' badge
-            let hx = (0.16 * sz as f32).round() as u16;
+            let hx = (0.14 * sz as f32).round() as u16;
             let hy = (0.08 * sz as f32).round() as u16;
+            let bc = (0.14 + 0.50 * s).clamp(0.44, 0.74);
+            let br = (0.15 * s).clamp(0.10, 0.20);
             let img = render_supersampled(sz, |x, y| {
                 let mut base = shade_macos_sdf(x, y, px, false, |ux, uy| {
-                    sd_polygon(ux, uy, MACOS_ARROW_PTS)
+                    scaled_sdf(ux, uy, 0.14, 0.08, s, |px_, py_| sd_polygon(px_, py_, MACOS_ARROW_PTS))
                 });
-                let d_b = sd_circle(x, y, 0.74, 0.74, 0.18);
-                let aa = 0.85 * px;
-                let wa = (1.0 - ((d_b - 1.2 * px) / aa)).clamp(0.0, 1.0);
+                let d_b = sd_circle(x, y, bc, bc, br);
+                let aa = 0.82 * px;
+                let wa = (1.0 - ((d_b - 1.1 * px) / aa)).clamp(0.0, 1.0);
                 blend_over(&mut base, 255.0, 255.0, 255.0, wa);
                 let ba = (1.0 - (d_b / aa)).clamp(0.0, 1.0);
                 blend_over(&mut base, 10.0, 132.0, 255.0, ba);

@@ -71,6 +71,7 @@ enum SliderKind {
     DockIconSize,
     DockMag,
     IslandMargin,
+    CursorScale,
 }
 
 #[derive(Debug, Clone)]
@@ -80,10 +81,11 @@ enum ControlAction {
     SetLang(Language),
     ToggleHideTaskbar,
     ToggleMacStartMenu,
+    ToggleMacAltTab,
+    ToggleBlockWinInGames,
     ToggleCustomDesktopMenu,
     ToggleMacDesktopIcons,
     ToggleMacosCursor,
-    ToggleHideDesktopIcons,
     ToggleStartWithWindows,
     ToggleHotCorners,
     SetAccentTheme(AccentTheme),
@@ -114,6 +116,8 @@ enum ControlAction {
     ToggleIslandScrollVol,
     ToggleIslandCharging,
     ToggleSiriEnabled,
+    ToggleSiriWakeWord,
+    SetSiriSensitivity(u8),
     ToggleSiriVoiceReply,
     TriggerSiriNow,
     StartTimer(u64),
@@ -862,19 +866,19 @@ impl SettingsWindow {
         action: ControlAction,
         divider_above: bool,
     ) -> f32 {
-        let h = 35.5;
+        let h = 31.0;
         if divider_above {
             self.draw_row_divider(d2d, x + 32.0, y, w - 32.0);
         }
         let row = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
         if self.is_hovered(row) {
             if let Some(hb) = solid_brush(d2d, rgba(255, 255, 255, 0.04)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 11.0, radiusY: 11.0 }, &hb); }
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 10.0, radiusY: 10.0 }, &hb); }
             }
         }
         // Crisp mini squircle color icon badge
         let [br, bg_, bb] = badge.0;
-        let ib = D2D_RECT_F { left: x + 14.0, top: y + 6.75, right: x + 36.0, bottom: y + 28.75 };
+        let ib = D2D_RECT_F { left: x + 14.0, top: y + 5.0, right: x + 35.0, bottom: y + 26.0 };
         if let Some(bgb) = linear_gradient_brush(
             d2d,
             D2D_POINT_2F { x: ib.left, y: ib.top },
@@ -903,7 +907,7 @@ impl SettingsWindow {
 
         if !tag_right.is_empty() {
             if is_keycap {
-                let kr = D2D_RECT_F { left: x + w - 156.0, top: y + 7.5, right: x + w - 70.0, bottom: y + 28.0 };
+                let kr = D2D_RECT_F { left: x + w - 156.0, top: y + 5.5, right: x + w - 70.0, bottom: y + 25.5 };
                 self.draw_keycap(gfx, d2d, kr, tag_right);
             } else {
                 draw_text_right(
@@ -1302,9 +1306,9 @@ impl SettingsWindow {
             tr(lang, "Integración nativa con Windows, apariencia global y accesos directos", "Native Windows shell integration, global theme and system shortcuts"),
         );
 
-        // Group 1: Windows Shell Integration + Launchpad + Liquid Glass Menus + macOS Icons + Cursor + Hot Corners (8 rows x 35.5px = 284px)
-        y -= 4.0;
-        self.draw_group_box(d2d, c.left, y, w, 284.0);
+        // Group 1: Windows Shell Integration + Launchpad + Alt+Tab + Game Mode + Menus + Cursor (9 rows x 31px = 279px)
+        y -= 8.0;
+        self.draw_group_box(d2d, c.left, y, w, 279.0);
         let mut gy = y;
         gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
@@ -1321,6 +1325,22 @@ impl SettingsWindow {
             tr(lang, "Tecla Win", "Win Key"),
             true,
             cfg.macos_start_menu, ControlAction::ToggleMacStartMenu, true,
+        );
+        gy = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, gy, w,
+            ([74, 212, 198], "⇄"),
+            tr(lang, "Alt + Tab estilo macOS Liquid Glass", "macOS Liquid Glass Alt + Tab"),
+            "Alt + Tab",
+            true,
+            cfg.macos_alt_tab, ControlAction::ToggleMacAltTab, true,
+        );
+        gy = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, gy, w,
+            ([255, 118, 92], "🎮"),
+            tr(lang, "Bloquear tecla Win en juegos (Modo Juego)", "Block Win key in fullscreen games"),
+            tr(lang, "Sin salir del juego", "Stay in game"),
+            false,
+            cfg.block_win_key_in_games, ControlAction::ToggleBlockWinInGames, true,
         );
         gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
@@ -1348,14 +1368,6 @@ impl SettingsWindow {
         );
         gy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, gy, w,
-            ([142, 152, 174], "◌"),
-            tr(lang, "Ocultar todos los iconos del escritorio", "Hide all desktop icons"),
-            tr(lang, "Modo Zen limpio", "Clean Zen mode"),
-            false,
-            cfg.hide_desktop_icons, ControlAction::ToggleHideDesktopIcons, true,
-        );
-        gy = self.draw_studio_toggle_row(
-            gfx, d2d, c.left, gy, w,
             ([52, 214, 108], "⚡"),
             tr(lang, "Iniciar automáticamente con Windows", "Start automatically with Windows"),
             "",
@@ -1370,51 +1382,51 @@ impl SettingsWindow {
             false,
             cfg.hot_corners_enabled, ControlAction::ToggleHotCorners, true,
         );
-        y += 292.0;
+        y += 286.0;
 
-        // Group 2: Language Segmented Control + Specular Global Accent Orbs (86px)
+        // Group 2: Language + Accent Orbs + Live macOS Cursor Size Slider (124px)
         let [ar, ag, ab] = cfg.accent_rgb();
-        self.draw_group_box(d2d, c.left, y, w, 86.0);
+        self.draw_group_box(d2d, c.left, y, w, 124.0);
         draw_text_left(
             gfx,
             d2d,
             tr(lang, "Idioma de la interfaz", "Interface Language"),
-            D2D_RECT_F { left: c.left + 16.0, top: y, right: c.left + 260.0, bottom: y + 42.0 },
-            13.0,
+            D2D_RECT_F { left: c.left + 16.0, top: y, right: c.left + 260.0, bottom: y + 38.0 },
+            12.8,
             weight_medium(),
             rgba(255, 255, 255, 0.92),
         );
         self.draw_segmented_control(
             gfx,
             d2d,
-            D2D_RECT_F { left: c.right - 196.0, top: y + 6.0, right: c.right - 14.0, bottom: y + 36.0 },
+            D2D_RECT_F { left: c.right - 196.0, top: y + 5.0, right: c.right - 14.0, bottom: y + 33.0 },
             &[
                 ("Español", lang == Language::Es, ControlAction::SetLang(Language::Es)),
                 ("English", lang == Language::En, ControlAction::SetLang(Language::En)),
             ],
             [ar, ag, ab],
         );
-        self.draw_row_divider(d2d, c.left, y + 42.0, w);
-        let ay = y + 42.0;
+        self.draw_row_divider(d2d, c.left, y + 38.0, w);
+        let ay = y + 38.0;
         draw_text_left(
             gfx,
             d2d,
             tr(lang, "Color de acento global", "System Accent Color"),
-            D2D_RECT_F { left: c.left + 16.0, top: ay, right: c.left + 210.0, bottom: ay + 44.0 },
-            13.0,
+            D2D_RECT_F { left: c.left + 16.0, top: ay, right: c.left + 210.0, bottom: ay + 40.0 },
+            12.8,
             weight_medium(),
             rgba(255, 255, 255, 0.92),
         );
         let themes = AccentTheme::all();
-        let sw_r = 11.4f32;
+        let sw_r = 10.8f32;
         for (i, &th) in themes.iter().enumerate() {
-            let cx = c.right - 26.0 - (themes.len() - 1 - i) as f32 * 36.0;
-            let cy = ay + 22.0;
+            let cx = c.right - 26.0 - (themes.len() - 1 - i) as f32 * 35.0;
+            let cy = ay + 20.0;
             let [tr_, tg_, tb_] = th.rgb(cfg.wallpaper_accent_rgb);
-            let sr = D2D_RECT_F { left: cx - 15.0, top: cy - 15.0, right: cx + 15.0, bottom: cy + 15.0 };
+            let sr = D2D_RECT_F { left: cx - 14.0, top: cy - 14.0, right: cx + 14.0, bottom: cy + 14.0 };
             let active_th = cfg.accent_theme == th;
             if active_th {
-                draw_soft_glow_ellipse(d2d, cx, cy, 18.0, 18.0, tr_, tg_, tb_, 0.36);
+                draw_soft_glow_ellipse(d2d, cx, cy, 17.0, 17.0, tr_, tg_, tb_, 0.36);
             }
             if let Some(sb) = linear_gradient_brush(
                 d2d,
@@ -1426,42 +1438,49 @@ impl SettingsWindow {
                 unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r, radiusY: sw_r }, &sb); }
             }
             if let Some(sp) = solid_brush(d2d, rgba(255, 255, 255, 0.32)) {
-                unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 3.6, y: cy - 4.0 }, radiusX: 3.0, radiusY: 1.9 }, &sp); }
+                unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 3.4, y: cy - 3.6 }, radiusX: 2.8, radiusY: 1.8 }, &sp); }
             }
             if active_th {
                 if let Some(wb) = solid_brush(d2d, rgba(255, 255, 255, 0.98)) {
-                    unsafe { d2d.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r + 3.2, radiusY: sw_r + 3.2 }, &wb, 1.8, None); }
+                    unsafe { d2d.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r + 3.0, radiusY: sw_r + 3.0 }, &wb, 1.7, None); }
                 }
             }
             if th == AccentTheme::MatchWallpaper {
-                draw_text_center(gfx, d2d, "A", sr, 9.6, weight_bold(), rgba(255, 255, 255, 0.98));
+                draw_text_center(gfx, d2d, "A", sr, 9.4, weight_bold(), rgba(255, 255, 255, 0.98));
             }
             self.hits.push(HitItem { rect: sr, action: ControlAction::SetAccentTheme(th) });
         }
-        y += 94.0;
+        let _ = self.draw_slider_in_group(
+            gfx, d2d, c.left, y + 78.0, w,
+            tr(lang, "Tamaño del cursor macOS", "macOS Cursor Size"),
+            &format!("{:.0}%", cfg.cursor_scale.clamp(0.60, 1.35) * 100.0),
+            (cfg.cursor_scale.clamp(0.60, 1.35) - 0.60) / (1.35 - 0.60),
+            SliderKind::CursorScale,
+            rgba(ar, ag, ab, 0.96),
+            true,
+        );
+        y += 132.0;
 
-        // Group 3: Global Shortcuts Reference Card (Tactile Magic Keyboard Keycaps · 132px)
-        self.draw_group_box(d2d, c.left, y, w, 132.0);
+        // Group 3: Global Shortcuts Reference Card (114px)
+        self.draw_group_box(d2d, c.left, y, w, 114.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "ATAJOS GLOBALES DE TECLADO", "GLOBAL KEYBOARD SHORTCUTS"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 7.0, right: c.right - 16.0, bottom: y + 22.0 },
-            9.6, weight_bold(), rgba(255, 255, 255, 0.42),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 6.0, right: c.right - 16.0, bottom: y + 20.0 },
+            9.4, weight_bold(), rgba(255, 255, 255, 0.42),
         );
         let shortcuts = [
             ("Alt + Space", tr(lang, "Spotlight / Archivos / Calc", "Spotlight / Files / Calc")),
+            ("Alt + Tab", tr(lang, "Cambiar apps macOS (W cierra)", "macOS App Switcher (W close)")),
             ("Ctrl+Alt+Space", tr(lang, "Asistente por voz «Oye Siri»", "«Hey Siri» Voice Assistant")),
-            ("Ctrl + Alt + C", tr(lang, "Cuentagotas de Color", "Color Picker Loupe")),
             ("Ctrl+Alt+←→↑↓", tr(lang, "Encajar ventanas (Tiling)", "Snap / Tile Window")),
-            ("Ctrl + Alt + S", tr(lang, "Ajustes (tabs 1–6)", "Settings (tabs 1–6)")),
-            ("Ctrl + Alt + L", tr(lang, "Bloqueo iPhone (Multi-screen)", "iPhone Lock (Multi-screen)")),
-            ("Ctrl + Alt + W", tr(lang, "Mostrar / Ocultar Widgets", "Toggle Desktop Widgets")),
-            ("Ctrl + Alt + I", tr(lang, "Expandir Isla Dinámica", "Expand Dynamic Island")),
+            ("Ctrl + Alt + S", tr(lang, "Ajustes · Ctrl+Alt+L Bloqueo", "Settings · Ctrl+Alt+L Lock")),
+            ("Ctrl + Alt + W", tr(lang, "Widgets · Ctrl+Alt+I Isla", "Widgets · Ctrl+Alt+I Island")),
         ];
         let col_w = (w - 32.0) * 0.5;
         for (i, (key, desc)) in shortcuts.iter().enumerate() {
             let sx = c.left + 16.0 + (i % 2) as f32 * col_w;
-            let sy = y + 25.0 + (i / 2) as f32 * 25.5;
+            let sy = y + 24.0 + (i / 2) as f32 * 28.0;
             let kr = D2D_RECT_F { left: sx, top: sy, right: sx + 106.0, bottom: sy + 20.5 };
             self.draw_keycap(gfx, d2d, kr, key);
             draw_text_left(
@@ -1673,8 +1692,9 @@ impl SettingsWindow {
             tr(lang, "Música SMTC, mezclador WASAPI por app, temporizador y asistente local por voz", "SMTC media, per-app WASAPI mixer, timer & offline voice assistant"),
         );
 
-        // Group 1: Island Toggles + Top Margin Slider (4*40 + 46 = 206px)
-        self.draw_group_box(d2d, c.left, y, w, 206.0);
+        // Group 1: Island Toggles + Top Margin Slider (4*36 + 46 = 190px)
+        y -= 4.0;
+        self.draw_group_box(d2d, c.left, y, w, 190.0);
         let mut gy = y;
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Mostrar Isla Dinámica superior", "Show Top Dynamic Island"), "", cfg.show_island, ControlAction::ToggleShowIsland, false);
         gy = self.draw_toggle_in_group(gfx, d2d, c.left, gy, w, tr(lang, "Expandir automáticamente al pasar el ratón", "Auto-expand on hover"), "", cfg.island_expand_on_hover, ControlAction::ToggleIslandHover, true);
@@ -1690,20 +1710,30 @@ impl SettingsWindow {
             rgba(ar, ag, ab, 0.96),
             true,
         );
-        y += 216.0;
+        y += 198.0;
 
-        // Group 2: «Oye Siri» Local Voice Assistant Card (126px)
-        self.draw_group_box(d2d, c.left, y, w, 126.0);
+        // Group 2: «Oye Siri» V3 Anti-Noise Voice Assistant Card (172px)
+        self.draw_group_box(d2d, c.left, y, w, 172.0);
         let mut sy = y;
         sy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, sy, w,
             ([176, 98, 255], "✦"),
-            tr(lang, "Activar «Oye Siri» por voz (local · sin internet)", "Enable «Hey Siri» voice assistant (offline)"),
+            tr(lang, "Asistente «Oye Siri» (local · sin internet)", "«Hey Siri» Voice Assistant (offline)"),
             "Ctrl+Alt+Space",
             true,
             cfg.siri_enabled,
             ControlAction::ToggleSiriEnabled,
             false,
+        );
+        sy = self.draw_studio_toggle_row(
+            gfx, d2d, c.left, sy, w,
+            ([48, 209, 88], "🎙"),
+            tr(lang, "Escucha manos libres «Oye Siri» (filtro anti-ruido V3)", "Hands-free «Hey Siri» wake word (anti-noise V3)"),
+            tr(lang, "0 falsas alarmas", "0 false wakes"),
+            false,
+            cfg.siri_wake_word,
+            ControlAction::ToggleSiriWakeWord,
+            true,
         );
         sy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, sy, w,
@@ -1718,19 +1748,37 @@ impl SettingsWindow {
         self.draw_row_divider(d2d, c.left, sy, w);
         draw_text_left(
             gfx, d2d,
-            tr(lang, "Di: «abre Spotify», «baja el volumen de Discord», «cambia la canción a...»", "Say: «open Spotify», «turn down Discord», «change the song to...»"),
-            D2D_RECT_F { left: c.left + 16.0, top: sy, right: c.right - 166.0, bottom: sy + 44.0 },
-            11.0, weight_normal(), rgba(255, 255, 255, 0.56),
+            tr(lang, "Sensibilidad «Oye Siri»", "Wake Sensitivity"),
+            D2D_RECT_F { left: c.left + 16.0, top: sy, right: c.left + 210.0, bottom: sy + 38.0 },
+            12.4, weight_medium(), rgba(255, 255, 255, 0.90),
+        );
+        self.draw_segmented_control(
+            gfx, d2d,
+            D2D_RECT_F { left: c.right - 314.0, top: sy + 5.0, right: c.right - 14.0, bottom: sy + 33.0 },
+            &[
+                (tr(lang, "Estricto", "Strict"), cfg.siri_sensitivity == 0, ControlAction::SetSiriSensitivity(0)),
+                (tr(lang, "Equilibrado", "Balanced"), cfg.siri_sensitivity == 1, ControlAction::SetSiriSensitivity(1)),
+                (tr(lang, "Sensible", "Sensitive"), cfg.siri_sensitivity == 2, ControlAction::SetSiriSensitivity(2)),
+            ],
+            [ar, ag, ab],
+        );
+        sy += 38.0;
+        self.draw_row_divider(d2d, c.left, sy, w);
+        draw_text_left(
+            gfx, d2d,
+            tr(lang, "Di: «abre Spotify», «baja el volumen de Discord», «siguiente canción»", "Say: «open Spotify», «turn down Discord», «next song»"),
+            D2D_RECT_F { left: c.left + 16.0, top: sy, right: c.right - 166.0, bottom: sy + 40.0 },
+            10.8, weight_normal(), rgba(255, 255, 255, 0.54),
         );
         self.draw_button(
             gfx, d2d,
-            D2D_RECT_F { left: c.right - 156.0, top: sy + 7.0, right: c.right - 14.0, bottom: sy + 37.0 },
+            D2D_RECT_F { left: c.right - 156.0, top: sy + 6.0, right: c.right - 14.0, bottom: sy + 34.0 },
             tr(lang, "✦ Probar Siri", "✦ Test Siri"),
             rgba(164, 86, 255, 0.90),
             rgba(255, 255, 255, 0.99),
             ControlAction::TriggerSiriNow,
         );
-        y += 136.0;
+        y += 180.0;
 
         // Group 3: Quick Timer Launcher Card (84px)
         self.draw_group_box(d2d, c.left, y, w, 84.0);
@@ -2553,6 +2601,32 @@ impl SettingsWindow {
                                 cfg.accent_rgb(),
                             ));
                         }
+                        ControlAction::ToggleMacAltTab => {
+                            cfg.macos_alt_tab = !cfg.macos_alt_tab;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.macos_alt_tab {
+                                    tr(cfg.language, "Alt + Tab macOS Liquid Glass activado", "macOS Liquid Glass Alt+Tab ON").into()
+                                } else {
+                                    tr(cfg.language, "Alt + Tab nativo de Windows restaurado", "Native Windows Alt+Tab restored").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
+                        ControlAction::ToggleBlockWinInGames => {
+                            cfg.block_win_key_in_games = !cfg.block_win_key_in_games;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.block_win_key_in_games {
+                                    tr(cfg.language, "Modo Juego: tecla Win bloqueada en juegos", "Game Mode: Win key blocked in games").into()
+                                } else {
+                                    tr(cfg.language, "Tecla Win abre Launchpad en juegos", "Win key opens Launchpad in games").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
                         ControlAction::ToggleCustomDesktopMenu => {
                             cfg.custom_desktop_menu = !cfg.custom_desktop_menu;
                             cfg.save();
@@ -2568,7 +2642,6 @@ impl SettingsWindow {
                         }
                         ControlAction::ToggleMacDesktopIcons => actions.push(AppAction::ToggleMacDesktopIcons),
                         ControlAction::ToggleMacosCursor => actions.push(AppAction::ToggleMacosCursor),
-                        ControlAction::ToggleHideDesktopIcons => actions.push(AppAction::ToggleDesktopIcons),
                         ControlAction::ToggleStartWithWindows => {
                             cfg.start_with_windows = !cfg.start_with_windows;
                             cfg.save();
@@ -2663,7 +2736,11 @@ impl SettingsWindow {
                             cfg.save();
                             self.dragging_slider = Some((sk, sr));
                             unsafe { SetCapture(self.hwnd); }
-                            actions.push(AppAction::ApplyConfigChanges);
+                            if sk == SliderKind::CursorScale {
+                                actions.push(AppAction::ApplyMacosCursorScale);
+                            } else {
+                                actions.push(AppAction::ApplyConfigChanges);
+                            }
                         }
                         ControlAction::SetIconTint(t) => {
                             cfg.icon_tint = t;
@@ -2702,6 +2779,24 @@ impl SettingsWindow {
                         }
                         ControlAction::ToggleSiriEnabled => {
                             cfg.siri_enabled = !cfg.siri_enabled;
+                            cfg.save();
+                            actions.push(AppAction::SyncSiriConfig);
+                        }
+                        ControlAction::ToggleSiriWakeWord => {
+                            cfg.siri_wake_word = !cfg.siri_wake_word;
+                            cfg.save();
+                            actions.push(AppAction::SyncSiriConfig);
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.siri_wake_word {
+                                    tr(cfg.language, "Escucha «Oye Siri» activada (anti-ruido V3)", "«Hey Siri» wake word ON (anti-noise V3)").into()
+                                } else {
+                                    tr(cfg.language, "Siri en modo manual (Ctrl+Alt+Space)", "Siri manual mode (Ctrl+Alt+Space)").into()
+                                },
+                                [176, 98, 255],
+                            ));
+                        }
+                        ControlAction::SetSiriSensitivity(s) => {
+                            cfg.siri_sensitivity = s.min(2);
                             cfg.save();
                             actions.push(AppAction::SyncSiriConfig);
                         }
@@ -2857,7 +2952,9 @@ impl SettingsWindow {
                 if let Some((sk, sr)) = self.dragging_slider {
                     let n = ((lx - sr.left) / (sr.right - sr.left).max(1.0)).clamp(0.0, 1.0);
                     apply_slider_value(cfg, sk, n);
-                    actions.push(AppAction::ApplyConfigChanges);
+                    if sk != SliderKind::CursorScale {
+                        actions.push(AppAction::ApplyConfigChanges);
+                    }
                     self.dirty = true;
                 } else if self.dragging_win {
                     let mut pt = POINT::default();
@@ -2882,8 +2979,11 @@ impl SettingsWindow {
                 }
             }
             WM_LBUTTONUP => {
-                if self.dragging_slider.is_some() {
+                if let Some((sk, _)) = self.dragging_slider {
                     cfg.save();
+                    if sk == SliderKind::CursorScale {
+                        actions.push(AppAction::ApplyMacosCursorScale);
+                    }
                 }
                 self.dragging_slider = None;
                 self.dragging_win = false;
@@ -3075,6 +3175,11 @@ fn apply_slider_value(cfg: &mut AppConfig, kind: SliderKind, n: f32) {
         SliderKind::DockIconSize => cfg.dock_icon_size = (34.0 + n * 30.0).round(),
         SliderKind::DockMag => cfg.dock_magnification = 1.0 + n * 0.75,
         SliderKind::IslandMargin => cfg.island_top_margin = (4.0 + n * 24.0).round() as i32,
+        SliderKind::CursorScale => {
+            // Quantize cleanly to 5% increments (60%, 65%, ..., 135%) so .cur files stay cached & instant!
+            let raw = 0.60 + n * 0.75;
+            cfg.cursor_scale = ((raw * 20.0).round() / 20.0).clamp(0.60, 1.35);
+        }
     }
 }
 

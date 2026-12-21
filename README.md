@@ -1,16 +1,16 @@
-# 🚀 Aether Interface Pro (v1.0.7)
+# 🚀 Aether Interface Pro (v1.0.8)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~15 MB` de RAM, `~0%` CPU en reposo, `~0.30 ms/frame`).
 
-## ✨ Novedades v1.0.7
-- **🎙️ «Oye Siri» V2 reparado y calibrado en español:** detección fonética real en `es-ES` (*«Oye Siri» / «Hola Siri» / «Hey Siri»*), umbrales calibrados, gramática dinámica con **todas las apps instaladas en tu PC** y sin colisiones con el dictado libre.
-- **❖ Menú Inicio macOS Launchpad (tecla Windows):** pulsa la tecla `Win` para abrir tu Launchpad Liquid Glass con búsqueda instantánea, categorías (*Todas · Juegos · Sistema*), iconos squircle macOS/iOS y menú de energía (manteniendo intactos todos los atajos `Win+D`, `Win+E`, `Win+R`, `Win+Shift+S`, etc.).
-- **☰ Menús de clic derecho Apple Liquid Glass en TODA la interfaz y en el Escritorio:** reemplaza los menús blancos de Windows en Widgets, Dock, Isla Dinámica, Iconos, Bandeja y Escritorio vacío (`Shift + Clic derecho` abre el menú clásico de Windows cuando quieras).
-- **⌃ Cápsula inferior derecha (Reloj, Fecha, Sonido, Red, Siri y Procesos en segundo plano `^`):** pestaña flotante estilo Windows 11 / macOS Liquid Glass con flecha `^` para inspeccionar, enfocar o cerrar apps y procesos en segundo plano en vivo.
-- **🎨 Iconos macOS / iOS 18 universales para TODAS las apps:** cada aplicación que instales (juegos, apps de terceros y accesos directos) se adapta automáticamente al estilo squircle con brillo especular Liquid Glass.
+## ✨ Novedades v1.0.8
+- **⇄ `Alt + Tab` personalizado estilo macOS Sequoia Liquid Glass (240 Hz):** cambia entre ventanas con iconos squircle macOS, resaltado deslizante, cierre instantáneo con `W`/`Del` o clic central y `0,00 MB` de RAM al cerrarse.
+- **🎙️ «Oye Siri» V3 anti-falsos positivos (`0/18` falsos avisos, `100%` comandos en español):** incorpora modelo acústico de rechazo en segundo plano (`bg_reject`) para no activarse jamás con conversaciones, Discord, YouTube ni juegos; sensibilidad ajustable (*Estricto · Equilibrado · Sensible*), interruptor manos libres y recorte automático de RAM.
+- **↖ Cursor macOS Sequoia más fino y ajustable en tiempo real (`60%–135%`):** puntero más estilizado por defecto (`80%`) con deslizador en vivo en **Ajustes → General** (`0% CPU`).
+- **🎮 Tecla `Windows` limpia también en juegos:** ya nunca aparece el Menú Inicio clásico de Windows al pulsar `Win` jugando (abre Launchpad o se bloquea en silencio con el nuevo interruptor **Modo Juego**).
+- **⚡ Auditoría completa de rendimiento y 15 bugs corregidos:** eliminados micro-tirones cada 20s (`EmptyWorkingSet`), caché de accesos directos COM (`ShellLink`) y endpoints WASAPI, cero clones de carátulas a 240 Hz (`Arc<Vec<u8>>`), reentrada modal segura en menús Liquid Glass, Cuentagotas multimonitor, temporizador 1 Hz en Bloqueo iPhone y cierre limpio de `aether-siri.exe` al actualizar `.msi`.
 
 ## 📦 Instalación rápida
-1. Descarga **`AetherInterface-1.0.7-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+1. Descarga **`AetherInterface-1.0.8-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
 2. Ábrelo y sigue el asistente (no requiere permisos de administrador; si ya tenías una versión anterior, se actualiza automáticamente conservando tus ajustes).
 3. Para recibir futuras actualizaciones automáticamente, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones**.
 

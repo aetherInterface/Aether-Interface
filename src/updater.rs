@@ -9,9 +9,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Networking::WinHttp::{
     WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
     WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-    WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_CONTENT_LENGTH,
-    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+    WINHTTP_ADDREQ_FLAG_ADD, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -459,7 +459,13 @@ fn launch_msi_upgrade_helper(msi_path: &Path) -> Result<(), String> {
 
     let script = format!(
         "@echo off\r\n\
-         timeout /t 1 /nobreak >nul\r\n\
+         for /L %%i in (1,1,12) do (\r\n\
+             tasklist /FI \"IMAGENAME eq aether-interface.exe\" 2>nul | find /I \"aether-interface.exe\" >nul || goto :do_install\r\n\
+             timeout /t 1 /nobreak >nul\r\n\
+         )\r\n\
+         taskkill /F /IM aether-interface.exe /T >nul 2>&1\r\n\
+         :do_install\r\n\
+         taskkill /F /IM aether-siri.exe >nul 2>&1\r\n\
          msiexec /i \"{msi}\" /passive /norestart\r\n\
          if exist \"%LOCALAPPDATA%\\Programs\\Aether Interface Pro\\aether-interface.exe\" (\r\n\
              start \"\" \"%LOCALAPPDATA%\\Programs\\Aether Interface Pro\\aether-interface.exe\"\r\n\
@@ -578,6 +584,7 @@ where
         if h_session.is_null() {
             return Err("No se pudo iniciar WinHTTP".to_string());
         }
+        let _ = WinHttpSetTimeouts(h_session, 8000, 10000, 15000, 30000);
         let whost = wide(&host);
         let h_connect = WinHttpConnect(h_session, PCWSTR(whost.as_ptr()), port, 0);
         if h_connect.is_null() {

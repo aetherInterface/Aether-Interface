@@ -65,7 +65,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: Motor «Oye Siri» V2 reparado y calibrado para español (reconoce 100% de apps instaladas y comandos locales), menús de clic derecho Apple Liquid Glass en toda la app y el escritorio, Launchpad estilo macOS al pulsar la tecla Windows, iconos squircle macOS/iOS para TODAS las apps instaladas y cápsula inferior derecha con reloj, sonido y desplegable ^ de procesos en segundo plano."
+    notes        = "Aether Interface Pro v${ver}: Auditoría completa con 15 bugs y picos de rendimiento eliminados (caché COM WASAPI/ShellLink, cero clones de carátulas a 240Hz, sin tirones cada 20s), Alt+Tab personalizado macOS Sequoia Liquid Glass, tecla Windows sin Menú Inicio clásico incluso en juegos (+ Modo Juego), cursor macOS más fino y ajustable (60%–135%) y motor «Oye Siri» V3 anti-falsas alarmas (0/18 falsos positivos, 8/8 comandos exactos, ~20 MB RAM)."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

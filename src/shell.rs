@@ -58,6 +58,10 @@ use crate::gfx::wide;
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static DESKTOP_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
+/// Caches resolved Windows Taskbar `.lnk` shortcuts by folder signature `(count, max_mtime)` so
+/// 900ms Dock refreshes do ZERO COM `ShellLink` disk I/O on the main UI thread!
+static TASKBAR_PIN_CACHE: Mutex<Option<((usize, u64), Vec<(String, String, String)>)>> =
+    Mutex::new(None);
 
 #[derive(Debug, Clone)]
 pub struct AppEntry {
@@ -727,40 +731,79 @@ pub fn collect_dock_apps(cfg: &AppConfig) -> Vec<AppEntry> {
             let pin_dir = Path::new(&appdata)
                 .join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
             if let Ok(rd) = std::fs::read_dir(&pin_dir) {
-                let mut lnks: Vec<_> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.extension()
-                            .map(|ext| ext.eq_ignore_ascii_case("lnk"))
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                lnks.sort();
-
-                for lnk in lnks {
-                    let display_name = lnk
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "App".to_string());
-                    if let Some((target, args)) = resolve_lnk(&lnk) {
-                        let id = target.to_lowercase();
-                        if hidden_set.contains(&id) || index_by_id.contains_key(&id) {
-                            continue;
-                        }
-                        let idx = entries.len();
-                        index_by_id.insert(id.clone(), idx);
-                        entries.push(AppEntry {
-                            id,
-                            name: display_name,
-                            target_path: target,
-                            args,
-                            is_pinned: true,
-                            is_running: false,
-                            is_active: false,
-                            hwnds: Vec::new(),
-                        });
+                let mut lnks: Vec<(std::path::PathBuf, u64)> = Vec::new();
+                let mut max_mt = 0u64;
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.extension()
+                        .map(|ext| ext.eq_ignore_ascii_case("lnk"))
+                        .unwrap_or(false)
+                    {
+                        let mt = e
+                            .metadata()
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        max_mt = max_mt.max(mt);
+                        lnks.push((p, mt));
                     }
+                }
+                let sig = (lnks.len(), max_mt);
+                let resolved: Vec<(String, String, String)> = {
+                    let mut guard = TASKBAR_PIN_CACHE.lock().unwrap();
+                    if let Some((cached_sig, items)) = guard.as_ref() {
+                        if *cached_sig == sig {
+                            items.clone()
+                        } else {
+                            lnks.sort_by(|a, b| a.0.cmp(&b.0));
+                            let mut fresh = Vec::new();
+                            for (lnk, _) in lnks {
+                                let display_name = lnk
+                                    .file_stem()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| "App".to_string());
+                                if let Some((target, args)) = resolve_lnk(&lnk) {
+                                    fresh.push((display_name, target, args));
+                                }
+                            }
+                            *guard = Some((sig, fresh.clone()));
+                            fresh
+                        }
+                    } else {
+                        lnks.sort_by(|a, b| a.0.cmp(&b.0));
+                        let mut fresh = Vec::new();
+                        for (lnk, _) in lnks {
+                            let display_name = lnk
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "App".to_string());
+                            if let Some((target, args)) = resolve_lnk(&lnk) {
+                                fresh.push((display_name, target, args));
+                            }
+                        }
+                        *guard = Some((sig, fresh.clone()));
+                        fresh
+                    }
+                };
+                for (display_name, target, args) in resolved {
+                    let id = target.to_lowercase();
+                    if hidden_set.contains(&id) || index_by_id.contains_key(&id) {
+                        continue;
+                    }
+                    let idx = entries.len();
+                    index_by_id.insert(id.clone(), idx);
+                    entries.push(AppEntry {
+                        id,
+                        name: display_name,
+                        target_path: target,
+                        args,
+                        is_pinned: true,
+                        is_running: false,
+                        is_active: false,
+                        hwnds: Vec::new(),
+                    });
                 }
             }
         }

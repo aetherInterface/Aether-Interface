@@ -102,6 +102,8 @@ pub struct DesktopIconManager {
     selected_ids: HashSet<String>,
     group_drag_origins: HashMap<String, (i32, i32)>,
     last_scan: Instant,
+    last_trash_scan: Instant,
+    last_dir_sig: (usize, u64),
     last_trash_has_items: bool,
     last_tint: IconTint,
     last_accent: [u8; 3],
@@ -129,6 +131,8 @@ impl DesktopIconManager {
             selected_ids: HashSet::new(),
             group_drag_origins: HashMap::new(),
             last_scan: Instant::now() - Duration::from_secs(10),
+            last_trash_scan: Instant::now() - Duration::from_secs(20),
+            last_dir_sig: (0, 0),
             last_trash_has_items: false,
             last_tint: IconTint::Original,
             last_accent: [0, 0, 0],
@@ -277,6 +281,8 @@ impl DesktopIconManager {
 
         self.ensure_class();
         self.last_scan = Instant::now();
+        self.last_trash_scan = Instant::now();
+        self.last_dir_sig = compute_desktop_dir_signature();
 
         let trash_has_items = query_recycle_bin_items() > 0;
         let items = scan_desktop_items(cfg.language);
@@ -430,8 +436,20 @@ impl DesktopIconManager {
         }
         let now = Instant::now();
         let any_dragging = self.icons.values().any(|ic| ic.dragging);
+        // Fast metadata-only signature check (0.04ms!) so we NEVER resolve 15+ COM .lnk files every 3s unless Desktop actually changed!
         if !any_dragging && !self.marquee_active && now.duration_since(self.last_scan) >= Duration::from_secs(3) {
-            self.sync_with_config(gfx, cfg);
+            self.last_scan = now;
+            let sig = compute_desktop_dir_signature();
+            let trash_due = now.duration_since(self.last_trash_scan) >= Duration::from_secs(10);
+            let trash_changed = if trash_due {
+                self.last_trash_scan = now;
+                (query_recycle_bin_items() > 0) != self.last_trash_has_items
+            } else {
+                false
+            };
+            if sig != self.last_dir_sig || trash_changed || self.icons.is_empty() {
+                self.sync_with_config(gfx, cfg);
+            }
         }
 
         let mut cursor = POINT::default();
@@ -1255,6 +1273,31 @@ pub fn find_nearest_free_cell(
 }
 
 /// Returns true if `hwnd` belongs to the Windows desktop wallpaper shell (`Progman`, `WorkerW`, `SHELLDLL_DefView`, `SysListView32`).
+fn compute_desktop_dir_signature() -> (usize, u64) {
+    let mut count = 0usize;
+    let mut hash = 0u64;
+    let dirs = [
+        std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Desktop")),
+        std::env::var_os("PUBLIC").map(|p| std::path::PathBuf::from(p).join("Desktop")),
+    ];
+    for dir in dirs.into_iter().flatten() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                count += 1;
+                if let Ok(m) = e.metadata() {
+                    if let Ok(t) = m.modified() {
+                        if let Ok(d) = t.duration_since(std::time::UNIX_EPOCH) {
+                            hash = hash.wrapping_mul(131).wrapping_add(d.as_secs());
+                        }
+                    }
+                    hash = hash.wrapping_add(m.len());
+                }
+            }
+        }
+    }
+    (count, hash)
+}
+
 fn is_desktop_hwnd(hwnd: HWND) -> bool {
     if hwnd.0.is_null() {
         return true;

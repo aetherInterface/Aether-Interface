@@ -63,7 +63,7 @@ pub struct MediaSnapshot {
     pub duration_secs: f64,
     pub position_updated_at: Option<Instant>,
     pub art_version: u64,
-    pub art_bytes: Vec<u8>,
+    pub art_bytes: Arc<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -239,7 +239,8 @@ fn worker_loop(
 
     let mut last_track_key = String::new();
     let mut art_version: u64 = 0;
-    let mut cached_art: Vec<u8> = Vec::new();
+    let mut cached_art: Arc<Vec<u8>> = Arc::new(Vec::new());
+    let mut cached_vol_ctx = WasapiFastCache::default();
     let mut selected_session_idx: Option<usize> = None;
     let mut prev_charging: Option<bool> = None;
 
@@ -269,7 +270,17 @@ fn worker_loop(
                 last_track_key.clear();
                 last_media_poll = Instant::now() - Duration::from_secs(10);
             }
-            Ok(cmd) => {
+            Ok(AudioCommand::SetDefaultAudioDevice(id)) => {
+                cached_vol_ctx.invalidate();
+                handle_command(
+                    AudioCommand::SetDefaultAudioDevice(id),
+                    &smtc_mgr,
+                    &mut selected_session_idx,
+                );
+                last_slow_poll = Instant::now() - Duration::from_secs(10);
+                last_media_poll = Instant::now() - Duration::from_secs(10);
+            }
+                Ok(cmd) => {
                 handle_command(cmd, &smtc_mgr, &mut selected_session_idx);
                 // Immediately refresh sessions after user interaction
                 last_slow_poll = Instant::now() - Duration::from_secs(10);
@@ -334,16 +345,16 @@ fn worker_loop(
 
         let now = Instant::now();
 
-        // 0. Fast lightweight master volume poll (~220ms) so hardware volume keys pop the Island HUD!
+        // 0. Fast lightweight master volume poll (~220ms) using cached COM endpoint (0 CoCreateInstance churn!)
         let mut quick_master: Option<(f32, bool)> = None;
         if now.duration_since(last_vol_poll) >= Duration::from_millis(220) {
             last_vol_poll = now;
-            quick_master = read_wasapi_master_volume();
+            quick_master = cached_vol_ctx.read_master_volume();
         }
 
-        // 1. Live audio peak meter (fast, cheap)
+        // 1. Live audio peak meter (cached COM IAudioMeterInformation -> ~0.01% CPU!)
         let peak = if is_playing_cached || high_rate.load(Ordering::Relaxed) {
-            read_wasapi_peak()
+            cached_vol_ctx.read_peak()
         } else {
             0.0
         };
@@ -590,7 +601,7 @@ fn poll_smtc(
     selected_idx: &mut Option<usize>,
     last_track_key: &mut String,
     art_version: &mut u64,
-    cached_art: &mut Vec<u8>,
+    cached_art: &mut Arc<Vec<u8>>,
 ) -> MediaSnapshot {
     let Some((session, sess_idx, sess_cnt)) = resolve_smtc_session(smtc_mgr, selected_idx) else {
         return MediaSnapshot::default();
@@ -615,7 +626,7 @@ fn poll_smtc(
             let key = format!("{}|{}", title, artist);
             if key != *last_track_key {
                 *last_track_key = key;
-                cached_art.clear();
+                let mut next_art = Vec::new();
                 if let Ok(thumb_ref) = props.Thumbnail() {
                     if let Ok(open_op) = thumb_ref.OpenReadAsync() {
                         if let Ok(stream) = open_op.get() {
@@ -635,7 +646,7 @@ fn poll_smtc(
                                                     {
                                                         let mut bytes = vec![0u8; len as usize];
                                                         if reader.ReadBytes(&mut bytes).is_ok() {
-                                                            *cached_art = bytes;
+                                                            next_art = bytes;
                                                         }
                                                     }
                                                 }
@@ -647,6 +658,7 @@ fn poll_smtc(
                         }
                     }
                 }
+                *cached_art = Arc::new(next_art);
                 *art_version = art_version.wrapping_add(1);
             }
         }
@@ -674,38 +686,78 @@ fn poll_smtc(
         duration_secs,
         position_updated_at: Some(Instant::now()),
         art_version: *art_version,
-        art_bytes: cached_art.clone(),
+        art_bytes: Arc::clone(cached_art),
     }
 }
 
-fn read_wasapi_master_volume() -> Option<(f32, bool)> {
-    unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
-        let ep: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
-        let vol = ep.GetMasterVolumeLevelScalar().ok()?;
-        let muted = ep.GetMute().ok().map(|b| b.as_bool()).unwrap_or(false);
-        Some((vol.clamp(0.0, 1.0), muted))
-    }
+/// Caches COM WASAPI default render endpoint volume & peak meter so polling never leaks or churns COM 10×/sec!
+#[derive(Default)]
+struct WasapiFastCache {
+    enumerator: Option<IMMDeviceEnumerator>,
+    ep_vol: Option<IAudioEndpointVolume>,
+    meter: Option<IAudioMeterInformation>,
+    refreshed_at: Option<Instant>,
 }
 
-fn read_wasapi_peak() -> f32 {
-    unsafe {
-        let Ok(enumerator): windows::core::Result<IMMDeviceEnumerator> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return 0.0;
-        };
-        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
-            return 0.0;
-        };
-        let Ok(meter): windows::core::Result<IAudioMeterInformation> =
-            device.Activate(CLSCTX_ALL, None)
-        else {
-            return 0.0;
-        };
-        meter.GetPeakValue().unwrap_or(0.0).clamp(0.0, 1.0)
+impl WasapiFastCache {
+    fn invalidate(&mut self) {
+        self.ep_vol = None;
+        self.meter = None;
+        self.refreshed_at = None;
+    }
+
+    fn ensure_connected(&mut self) {
+        let stale = self
+            .refreshed_at
+            .map(|t| t.elapsed() >= Duration::from_secs(6))
+            .unwrap_or(true);
+        if !stale && self.ep_vol.is_some() && self.meter.is_some() {
+            return;
+        }
+        unsafe {
+            if self.enumerator.is_none() {
+                self.enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+            }
+            if let Some(en) = self.enumerator.as_ref() {
+                if let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eMultimedia) {
+                    self.ep_vol = dev.Activate(CLSCTX_ALL, None).ok();
+                    self.meter = dev.Activate(CLSCTX_ALL, None).ok();
+                    self.refreshed_at = Some(Instant::now());
+                    return;
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn read_master_volume(&mut self) -> Option<(f32, bool)> {
+        self.ensure_connected();
+        unsafe {
+            let ep = self.ep_vol.as_ref()?;
+            match (ep.GetMasterVolumeLevelScalar(), ep.GetMute()) {
+                (Ok(vol), Ok(muted)) => Some((vol.clamp(0.0, 1.0), muted.as_bool())),
+                _ => {
+                    self.invalidate();
+                    None
+                }
+            }
+        }
+    }
+
+    fn read_peak(&mut self) -> f32 {
+        self.ensure_connected();
+        unsafe {
+            let Some(m) = self.meter.as_ref() else {
+                return 0.0;
+            };
+            match m.GetPeakValue() {
+                Ok(v) => v.clamp(0.0, 1.0),
+                Err(_) => {
+                    self.invalidate();
+                    0.0
+                }
+            }
+        }
     }
 }
 

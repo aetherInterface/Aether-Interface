@@ -77,12 +77,14 @@ pub struct SiriService {
     pub ui: SiriUiState,
     voice_reply: bool,
     wake_enabled: bool,
+    sensitivity: u8,
+    cached_apps: Vec<String>,
     last_culture: String,
     joke_idx: usize,
 }
 
 impl SiriService {
-    pub fn new(enabled: bool, voice_reply: bool, lang: Language) -> Self {
+    pub fn new(enabled: bool, wake_word: bool, sensitivity: u8, voice_reply: bool, lang: Language) -> Self {
         let mut svc = Self {
             child: None,
             stdin: None,
@@ -92,7 +94,9 @@ impl SiriService {
                 ..Default::default()
             },
             voice_reply,
-            wake_enabled: enabled,
+            wake_enabled: enabled && wake_word,
+            sensitivity: sensitivity.min(2),
+            cached_apps: Vec::new(),
             last_culture: culture_for_lang(lang).to_string(),
             joke_idx: 0,
         };
@@ -102,10 +106,11 @@ impl SiriService {
         svc
     }
 
-    pub fn sync_config(&mut self, enabled: bool, voice_reply: bool, lang: Language) {
+    pub fn sync_config(&mut self, enabled: bool, wake_word: bool, sensitivity: u8, voice_reply: bool, lang: Language) {
         self.ui.enabled = enabled;
         self.voice_reply = voice_reply;
-        self.wake_enabled = enabled;
+        self.wake_enabled = enabled && wake_word;
+        self.sensitivity = sensitivity.min(2);
         let target_culture = culture_for_lang(lang);
 
         if !enabled {
@@ -122,7 +127,8 @@ impl SiriService {
             self.start_worker(lang);
         } else {
             self.send_raw(if voice_reply { "VOICE:1" } else { "VOICE:0" });
-            self.send_raw(if enabled { "WAKE:1" } else { "WAKE:0" });
+            self.send_raw(&format!("SENS:{}", self.sensitivity));
+            self.send_raw(if self.wake_enabled { "WAKE:1" } else { "WAKE:0" });
         }
     }
 
@@ -189,7 +195,12 @@ impl SiriService {
         self.stdin = stdin;
         self.rx = Some(rx);
         self.send_raw(if self.voice_reply { "VOICE:1" } else { "VOICE:0" });
+        self.send_raw(&format!("SENS:{}", self.sensitivity));
         self.send_raw(if self.wake_enabled { "WAKE:1" } else { "WAKE:0" });
+        if !self.cached_apps.is_empty() {
+            let apps = self.cached_apps.clone();
+            self.send_apps_list(&apps);
+        }
     }
 
     pub fn stop_worker(&mut self) {
@@ -228,11 +239,16 @@ impl SiriService {
         if names.is_empty() {
             return;
         }
+        self.cached_apps = names.to_vec();
+        self.send_apps_list(names);
+    }
+
+    fn send_apps_list(&mut self, names: &[String]) {
         let joined: String = names
             .iter()
-            .take(80)
+            .take(64)
             .map(|n| n.replace('|', " ").replace('\n', " ").trim().to_string())
-            .filter(|n| n.len() >= 2 && n.len() <= 28)
+            .filter(|n| n.len() >= 3 && n.len() <= 24)
             .collect::<Vec<_>>()
             .join("|");
         if !joined.is_empty() {

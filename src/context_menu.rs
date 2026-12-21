@@ -8,10 +8,11 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    LoadCursorW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE,
-    WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, PostQuitMessage, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MSG, SWP_SHOWWINDOW,
+    SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gfx::{
@@ -241,12 +242,32 @@ pub fn show_glass_context_menu(
         let _ = SetForegroundWindow(hwnd);
     }
 
-    // Modal loop until selection, Escape, or outside click / deactivation
+    // Safe isolated modal loop:
+    // - Never swallows WM_QUIT (re-posts it cleanly!)
+    // - Never dispatches WM_TIMER into borrowed AppState (avoids RefCell spin!)
+    // - Closes cleanly even if user clicks a WS_EX_NOACTIVATE Aether window outside the menu!
     unsafe {
         let mut msg = MSG::default();
         while !state.closed {
-            if GetMessageW(&mut msg, HWND::default(), 0, 0).0 <= 0 {
+            let gm = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+            if gm == 0 {
+                PostQuitMessage(msg.wParam.0 as i32);
                 break;
+            }
+            if gm < 0 {
+                break;
+            }
+            if msg.hwnd != hwnd {
+                if msg.message == WM_LBUTTONDOWN
+                    || msg.message == WM_RBUTTONDOWN
+                    || msg.message == WM_NCLBUTTONDOWN
+                {
+                    state.closed = true;
+                    break;
+                }
+                if msg.message == WM_TIMER {
+                    continue;
+                }
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -410,8 +431,14 @@ fn render_glass_menu(
             }
         }
 
-        let txt_col = if is_hov {
+        let acc_lum = 0.299 * ar as f32 + 0.587 * ag as f32 + 0.114 * ab as f32;
+        let hov_fg = if !it.destructive && acc_lum > 172.0 {
+            rgba(14, 16, 24, 0.96)
+        } else {
             rgba(255, 255, 255, 0.99)
+        };
+        let txt_col = if is_hov {
+            hov_fg
         } else if it.destructive {
             rgba(255, 118, 112, 0.96)
         } else {
@@ -426,7 +453,7 @@ fn render_glass_menu(
                 D2D_RECT_F { left: r.left + 5.0, top: r.top, right: r.left + 23.0, bottom: r.bottom },
                 11.8,
                 weight_bold(),
-                if is_hov { rgba(255, 255, 255, 0.99) } else { rgba(ar, ag, ab, 1.0) },
+                if is_hov { hov_fg } else { rgba(ar, ag, ab, 1.0) },
             );
         }
 

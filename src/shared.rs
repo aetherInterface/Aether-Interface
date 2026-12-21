@@ -123,6 +123,7 @@ pub enum AppAction {
     ToggleTaskbar,
     ToggleDesktopIcons,
     ToggleMacosCursor,
+    ApplyMacosCursorScale,
     ToggleMacDesktopIcons,
     SyncDesktopIcons,
     ArrangeDesktopIcons,
