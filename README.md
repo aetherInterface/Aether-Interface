@@ -1,8 +1,15 @@
-# 🚀 Aether Interface Pro — v2.1.1 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
+# 🚀 Aether Interface Pro — v2.1.2 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–18 MB` de RAM en reposo, `0.00%` CPU idle, **149+ tests unitarios**, 0 warnings).
 
-## ✨ Novedades v2.1.1 (*Hotfix · Wallpaper Engine + Catálogo Completo de Apps*)
+## ✨ Novedades v2.1.2 (*Fix Definitivo · Wallpaper Engine & Fondos Animados*)
+- **🎞️ Compatibilidad nativa 100% con Wallpaper Engine (Windows 10 y Windows 11 24H2 / 25H2 / 26H2):**
+  - Los iconos nativos de Windows ahora se ocultan usando la opacidad nativa **`LWA_ALPHA = 0` en `SHELLDLL_DefView`** (exactamente el mismo mecanismo interno de Wallpaper Engine), dejando `SysListView32` 100% intacto sin `SW_HIDE` ni `SetWindowRgn`.
+  - Ventanas ocultas de **Mission Control** y **Pantalla de Bloqueo** reducidas a `1×1 px` fuera de pantalla (`-32000, -32000`) cuando están cerradas para que ningún detector de pantalla completa de Wallpaper Engine las confunda con una app fullscreen.
+  - Margen de seguridad de `1 px` en `SPI_SETWORKAREA` para que ventanas maximizadas (Discord, Brave, Chrome) nunca igualen las dimensiones completas del monitor ni disparen la regla *"Otra aplicación en pantalla completa → Detener (liberar memoria)"* de Wallpaper Engine.
+  - Reanudación automática (`-control play`) al iniciar si Wallpaper Engine está en ejecución y sincronización exacta de `version.json` en GitHub Actions.
+
+## ✨ Novedades v2.1.1 (*Catálogo Completo de Apps UWP / Store*)
 - **🎞️ Compatibilidad 100% con Wallpaper Engine y fondos animados (Windows 10 y Windows 11 24H2 / 25H2 / 26H2):**
   - Los iconos nativos de Windows ahora se ocultan limpiamente mediante región vacía (`SetWindowRgn`) manteniendo `SysListView32` visible (`WS_VISIBLE`), evitando que Windows 11 Raised Desktop desmonte el `WorkerW` de Wallpaper Engine o congele los fondos animados.
   - Anclaje dinámico de Z-order (`desktop_anchor_insert_after`) que coloca Widgets e Iconos macOS siempre por encima de `Progman` y del `WorkerW` de Wallpaper Engine/Lively y por debajo de todas tus apps.
@@ -21,9 +28,9 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 - **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
 ## 📦 Instalación y actualización rápida
-1. Descarga **`AetherInterface-2.1.1-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.0 conservando tus ajustes).
-3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.1` automáticamente con verificación SHA-256.
+1. Descarga **`AetherInterface-2.1.2-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.1 conservando tus ajustes).
+3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.2` automáticamente con verificación SHA-256.
 
 ## ⌨️ Atajos globales
 | Atajo | Acción |
@@ -43,5 +50,5 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 | `Ctrl + Alt + V` / `C` | Historial de portapapeles fijado / Cuentagotas 2.0 (`Tab` alterna HEX/RGB/HSL/CSS) |
 
 ## 🛠️ Compilar desde código fuente
-- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.1-x64.msi`, `.sha256` y `dist\version.json`).
+- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.2-x64.msi`, `.sha256` y `dist\version.json`).
 - **Restauración de emergencia:** ejecuta `Restaurar_Windows.bat` o `aether-interface.exe --restore`.

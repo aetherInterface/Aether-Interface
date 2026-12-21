@@ -103,9 +103,9 @@ use crate::shell::{
     foreground_top_bar_info, get_cursor_monitor_rect, get_primary_monitor_rect,
     hide_windows_taskbar, idle_time_secs, is_foreground_true_fullscreen, launch_path,
     launch_snipping_tool, lock_workstation, open_recycle_bin, query_active_power_plan,
-    restore_all_windows_ui, restore_windows_taskbar, set_desktop_icons_visible, set_keep_awake,
-    set_start_with_windows, set_windows_power_plan, should_dock_auto_hide, snap_foreground_window,
-    snap_window_hwnd, unclip_cursor_if_stuck,
+    restore_all_windows_ui, restore_windows_taskbar, resume_wallpaper_engine_if_running,
+    set_desktop_icons_visible, set_keep_awake, set_start_with_windows, set_windows_power_plan,
+    should_dock_auto_hide, snap_foreground_window, snap_window_hwnd, unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
@@ -2364,6 +2364,9 @@ fn main() {
     }
     if cfg.hide_desktop_icons || cfg.macos_desktop_icons {
         set_desktop_icons_visible(false);
+    }
+    if !benchmark_mode {
+        resume_wallpaper_engine_if_running();
     }
     if cfg.start_with_windows {
         set_start_with_windows(true);

@@ -127,15 +127,16 @@ impl MissionControlWindow {
             let mon = get_primary_monitor_rect();
             let w_px = (mon.right - mon.left).max(640);
             let h_px = (mon.bottom - mon.top).max(480);
+            // Keep hidden window tiny (1x1 off-screen) so live wallpaper engines never mistake it for fullscreen!
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
-                mon.left,
-                mon.top,
-                w_px,
-                h_px,
+                -32000,
+                -32000,
+                1,
+                1,
                 None,
                 None,
                 hinst,
@@ -244,6 +245,17 @@ impl MissionControlWindow {
         self.surface = None; // 0.00 MB RAM!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                -32000,
+                -32000,
+                1,
+                1,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW,
+            );
             let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }

@@ -50,16 +50,20 @@ jobs:
           & "$wix\light.exe" -nologo -ext WixUIExtension -spdb -sice:ICE61 -sice:ICE91 -out "dist\AetherInterface-$ver-x64.msi" "dist\AetherInterface.wixobj"
           $hash = (Get-FileHash "dist\AetherInterface-$ver-x64.msi" -Algorithm SHA256).Hash.ToLower()
           Set-Content "dist\AetherInterface-$ver-x64.msi.sha256" "$hash  AetherInterface-$ver-x64.msi"
+          $manifest = [ordered]@{
+              version      = $ver
+              msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
+              sha256       = $hash
+              published_at = (Get-Date).ToString('yyyy-MM-dd')
+              notes        = "Aether Interface Pro v$ver"
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist\version.json" -Encoding UTF8
           echo "sha256=$hash" >> $env:GITHUB_OUTPUT
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          body: |
-            ## Aether Interface Pro v${{ steps.meta.outputs.version }}
-            Instalador nativo de Windows (.msi) con actualización automática integrada.
-
-            SHA256: `${{ steps.wixbuild.outputs.sha256 }}`
           files: |
             dist/AetherInterface-${{ steps.meta.outputs.version }}-x64.msi
             dist/AetherInterface-${{ steps.meta.outputs.version }}-x64.msi.sha256
+            dist/version.json

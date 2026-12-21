@@ -1,18 +1,19 @@
 use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgn, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, GetWindowRgnBox,
-    MonitorFromPoint, MonitorFromWindow, RedrawWindow, SetWindowRgn, HDC, HMONITOR, HRGN,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN,
-    RDW_INVALIDATE, RDW_UPDATENOW, RGN_ERROR,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
+    SetWindowRgn, HDC, HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
 use windows::Win32::System::Com::{
@@ -48,14 +49,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, ClipCursor, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW,
-    GetAncestor, GetClassNameW, GetClipCursor, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER,
-    HWND_BOTTOM, HWND_TOP, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_THICKFRAME,
+    GetAncestor, GetClassNameW, GetClipCursor, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM,
+    HWND_TOP, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_GETWORKAREA,
+    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::config::{AppConfig, RecoveryState};
@@ -63,6 +65,8 @@ use crate::gfx::wide;
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static DESKTOP_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
+static DEFVIEW_ADDED_LAYERED: AtomicBool = AtomicBool::new(false);
+static TOPLEVEL_WW_CACHE: Mutex<Option<(Instant, Option<isize>)>> = Mutex::new(None);
 static ORIGINAL_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
 /// Caches resolved Windows Taskbar `.lnk` shortcuts by folder signature `(count, max_mtime)` so
 /// 900ms Dock refreshes do ZERO COM `ShellLink` disk I/O on the main UI thread!
@@ -341,10 +345,32 @@ fn find_toplevel_wallpaper_workerw() -> Option<HWND> {
     ctx.found
 }
 
+fn find_toplevel_wallpaper_workerw_cached() -> Option<HWND> {
+    if let Ok(guard) = TOPLEVEL_WW_CACHE.lock() {
+        if let Some((at, cached)) = *guard {
+            if at.elapsed() < Duration::from_millis(250) {
+                return cached.and_then(|raw| {
+                    let h = HWND(raw as *mut _);
+                    if unsafe { IsWindow(h).as_bool() } {
+                        Some(h)
+                    } else {
+                        None
+                    }
+                });
+            }
+        }
+    }
+    let found = find_toplevel_wallpaper_workerw();
+    if let Ok(mut guard) = TOPLEVEL_WW_CACHE.lock() {
+        *guard = Some((Instant::now(), found.map(|h| h.0 as isize)));
+    }
+    found
+}
+
 /// Computes the exact `hwndInsertAfter` anchor keeping Aether desktop widgets & macOS icons
 /// strictly ABOVE both `Progman` AND any Wallpaper Engine `WorkerW` canvas, and strictly BEHIND every normal app!
 pub fn desktop_anchor_insert_after(self_hwnd: HWND) -> HWND {
-    if let Some(worker_w) = find_toplevel_wallpaper_workerw() {
+    if let Some(worker_w) = find_toplevel_wallpaper_workerw_cached() {
         unsafe {
             let mut cur = worker_w;
             for _ in 0..64 {
@@ -356,6 +382,14 @@ pub fn desktop_anchor_insert_after(self_hwnd: HWND) -> HWND {
                 }
                 cur = prev;
                 if prev == self_hwnd {
+                    continue;
+                }
+                if !IsWindowVisible(prev).as_bool() {
+                    continue;
+                }
+                // Never insert behind a TOPMOST window (Dock/Island/MenuBar) — stay strictly in the normal band!
+                let ex = GetWindowLongW(prev, GWL_EXSTYLE) as u32;
+                if (ex & WS_EX_TOPMOST.0) != 0 {
                     continue;
                 }
                 let mut cls_buf = [0u16; 64];
@@ -370,9 +404,6 @@ pub fn desktop_anchor_insert_after(self_hwnd: HWND) -> HWND {
                         | "AetherDesktopIconWnd"
                         | "AetherDesktopMarqueeWnd"
                 ) {
-                    continue;
-                }
-                if !IsWindowVisible(prev).as_bool() {
                     continue;
                 }
                 // Insert immediately behind this lowest normal window -> strictly ABOVE Wallpaper Engine WorkerW!
@@ -454,6 +485,10 @@ pub fn hide_windows_taskbar(reclaim_work_area: bool) {
         }
         if reclaim_work_area {
             let mut mon = get_primary_monitor_rect();
+            // Leave a 1px bottom safety margin behind the Dock so maximized apps (Chrome/Discord/Spotify)
+            // never equal full monitor bounds [0..W, 0..H] and never trigger Wallpaper Engine's
+            // "Other application fullscreen -> Stop (free memory)" across monitors!
+            mon.bottom = (mon.bottom - 1).max(mon.top + 480);
             let _ = SystemParametersInfoW(
                 SPI_SETWORKAREA,
                 0,
@@ -514,7 +549,8 @@ pub fn enforce_taskbar_hidden_if_enabled(enabled: bool) {
     }
 }
 
-fn find_desktop_listview() -> Option<HWND> {
+/// Finds `(SHELLDLL_DefView, SysListView32)` inside `Progman` (Win11 24H2–26H2) or top-level `WorkerW` (Win10 / Win11 21H2–23H2).
+fn find_desktop_defview_and_listview() -> Option<(HWND, HWND)> {
     unsafe {
         let progman_cls = wide("Progman");
         let defview_cls = wide("SHELLDLL_DefView");
@@ -537,7 +573,7 @@ fn find_desktop_listview() -> Option<HWND> {
                             PCWSTR::null(),
                         ) {
                             if !lv.0.is_null() {
-                                return Some(lv);
+                                return Some((defview, lv));
                             }
                         }
                     }
@@ -569,7 +605,7 @@ fn find_desktop_listview() -> Option<HWND> {
                                 PCWSTR::null(),
                             ) {
                                 if !lv.0.is_null() {
-                                    return Some(lv);
+                                    return Some((defview, lv));
                                 }
                             }
                         }
@@ -582,41 +618,51 @@ fn find_desktop_listview() -> Option<HWND> {
     None
 }
 
-/// Hides or restores native Windows desktop icons WITHOUT ever calling `ShowWindow(SysListView32, SW_HIDE)`.
-/// On Windows 11 24H2 / 25H2 / 26H2 (Raised Desktop), `SW_HIDE` on `SysListView32` causes DWM to tear down
-/// `Progman`'s child `WorkerW`, breaking Wallpaper Engine & Lively animated wallpapers!
-/// Using an empty `SetWindowRgn(0,0,0,0)` keeps `IsWindowVisible(SysListView32) == TRUE` so Wallpaper Engine
-/// renders at full FPS while native Windows desktop icons draw 0 pixels and intercept 0 clicks!
-fn apply_listview_icon_visibility(lv: HWND, visible: bool) {
+/// Hides or restores native Windows desktop icons using `SHELLDLL_DefView`'s native `LWA_ALPHA` opacity
+/// (`0` = fully transparent, `255` = opaque) — the EXACT mechanism Wallpaper Engine itself uses for
+/// "Desktop Icon Opacity: 0%"!
+/// `SysListView32` stays 100% untouched (`WS_VISIBLE`, full rect, no `SW_HIDE`, no `SetWindowRgn`),
+/// guaranteeing Wallpaper Engine & Lively animated wallpapers render at full FPS on Windows 10 & Windows 11 24H2–26H2!
+fn apply_desktop_icon_opacity(defview: HWND, lv: HWND, visible: bool) {
     unsafe {
-        if visible {
-            let _ = SetWindowRgn(lv, HRGN::default(), true);
+        // Always heal any legacy SW_HIDE or SetWindowRgn from earlier Aether versions first!
+        let _ = SetWindowRgn(lv, HRGN::default(), true);
+        if !IsWindowVisible(lv).as_bool() {
             let _ = ShowWindow(lv, SW_SHOW);
+        }
+        if !IsWindowVisible(defview).as_bool() {
+            let _ = ShowWindow(defview, SW_SHOW);
+        }
+
+        let cur_ex = GetWindowLongPtrW(defview, GWL_EXSTYLE);
+        let has_layered = (cur_ex as u32 & WS_EX_LAYERED.0) != 0;
+
+        if visible {
+            if has_layered {
+                let _ = SetLayeredWindowAttributes(defview, COLORREF(0), 255, LWA_ALPHA);
+                if DEFVIEW_ADDED_LAYERED.swap(false, Ordering::SeqCst) {
+                    let _ = SetWindowLongPtrW(defview, GWL_EXSTYLE, cur_ex & !(WS_EX_LAYERED.0 as isize));
+                }
+            }
             let _ = RedrawWindow(
-                lv,
+                defview,
                 None,
                 None,
                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
             );
         } else {
-            // Heal any legacy SW_HIDE state FIRST so Win11 24H2+ Raised Desktop WorkerW stays alive!
-            if !IsWindowVisible(lv).as_bool() {
-                let _ = ShowWindow(lv, SW_SHOW);
+            if !has_layered {
+                let _ = SetWindowLongPtrW(defview, GWL_EXSTYLE, cur_ex | (WS_EX_LAYERED.0 as isize));
+                DEFVIEW_ADDED_LAYERED.store(true, Ordering::SeqCst);
             }
-            let empty_rgn = CreateRectRgn(0, 0, 0, 0);
-            if !empty_rgn.is_invalid() {
-                // On success Windows takes ownership of `empty_rgn`; only delete if SetWindowRgn failed.
-                if SetWindowRgn(lv, empty_rgn, true) == 0 {
-                    let _ = DeleteObject(empty_rgn);
-                }
-            }
+            let _ = SetLayeredWindowAttributes(defview, COLORREF(0), 0, LWA_ALPHA);
         }
     }
 }
 
 pub fn set_desktop_icons_visible(visible: bool) {
-    if let Some(lv) = find_desktop_listview() {
-        apply_listview_icon_visibility(lv, visible);
+    if let Some((defview, lv)) = find_desktop_defview_and_listview() {
+        apply_desktop_icon_opacity(defview, lv, visible);
     }
     DESKTOP_ICONS_HIDDEN.store(!visible, Ordering::SeqCst);
     let orig = ORIGINAL_WORK_AREA
@@ -630,27 +676,70 @@ pub fn set_desktop_icons_visible(visible: bool) {
     }
 }
 
-/// Lightweight 900ms guard: re-applies the empty region clip ONLY if `explorer.exe` reset it
-/// (e.g. after display change or Explorer restart), while keeping `SysListView32` `WS_VISIBLE` for Wallpaper Engine!
+/// Lightweight 900ms guard: re-applies `SHELLDLL_DefView` `LWA_ALPHA = 0` ONLY if Explorer reset it
+/// (e.g. after display change or Explorer restart), while keeping `SysListView32` 100% visible & unclipped!
 pub fn enforce_desktop_icons_hidden_if_enabled(hide_native: bool) {
     if !hide_native {
         return;
     }
-    if let Some(lv) = find_desktop_listview() {
+    if let Some((defview, lv)) = find_desktop_defview_and_listview() {
         unsafe {
-            let vis = IsWindowVisible(lv).as_bool();
-            let mut rgn_rc = RECT::default();
-            let rgn_kind = GetWindowRgnBox(lv, &mut rgn_rc);
-            let already_empty = rgn_kind != RGN_ERROR
-                && rgn_rc.left == 0
-                && rgn_rc.top == 0
-                && rgn_rc.right == 0
-                && rgn_rc.bottom == 0;
-            if !vis || !already_empty {
-                apply_listview_icon_visibility(lv, false);
+            let lv_vis = IsWindowVisible(lv).as_bool();
+            let mut ck = COLORREF(0);
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            let got = GetLayeredWindowAttributes(defview, Some(&mut ck), Some(&mut alpha), Some(&mut flags)).is_ok();
+            let already_transparent = got && (flags.0 & LWA_ALPHA.0) != 0 && alpha == 0;
+            if !lv_vis || !already_transparent {
+                apply_desktop_icon_opacity(defview, lv, false);
             }
         }
     }
+}
+
+/// If Wallpaper Engine (`wallpaper32.exe` / `wallpaper64.exe`) is already running on this PC,
+/// asynchronously sends `-control play` once after startup so animated wallpapers resume immediately
+/// even after an MSI upgrade or work-area change!
+pub fn resume_wallpaper_engine_if_running() {
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(600));
+        let mut found_exe: Option<String> = None;
+        struct WeScan {
+            exe: Option<String>,
+        }
+        unsafe extern "system" fn scan_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let st = &mut *(lparam.0 as *mut WeScan);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 {
+                if let Some(exe) = get_process_exe_path(pid) {
+                    let fname = Path::new(&exe)
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    if fname == "wallpaper32.exe" || fname == "wallpaper64.exe" {
+                        st.exe = Some(exe);
+                        return BOOL(0);
+                    }
+                }
+            }
+            BOOL(1)
+        }
+        let mut st = WeScan { exe: None };
+        unsafe {
+            let _ = EnumWindows(Some(scan_cb), LPARAM(&mut st as *mut _ as isize));
+        }
+        if st.exe.is_some() {
+            found_exe = st.exe;
+        }
+        if let Some(exe) = found_exe {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new(&exe)
+                .args(["-control", "play"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+    });
 }
 
 pub fn restore_all_windows_ui() {

@@ -141,15 +141,16 @@ impl LockScreenWindow {
             let w_px = (mon.right - mon.left).max(640);
             let h_px = (mon.bottom - mon.top).max(480);
 
+            // Keep hidden Lock Screen tiny (1x1 off-screen) until locked so live wallpaper engines never see a fullscreen HWND!
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
-                mon.left,
-                mon.top,
-                w_px,
-                h_px,
+                -32000,
+                -32000,
+                1,
+                1,
                 None,
                 None,
                 hinst,
@@ -385,6 +386,17 @@ impl LockScreenWindow {
         self.destroy_secondary_windows();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                -32000,
+                -32000,
+                1,
+                1,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW,
+            );
             // One-shot working set trim right after freeing 4K Lock Screen bitmaps -> instant ~20 MB RAM!
             let _ = EmptyWorkingSet(GetCurrentProcess());
         }

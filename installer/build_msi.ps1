@@ -65,7 +65,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver} (iOS 26 / macOS 26 Tahoe): Compatibilidad total con Wallpaper Engine y fondos animados en Windows 10 y Windows 11 24H2/25H2/26H2 (SysListView32 recortado por región sin SW_HIDE, anclaje Z-order automático sobre WorkerW/Progman y clic derecho/selección sobre fondos animados), además de indexación nativa completa de FOLDERID_AppsFolder en Launchpad (tecla Win), Spotlight y Siri para mostrar TODAS las apps instaladas incluyendo Microsoft Store, Panel de control de NVIDIA, NVIDIA App, Xbox, WhatsApp, Paint, Fotos y Reloj con sus iconos reales en HD estilo macOS 26."
+    notes        = "Aether Interface Pro v${ver}: Arreglo definitivo para Wallpaper Engine y fondos animados — opacidad nativa LWA_ALPHA=0 en SHELLDLL_DefView (mismo método oficial de Wallpaper Engine, sin SW_HIDE ni SetWindowRgn en SysListView32), ventanas ocultas de Mission Control y Lock Screen reducidas a 1x1 fuera de pantalla para no disparar la pausa fullscreen de Wallpaper Engine, margen de seguridad de 1px en SPI_SETWORKAREA para que ventanas maximizadas no detengan fondos animados, reanudación automática (-control play) al iniciar si Wallpaper Engine está activo, y catálogo completo de todas las apps UWP/Microsoft Store/NVIDIA en Launchpad."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

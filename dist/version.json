@@ -1,7 +1,7 @@
 ﻿{
-    "version":  "2.1.1",
-    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v2.1.1/AetherInterface-2.1.1-x64.msi",
-    "sha256":  "cfb49202cad8378f3d74fdbb9872fd6e05892ea2c6b5a4202307c8e590fd1ae0",
+    "version":  "2.1.2",
+    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v2.1.2/AetherInterface-2.1.2-x64.msi",
+    "sha256":  "ac4131635d3c83bda31a208b59cf012cb68406602083044f09134ce41feb9408",
     "published_at":  "2026-12-21",
-    "notes":  "Aether Interface Pro v2.1.1 (iOS 26 / macOS 26 Tahoe): Compatibilidad total con Wallpaper Engine y fondos animados en Windows 10 y Windows 11 24H2/25H2/26H2 (SysListView32 recortado por región sin SW_HIDE, anclaje Z-order automático sobre WorkerW/Progman y clic derecho/selección sobre fondos animados), además de indexación nativa completa de FOLDERID_AppsFolder en Launchpad (tecla Win), Spotlight y Siri para mostrar TODAS las apps instaladas incluyendo Microsoft Store, Panel de control de NVIDIA, NVIDIA App, Xbox, WhatsApp, Paint, Fotos y Reloj con sus iconos reales en HD estilo macOS 26."
+    "notes":  "Aether Interface Pro v2.1.2: Arreglo definitivo para Wallpaper Engine y fondos animados — opacidad nativa LWA_ALPHA=0 en SHELLDLL_DefView (mismo método oficial de Wallpaper Engine, sin SW_HIDE ni SetWindowRgn en SysListView32), ventanas ocultas de Mission Control y Lock Screen reducidas a 1x1 fuera de pantalla para no disparar la pausa fullscreen de Wallpaper Engine, margen de seguridad de 1px en SPI_SETWORKAREA para que ventanas maximizadas no detengan fondos animados, reanudación automática (-control play) al iniciar si Wallpaper Engine está activo, y catálogo completo de todas las apps UWP/Microsoft Store/NVIDIA en Launchpad."
 }
