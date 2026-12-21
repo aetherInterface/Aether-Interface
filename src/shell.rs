@@ -43,7 +43,7 @@ use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW,
     SHEmptyRecycleBinW, SHFileOperationW, SHGetKnownFolderItem, SHQueryRecycleBinW,
     SHQueryUserNotificationState, ShellExecuteW, ShellLink, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_SILENT, FO_DELETE, KF_FLAG_DEFAULT, QUNS_BUSY, QUNS_PRESENTATION_MODE,
+    FOF_SILENT, FO_DELETE, KF_FLAG_DEFAULT, QUNS_PRESENTATION_MODE,
     QUNS_RUNNING_D3D_FULL_SCREEN, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     SHFILEOPSTRUCTW, SHQUERYRBINFO, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
 };
@@ -796,17 +796,11 @@ pub fn set_start_with_windows(enable: bool) {
     }
 }
 
+/// Returns true ONLY when a true fullscreen game/app is actively covering the **Windows Primary Monitor**
+/// (`MONITORINFOF_PRIMARY`). Fullscreen videos/apps on secondary monitors NEVER hide the Dock or Dynamic Island
+/// on the Primary Monitor, and transient `QUNS_BUSY` flags never cause phantom disappearances!
 pub fn is_foreground_true_fullscreen(own_pid: u32) -> bool {
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN
-                || state == QUNS_BUSY
-                || state == QUNS_PRESENTATION_MODE
-            {
-                return true;
-            }
-        }
-
         let fg = GetForegroundWindow();
         if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
             return false;
@@ -832,7 +826,7 @@ pub fn is_foreground_true_fullscreen(own_pid: u32) -> bool {
         if GetWindowRect(fg, &mut win_rc).is_err() {
             return false;
         }
-        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTOPRIMARY);
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -840,6 +834,12 @@ pub fn is_foreground_true_fullscreen(own_pid: u32) -> bool {
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
             return false;
         }
+        // Only treat fullscreen windows on the Windows Primary Monitor (MONITORINFOF_PRIMARY == 0x1)
+        // as covering our Primary-Monitor Dock & Dynamic Island!
+        if (mi.dwFlags & 1) == 0 {
+            return false;
+        }
+
         let m = mi.rcMonitor;
         let covers_monitor = win_rc.left <= m.left + 2
             && win_rc.top <= m.top + 2
@@ -847,6 +847,12 @@ pub fn is_foreground_true_fullscreen(own_pid: u32) -> bool {
             && win_rc.bottom >= m.bottom - 2;
         if !covers_monitor {
             return false;
+        }
+
+        if let Ok(state) = SHQueryUserNotificationState() {
+            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
+                return true;
+            }
         }
 
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;

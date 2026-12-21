@@ -31,10 +31,9 @@ use crate::gfx::{
 };
 use crate::shared::AppAction;
 use crate::shell::{
-    activate_or_launch_app, close_app_windows, collect_dock_apps, focus_window_hwnd,
-    get_all_monitor_rects, get_dpi_scale, get_primary_monitor_rect, get_window_title_short,
-    launch_path, open_file_location, query_recycle_bin_items, set_click_through, user_folder_path,
-    AppEntry,
+    activate_or_launch_app, close_app_windows, collect_dock_apps, focus_window_hwnd, get_dpi_scale,
+    get_primary_monitor_rect, get_window_title_short, launch_path, open_file_location,
+    query_recycle_bin_items, set_click_through, user_folder_path, AppEntry,
 };
 
 const DOCK_CLASS: &str = "AetherFluidDockWnd";
@@ -376,12 +375,10 @@ impl DockWindow {
         self.dirty = true;
     }
 
-    /// Computes fixed generous window bounds so hover magnification NEVER triggers a swap-chain resize!
+    /// Computes fixed generous window bounds anchored strictly to the Windows Primary Monitor!
     fn ensure_window_bounds(&mut self, cfg: &AppConfig) {
-        if !cfg.dock_follow_cursor {
-            self.active_mon = get_primary_monitor_rect();
-        }
-        let mon = self.active_mon;
+        let mon = get_primary_monitor_rect();
+        self.active_mon = mon;
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
         let mon_w_dip = (mon.right - mon.left) as f32 / dpi;
@@ -457,10 +454,25 @@ impl DockWindow {
         if want_fs_hide != self.hidden_for_fs {
             self.hidden_for_fs = want_fs_hide;
             unsafe {
-                let _ = ShowWindow(
-                    self.hwnd,
-                    if self.hidden_for_fs { SW_HIDE } else { SW_SHOWNOACTIVATE },
-                );
+                if self.hidden_for_fs {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                } else {
+                    // Re-anchor strictly on the Windows Primary Monitor & re-assert HWND_TOPMOST cleanly!
+                    self.active_mon = get_primary_monitor_rect();
+                    self.ensure_window_bounds(cfg);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        self.win_x,
+                        self.win_y,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                            | SWP_NOACTIVATE
+                            | SWP_SHOWWINDOW,
+                    );
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
             if !self.hidden_for_fs {
                 self.dirty = true;
@@ -482,18 +494,11 @@ impl DockWindow {
             let _ = GetCursorPos(&mut pt);
         }
 
-        // Multi-Monitor Smart Dock (v2.0.0): smoothly relocate Dock when cursor touches bottom edge of ANY monitor!
-        if cfg.dock_follow_cursor && self.drag_idx.is_none() && !downloads_stack_open {
-            for (mrect, _) in get_all_monitor_rects() {
-                if pt.x >= mrect.left && pt.x <= mrect.right && pt.y >= mrect.bottom - 6 && pt.y <= mrect.bottom + 2 {
-                    if mrect != self.active_mon {
-                        self.active_mon = mrect;
-                        self.ensure_window_bounds(cfg);
-                    }
-                    self.reveal_until = Some(now + std::time::Duration::from_millis(750));
-                    break;
-                }
-            }
+        // Always keep Dock strictly pinned to the Windows Primary Monitor configured in Windows Display Settings!
+        let primary = get_primary_monitor_rect();
+        if primary != self.active_mon {
+            self.active_mon = primary;
+            self.ensure_window_bounds(cfg);
         }
         let mon = self.active_mon;
 

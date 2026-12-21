@@ -467,7 +467,7 @@ impl Default for AppConfig {
             dock_dodge_windows: true,
             dock_auto_hide_fullscreen: true,
             dock_always_auto_hide: false,
-            dock_follow_cursor: true,
+            dock_follow_cursor: false,
             dock_hover_previews: true,
             dock_sync_taskbar_pins: true,
             dock_show_spotlight: true,
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(WidgetKind::all().len(), 13);
         assert_eq!(LockClockStyle::all().len(), 4);
         assert!(cfg.alttab_live_previews);
-        assert!(cfg.dock_follow_cursor);
+        assert!(!cfg.dock_follow_cursor);
         assert_eq!(cfg.lock_clock_style, LockClockStyle::LiquidGlass);
         assert!((cfg.display_temp(0.0) - 0.0).abs() < 1e-4);
         cfg.use_fahrenheit = true;
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(parsed.weather_city, "Barcelona");
         assert!(parsed.hide_taskbar);
         assert!(parsed.alttab_live_previews);
-        assert!(parsed.dock_follow_cursor);
+        assert!(!parsed.dock_follow_cursor);
         assert_eq!(parsed.lock_clock_style, LockClockStyle::LiquidGlass);
         assert!((parsed.widget_opacity - 1.0).abs() < 1e-4);
         assert!(!parsed.widgets_locked);

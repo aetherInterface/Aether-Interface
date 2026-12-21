@@ -1,6 +1,10 @@
-# 🚀 Aether Interface Pro — v2.1.3 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
+# 🚀 Aether Interface Pro — v2.1.4 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
 
 Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–18 MB` de RAM en reposo, `0.00%` CPU idle, **149+ tests unitarios**, 0 warnings).
+
+## ✨ Novedades v2.1.4 (*Dock e Isla Fijos en Pantalla Principal*)
+- **🖥️ Fijados 100% a tu pantalla principal de Windows:** tanto el **Fluid Dock** como la **Isla Dinámica** permanecen siempre anclados en el monitor principal configurado en Ajustes de Pantalla de Windows (sin saltar al monitor secundario y resincronizándose al instante si cambias la pantalla principal).
+- **🚫 Sin desapariciones ni tener que pulsar `Esc`:** la detección de pantalla completa ahora comprueba únicamente el monitor principal (`MONITORINFOF_PRIMARY`) y descarta falsos positivos de `QUNS_BUSY`, por lo que vídeos/Discord/juegos en el monitor secundario nunca ocultan el Dock ni la Isla en tu pantalla principal; al volver de un juego se re-anclan automáticamente en `HWND_TOPMOST`.
 
 ## ✨ Novedades v2.1.3 (*Auditoría de Bugs & Optimización Extrema de CPU/RAM*)
 - **⚡ -65% de CPU y tráfico COM/RPC en segundo plano:** el motor WASAPI ya no enumera sesiones de audio 5,5 veces/s cuando la Isla Dinámica está contraída durante música/vídeos (solo activa alta frecuencia cuando el Mixer o el Centro de Control están abiertos; el medidor de picos en vivo sigue a ~0,01% CPU), el ecualizador compacto pasa a 30 FPS (60 FPS expandido) y el bucle en reposo baja a 20 Hz con salto instantáneo a 240 Hz al interactuar.
@@ -33,9 +37,9 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 - **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
 ## 📦 Instalación y actualización rápida
-1. Descarga **`AetherInterface-2.1.3-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.2 conservando tus ajustes).
-3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.3` automáticamente con verificación SHA-256.
+1. Descarga **`AetherInterface-2.1.4-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.3 conservando tus ajustes).
+3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.4` automáticamente con verificación SHA-256.
 
 ## ⌨️ Atajos globales
 | Atajo | Acción |
@@ -55,5 +59,5 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 | `Ctrl + Alt + V` / `C` | Historial de portapapeles fijado / Cuentagotas 2.0 (`Tab` alterna HEX/RGB/HSL/CSS) |
 
 ## 🛠️ Compilar desde código fuente
-- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.3-x64.msi`, `.sha256` y `dist\version.json`).
+- **Compilar instalador `.msi` local:** ejecuta `Compilar_Instalador_MSI.bat` (genera `dist\AetherInterface-2.1.4-x64.msi`, `.sha256` y `dist\version.json`).
 - **Restauración de emergencia:** ejecuta `Restaurar_Windows.bat` o `aether-interface.exe --restore`.

@@ -375,6 +375,8 @@ impl IslandWindow {
 
     pub fn reposition(&mut self, cfg: &AppConfig) {
         let mon = get_primary_monitor_rect();
+        let dpi = get_dpi_scale(self.hwnd);
+        self.dpi_scale = dpi;
         let w_px = (CANVAS_W_DIP * self.dpi_scale).round() as i32;
         let h_px = (CANVAS_H_DIP * self.dpi_scale).round() as i32;
         let x = mon.left + ((mon.right - mon.left) - w_px) / 2;
@@ -383,6 +385,7 @@ impl IslandWindow {
                 .round() as i32;
         self.win_x = x;
         self.win_y = y;
+        let _ = self.surface.resize_if_needed(w_px as u32, h_px as u32, dpi);
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -444,19 +447,20 @@ impl IslandWindow {
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.033);
         self.last_frame = now;
 
-        // Strictly SW_HIDE during true fullscreen games (Rocket League, VALORANT, etc.) — no mouse-hover popup flicker!
-        // User can still explicitly invoke with Ctrl+Alt+I if desired.
+        // Strictly SW_HIDE during true fullscreen games on the Primary Monitor only.
+        // When exiting fullscreen, immediately re-anchor on the Windows Primary Monitor & re-assert HWND_TOPMOST!
         let want_fs_hide = is_true_fullscreen && !self.expanded;
         if want_fs_hide != self.hidden_for_fs {
             self.hidden_for_fs = want_fs_hide;
-            unsafe {
-                let _ = ShowWindow(
-                    self.hwnd,
-                    if self.hidden_for_fs { SW_HIDE } else { SW_SHOWNOACTIVATE },
-                );
-            }
-            if !self.hidden_for_fs {
-                self.dirty = true;
+            if self.hidden_for_fs {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+            } else {
+                self.reposition(cfg);
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                }
             }
         }
         if self.hidden_for_fs {

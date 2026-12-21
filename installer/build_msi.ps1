@@ -65,7 +65,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver} (Auditoría de Estabilidad y Rendimiento): Recorte drástico de CPU y handles en segundo plano (-65% sondeo WASAPI/COM cuando el Mixer está cerrado, ecualizador compacto a 30 FPS y 60 FPS expandido, 20 Hz en reposo con salto instantáneo a 240 Hz), corrección de bucle de re-extracción en la caché de iconos del Dock (ahora cachea misses y libera apps cerradas), recorte inteligente de memoria en reposo, endurecimiento anti-panic en RestoreGuard/WIC/Direct2D y menú contextual limpio para apps UWP/Microsoft Store ancladas al Dock."
+    notes        = "Aether Interface Pro v${ver}: Fluid Dock e Isla Dinámica fijados estrictamente a la pantalla principal configurada en Windows (nunca saltan a monitores secundarios), detección fullscreen limitada exclusivamente al monitor principal eliminando desapariciones fantasma por vídeos/apps en el segundo monitor o QUNS_BUSY (ya no hace falta pulsar Esc), re-anclaje automático HWND_TOPMOST al salir de juegos y resincronización instantánea si cambias tu pantalla principal en Windows."
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

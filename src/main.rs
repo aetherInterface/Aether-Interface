@@ -197,6 +197,7 @@ struct AppState {
 
     last_fast_win_check: Instant,
     last_housekeeping: Instant,
+    last_primary_mon: windows::Win32::Foundation::RECT,
     initial_ws_trimmed: bool,
     startup_instant: Instant,
     last_net_refresh: Instant,
@@ -1512,6 +1513,17 @@ fn tick_frame(app: &mut AppState) -> bool {
         app.last_housekeeping = now;
         // Never touch Explorer taskbar or refresh Dock while a DX11/Vulkan game is true fullscreen!
         if !app.is_true_fullscreen {
+            let cur_primary = get_primary_monitor_rect();
+            if cur_primary != app.last_primary_mon {
+                app.last_primary_mon = cur_primary;
+                if app.cfg.hide_taskbar {
+                    hide_windows_taskbar(app.cfg.reclaim_work_area);
+                }
+                app.dock.sync_layout(&app.cfg);
+                app.island.reposition(&app.cfg);
+                app.menu_bar.sync_config(&app.cfg);
+                app.tray_capsule.sync_config(&app.cfg);
+            }
             enforce_taskbar_hidden_if_enabled(app.cfg.hide_taskbar);
             enforce_desktop_icons_hidden_if_enabled(
                 app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons,
@@ -2451,6 +2463,7 @@ fn main() {
         pending_actions: Vec::new(),
         last_fast_win_check: now - Duration::from_secs(1),
         last_housekeeping: now - Duration::from_secs(1),
+        last_primary_mon: get_primary_monitor_rect(),
         initial_ws_trimmed: false,
         startup_instant: now,
         last_net_refresh: now,
