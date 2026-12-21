@@ -3013,16 +3013,26 @@ fn render_ios_system_monitor(
             draw_text_center(gfx, d2d, &format!("{}%", t.sys_ram_pct), D2D_RECT_F { left: c2x - 26.0, top: cy - 11.0, right: c2x + 26.0, bottom: cy + 9.0 }, 13.5, weight_bold(), primary);
             draw_text_center(gfx, d2d, "RAM", D2D_RECT_F { left: c2x - 26.0, top: cy + 34.0, right: c2x + 26.0, bottom: cy + 50.0 }, 10.2, weight_bold(), muted);
 
+            let foot_lbl = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(t.gpu_util_pct, t.gpu_temp_c) {
+                gpu_s
+            } else {
+                format!("Aether: {:.1} MB", t.own_ram_mb)
+            };
             draw_text_center(
                 gfx, d2d,
-                &format!("Aether: {:.1} MB", t.own_ram_mb),
+                &foot_lbl,
                 D2D_RECT_F { left: card.left + pad, top: card.bottom - 26.0, right: card.right - pad, bottom: card.bottom - 10.0 },
                 10.5, weight_semibold(), rgba(74, 222, 128, 0.92),
             );
         }
         WidgetSize::Medium => {
             draw_text_left(gfx, d2d, tr(cfg.language, "RENDIMIENTO EN VIVO", "LIVE SYSTEM TELEMETRY"), D2D_RECT_F { left: card.left + pad, top: card.top + 12.0, right: card.right - 120.0, bottom: card.top + 28.0 }, 10.2, weight_bold(), cyan);
-            draw_text_right(gfx, d2d, &format!("Aether {:.1} MB", t.own_ram_mb), D2D_RECT_F { left: card.right - 120.0, top: card.top + 12.0, right: card.right - pad, bottom: card.top + 28.0 }, 10.2, weight_bold(), green);
+            let top_right_lbl = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(t.gpu_util_pct, t.gpu_temp_c) {
+                gpu_s
+            } else {
+                format!("Aether {:.1} MB", t.own_ram_mb)
+            };
+            draw_text_right(gfx, d2d, &top_right_lbl, D2D_RECT_F { left: card.right - 146.0, top: card.top + 12.0, right: card.right - pad, bottom: card.top + 28.0 }, 10.2, weight_bold(), green);
 
             let half_w = (card.right - card.left - pad * 2.0 - 12.0) * 0.5;
             // Left: CPU Ring + Live Sparkline
@@ -3110,7 +3120,16 @@ fn render_ios_system_monitor(
                 unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: eff, radiusX: 12.0, radiusY: 12.0 }, &ebg); }
             }
             draw_text_left(gfx, d2d, &format!("↓ {}   ↑ {}", format_net_speed(t.net_down_kbps), format_net_speed(t.net_up_kbps)), D2D_RECT_F { left: eff.left + 12.0, top: eff.top + 5.0, right: eff.left + 190.0, bottom: eff.top + 22.0 }, 11.4, weight_bold(), rgba(56, 212, 168, 0.96));
-            draw_text_left(gfx, d2d, "Aether · Direct2D · 240 Hz", D2D_RECT_F { left: eff.left + 12.0, top: eff.top + 22.0, right: eff.left + 190.0, bottom: eff.bottom - 4.0 }, 10.0, weight_medium(), muted);
+            let sub_meta = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(t.gpu_util_pct, t.gpu_temp_c) {
+                if t.gpu_vram_total_gb > 0.5 {
+                    format!("{} · {:.1}/{:.0} GB", gpu_s, t.gpu_vram_used_gb, t.gpu_vram_total_gb)
+                } else {
+                    gpu_s
+                }
+            } else {
+                "Aether · Direct2D · 240 Hz".to_string()
+            };
+            draw_text_left(gfx, d2d, &sub_meta, D2D_RECT_F { left: eff.left + 12.0, top: eff.top + 22.0, right: eff.left + 215.0, bottom: eff.bottom - 4.0 }, 9.8, weight_semibold(), muted);
             draw_text_right(gfx, d2d, &format!("{:.1} MB  ·  {:.1}% CPU", t.own_ram_mb, t.own_cpu_pct), D2D_RECT_F { left: eff.left + 170.0, top: eff.top, right: eff.right - 12.0, bottom: eff.bottom }, 12.0, weight_bold(), green);
         }
     }
@@ -3691,11 +3710,16 @@ fn render_ios_gaming_hub(
                 D2D_RECT_F { left: card.left + 8.0, top: card.top + 38.0, right: card.right - 8.0, bottom: card.top + 86.0 },
                 30.0, weight_bold(), ping_col,
             );
+            let sub_stat = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(t.gpu_util_pct, t.gpu_temp_c) {
+                gpu_s
+            } else {
+                format!("CPU {:.0}% · RAM {}%", t.sys_cpu_pct, t.sys_ram_pct)
+            };
             draw_text_center(
                 gfx, d2d,
-                &format!("CPU {:.0}% · RAM {}%", t.sys_cpu_pct, t.sys_ram_pct),
+                &sub_stat,
                 D2D_RECT_F { left: card.left + 8.0, top: card.top + 88.0, right: card.right - 8.0, bottom: card.top + 108.0 },
-                11.2, weight_semibold(), muted,
+                11.0, weight_semibold(), muted,
             );
             let pill = D2D_RECT_F { left: card.left + pad, top: card.bottom - 42.0, right: card.right - pad, bottom: card.bottom - 14.0 };
             let pbg = if game_on { rgba(48, 209, 88, 0.90) } else { rgba(255, 255, 255, 0.11) };
@@ -3716,10 +3740,15 @@ fn render_ios_gaming_hub(
             );
         }
         WidgetSize::Medium => {
+            let gh_hdr = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(t.gpu_util_pct, t.gpu_temp_c) {
+                format!("GAMING HUB · {}", gpu_s)
+            } else {
+                "GAMING HUB · iOS 27".to_string()
+            };
             draw_text_left(
-                gfx, d2d, "GAMING HUB · iOS 26",
-                D2D_RECT_F { left: card.left + pad, top: card.top + 13.0, right: card.left + 190.0, bottom: card.top + 29.0 },
-                9.8, weight_bold(), cyan,
+                gfx, d2d, &gh_hdr,
+                D2D_RECT_F { left: card.left + pad, top: card.top + 13.0, right: card.right - pad, bottom: card.top + 29.0 },
+                9.6, weight_bold(), cyan,
             );
             draw_soft_glow_ellipse(d2d, card.left + 76.0, card.top + 64.0, 62.0, 34.0, 48, 209, 88, 0.16);
             draw_text_left(
@@ -3774,9 +3803,14 @@ fn render_ios_gaming_hub(
                 D2D_RECT_F { left: card.left + pad, top: card.top + 14.0, right: card.right - 96.0, bottom: card.top + 32.0 },
                 10.4, weight_bold(), cyan,
             );
+            let top_gh_r = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(t.gpu_util_pct, t.gpu_temp_c) {
+                gpu_s
+            } else {
+                format!("Aether {:.0} MB", t.own_ram_mb)
+            };
             draw_text_right(
-                gfx, d2d, &format!("Aether {:.0} MB", t.own_ram_mb),
-                D2D_RECT_F { left: card.right - 120.0, top: card.top + 14.0, right: card.right - pad, bottom: card.top + 32.0 },
+                gfx, d2d, &top_gh_r,
+                D2D_RECT_F { left: card.right - 146.0, top: card.top + 14.0, right: card.right - pad, bottom: card.top + 32.0 },
                 10.0, weight_semibold(), green,
             );
 

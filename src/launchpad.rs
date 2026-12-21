@@ -52,6 +52,18 @@ enum LaunchpadCat {
     Tools,
 }
 
+impl LaunchpadCat {
+    fn index(self) -> usize {
+        match self {
+            LaunchpadCat::All => 0,
+            LaunchpadCat::Favorites => 1,
+            LaunchpadCat::Recent => 2,
+            LaunchpadCat::Games => 3,
+            LaunchpadCat::Tools => 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum HitAction {
     Category(LaunchpadCat),
@@ -80,6 +92,12 @@ pub struct LaunchpadWindow {
     pub visible: bool,
     pub dirty: bool,
     fade_alpha: f32,
+    slide_y: f32,
+    anchor_x: i32,
+    anchor_y: i32,
+    cat_pill_idx: f32,
+    tile_scales: [f32; PER_PAGE],
+    tiles_animating: bool,
     last_anim: Instant,
 
     all_apps: Vec<IndexedApp>,
@@ -142,6 +160,12 @@ impl LaunchpadWindow {
                 visible: false,
                 dirty: false,
                 fade_alpha: 1.0,
+                slide_y: 0.0,
+                anchor_x: mon.left + 100,
+                anchor_y: mon.top + 80,
+                cat_pill_idx: 0.0,
+                tile_scales: [0.0; PER_PAGE],
+                tiles_animating: false,
                 last_anim: Instant::now(),
                 all_apps: Vec::new(),
                 last_indexed_at: None,
@@ -159,7 +183,11 @@ impl LaunchpadWindow {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && self.fade_alpha < 0.995
+        self.visible
+            && (self.fade_alpha < 0.995
+                || self.slide_y.abs() > 0.3
+                || (self.cat.index() as f32 - self.cat_pill_idx).abs() > 0.006
+                || self.tiles_animating)
     }
 
     pub fn installed_app_names(&mut self) -> Vec<String> {
@@ -210,8 +238,15 @@ impl LaunchpadWindow {
         self.w_px = ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32;
         self.h_px = ((PANEL_H + SHADOW_PAD * 2.0) * dpi).round() as u32;
         let x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
-        let y = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2 - (16.0 * dpi) as i32;
+        let y = (mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2 - (16.0 * dpi) as i32)
+            .max(mon.top + 28);
 
+        self.anchor_x = x;
+        self.anchor_y = y;
+        self.slide_y = 16.0;
+        self.cat_pill_idx = self.cat.index() as f32;
+        self.tile_scales = [0.0; PER_PAGE];
+        self.tiles_animating = false;
         self.visible = true;
         self.fade_alpha = 0.08;
         self.last_anim = Instant::now();
@@ -222,7 +257,7 @@ impl LaunchpadWindow {
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y.max(mon.top + 28),
+                y + (self.slide_y * dpi).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_SHOWWINDOW,
@@ -370,23 +405,45 @@ impl LaunchpadWindow {
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
         self.last_anim = now;
-        let mut fade_moved = false;
+        let mut win_moved = false;
+        let k_win = 1.0 - (-26.0 * dt).exp();
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-24.0 * dt).exp());
+            self.fade_alpha += (1.0 - self.fade_alpha) * k_win;
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
             }
-            fade_moved = true;
+            win_moved = true;
         }
+        if self.slide_y.abs() > 0.25 {
+            self.slide_y += (0.0 - self.slide_y) * k_win;
+            if self.slide_y.abs() <= 0.25 {
+                self.slide_y = 0.0;
+            }
+            win_moved = true;
+        }
+        let target_cat = self.cat.index() as f32;
+        if (target_cat - self.cat_pill_idx).abs() > 0.005 {
+            self.cat_pill_idx += (target_cat - self.cat_pill_idx) * (1.0 - (-28.0 * dt).exp());
+            if (target_cat - self.cat_pill_idx).abs() <= 0.005 {
+                self.cat_pill_idx = target_cat;
+            }
+            self.dirty = true;
+        }
+        if self.tiles_animating {
+            self.dirty = true;
+        }
+        let cur_y = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+        let alpha_u8 = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
         if !self.dirty {
-            if fade_moved {
+            if win_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    s.present_cached_alpha((self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8);
+                    s.present_cached_pos_alpha(self.anchor_x, cur_y, alpha_u8);
                 }
             }
             return;
         }
         self.dirty = false;
+        self.tiles_animating = false;
         self.hits.clear();
 
         if self.surface.is_none() {
@@ -468,6 +525,17 @@ impl LaunchpadWindow {
         ];
         let active_txt = accent_contrast_fg([ar, ag, ab]);
         let seg_w = (seg_r.right - seg_r.left - 6.0) / 5.0;
+        // 240 Hz Gliding Active Category Pill!
+        let glide_r = D2D_RECT_F {
+            left: seg_r.left + 3.0 + self.cat_pill_idx * seg_w,
+            top: seg_r.top + 3.0,
+            right: seg_r.left + 3.0 + (self.cat_pill_idx + 1.0) * seg_w,
+            bottom: seg_r.bottom - 3.0,
+        };
+        if let Some(abg) = solid_brush(&d2d, rgba(ar, ag, ab, 0.92)) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: glide_r, radiusX: 9.0, radiusY: 9.0 }, &abg); }
+        }
+        draw_liquid_glass_rim(&d2d, glide_r, 9.0, 0.42, 0.12, 0.16, 0.85);
         for (i, &(ct, lbl)) in cats.iter().enumerate() {
             let sr = D2D_RECT_F {
                 left: seg_r.left + 3.0 + i as f32 * seg_w,
@@ -476,11 +544,7 @@ impl LaunchpadWindow {
                 bottom: seg_r.bottom - 3.0,
             };
             let act = self.cat == ct;
-            if act {
-                if let Some(abg) = solid_brush(&d2d, rgba(ar, ag, ab, 0.92)) {
-                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 9.0, radiusY: 9.0 }, &abg); }
-                }
-            } else if self.is_hovered(sr) {
+            if !act && self.is_hovered(sr) {
                 if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.08)) {
                     unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 9.0, radiusY: 9.0 }, &hb); }
                 }
@@ -537,26 +601,40 @@ impl LaunchpadWindow {
                     bottom: grid_t + (row + 1) as f32 * cell_h - 4.0,
                 };
                 let hov = self.is_hovered(cell) || self.kb_slot == Some(slot);
-                if hov {
+                let target_sc = if hov { 1.0 } else { 0.0 };
+                let cur_sc = &mut self.tile_scales[slot];
+                if (target_sc - *cur_sc).abs() > 0.008 {
+                    *cur_sc += (target_sc - *cur_sc) * (1.0 - (-24.0 * dt).exp());
+                    if (target_sc - *cur_sc).abs() <= 0.008 {
+                        *cur_sc = target_sc;
+                    } else {
+                        self.tiles_animating = true;
+                    }
+                } else {
+                    *cur_sc = target_sc;
+                }
+                let sc = *cur_sc;
+                if sc > 0.02 {
                     let is_kb = self.kb_slot == Some(slot);
                     if let Some(hb) = solid_brush(
                         &d2d,
-                        if is_kb { rgba(ar, ag, ab, 0.22) } else { rgba(255, 255, 255, 0.085) },
+                        if is_kb { rgba(ar, ag, ab, 0.22 * sc) } else { rgba(255, 255, 255, 0.085 * sc) },
                     ) {
                         unsafe {
                             d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cell, radiusX: 16.0, radiusY: 16.0 }, &hb);
                         }
                     }
-                    draw_liquid_glass_rim(&d2d, cell, 16.0, if is_kb { 0.44 } else { 0.24 }, 0.08, 0.14, 0.95);
+                    draw_liquid_glass_rim(&d2d, cell, 16.0, (if is_kb { 0.44 } else { 0.24 }) * sc, 0.08 * sc, 0.14 * sc, 0.95);
                 }
 
-                let ico_sz = if hov { 62.0 } else { 58.0 };
+                let ico_sz = 58.0 + sc * 5.0;
+                let lift = sc * 2.5;
                 let icx = (cell.left + cell.right) * 0.5;
                 let ico_r = D2D_RECT_F {
                     left: icx - ico_sz * 0.5,
-                    top: cell.top + 10.0 - if hov { 2.0 } else { 0.0 },
+                    top: cell.top + 10.0 - lift,
                     right: icx + ico_sz * 0.5,
-                    bottom: cell.top + 10.0 - if hov { 2.0 } else { 0.0 } + ico_sz,
+                    bottom: cell.top + 10.0 - lift + ico_sz,
                 };
                 draw_soft_shadow(&d2d, ico_r, ico_sz * 0.23, 8.0, 4.0, 0.44);
 
@@ -719,7 +797,10 @@ impl LaunchpadWindow {
         }
 
         if let Some(s) = self.surface.as_ref() {
-            s.end_draw_and_present_alpha(gfx, (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8);
+            unsafe {
+                let _ = s.d2d.EndDraw(None, None);
+            }
+            s.present_cached_pos_alpha(self.anchor_x, cur_y, alpha_u8);
         }
     }
 

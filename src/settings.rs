@@ -115,7 +115,6 @@ enum ControlAction {
     ToggleDockHoverPreviews,
     ToggleDodgeWindows,
     ToggleAlwaysAutoHide,
-    ToggleDockFollowCursor,
     ToggleSyncPins,
     ToggleDockSpotlight,
     ToggleDockDownloads,
@@ -203,6 +202,7 @@ pub struct SettingsWindow {
     wallpaper_thumbs: HashMap<usize, ID2D1Bitmap>,
     pub dirty: bool,
     fade_alpha: f32,
+    slide_y: f32,
     sidebar_pill_idx: f32,
     switch_anim: HashMap<(usize, usize), f32>,
     switch_slot_counter: usize,
@@ -278,6 +278,7 @@ impl SettingsWindow {
                 wallpaper_thumbs: HashMap::new(),
                 dirty: true,
                 fade_alpha: 1.0,
+                slide_y: 0.0,
                 sidebar_pill_idx: 0.0,
                 switch_anim: HashMap::new(),
                 switch_slot_counter: 0,
@@ -292,6 +293,7 @@ impl SettingsWindow {
     pub fn is_animating(&self) -> bool {
         self.visible
             && (self.fade_alpha < 0.995
+                || self.slide_y.abs() > 0.3
                 || (self.tab.index() as f32 - self.sidebar_pill_idx).abs() > 0.005
                 || self.switch_any_moving)
     }
@@ -311,12 +313,14 @@ impl SettingsWindow {
             self.x_px = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
             self.y_px = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2;
             self.fade_alpha = 0.08;
+            self.slide_y = 14.0;
             self.last_anim = Instant::now();
         }
         self.dirty = true;
         unsafe {
             if !was_visible {
-                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x_px, self.y_px, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
+                let sy = self.y_px + (self.slide_y * self.dpi_scale).round() as i32;
+                let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x_px, sy, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
             } else {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             }
@@ -360,10 +364,18 @@ impl SettingsWindow {
         self.last_anim = now;
         self.frame_dt = dt;
         let mut fade_moved = false;
+        let k_win = 1.0 - (-24.0 * dt).exp();
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-22.0 * dt).exp());
+            self.fade_alpha += (1.0 - self.fade_alpha) * k_win;
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
+            }
+            fade_moved = true;
+        }
+        if self.slide_y.abs() > 0.25 {
+            self.slide_y += (0.0 - self.slide_y) * k_win;
+            if self.slide_y.abs() <= 0.25 {
+                self.slide_y = 0.0;
             }
             fade_moved = true;
         }
@@ -378,11 +390,12 @@ impl SettingsWindow {
         if self.switch_any_moving {
             self.dirty = true;
         }
+        let cur_y = self.y_px + (self.slide_y * self.dpi_scale).round() as i32;
+        let alpha_u8 = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
         if !self.dirty {
             if fade_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-                    s.present_cached_alpha(a);
+                    s.present_cached_pos_alpha(self.x_px, cur_y, alpha_u8);
                 }
             }
             return;
@@ -518,7 +531,7 @@ impl SettingsWindow {
         draw_text_left(
             gfx,
             &d2d,
-            &format!("v{} · iOS 26 · 240 Hz", CURRENT_VERSION),
+            &format!("v{} · iOS 27 · 240 Hz", CURRENT_VERSION),
             D2D_RECT_F { left: logo_r.right + 11.0, top: card.top + 35.0, right: side_rect.right - 12.0, bottom: card.top + 50.0 },
             10.2,
             weight_medium(),
@@ -751,15 +764,21 @@ impl SettingsWindow {
                 );
             }
         }
-        // 3rd Telemetry Row: Live Ping + Active Studio Mode Dots
-        let net_txt = match live.telemetry.net_ping_ms {
-            Some(ms) => format!("{} ms · 240 Hz", ms),
-            None => "240 Hz · Direct2D".to_string(),
+        // 3rd Telemetry Row: Live Hardware GPU °C/% or Ping + Active Studio Mode Dots
+        let net_txt = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(
+            live.telemetry.gpu_util_pct,
+            live.telemetry.gpu_temp_c,
+        ) {
+            gpu_s
+        } else if let Some(ms) = live.telemetry.net_ping_ms {
+            format!("{} ms · 240 Hz", ms)
+        } else {
+            "240 Hz · Direct2D".to_string()
         };
         draw_text_left(
             gfx, &d2d, &net_txt,
-            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 78.0, right: perf.right - 52.0, bottom: perf.top + 94.0 },
-            9.6, weight_semibold(), rgba(255, 255, 255, 0.56),
+            D2D_RECT_F { left: perf.left + 12.0, top: perf.top + 78.0, right: perf.right - 46.0, bottom: perf.top + 94.0 },
+            9.5, weight_semibold(), rgba(255, 255, 255, 0.62),
         );
         let mut dot_x = perf.right - 16.0;
         for (on, [dr, dg, db]) in [
@@ -799,8 +818,10 @@ impl SettingsWindow {
         }
 
         if let Some(s) = self.surface.as_ref() {
-            let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-            s.end_draw_and_present_alpha(gfx, a);
+            unsafe {
+                let _ = s.d2d.EndDraw(None, None);
+            }
+            s.present_cached_pos_alpha(self.x_px, cur_y, alpha_u8);
         }
     }
 
@@ -1713,14 +1734,13 @@ impl SettingsWindow {
             tr(lang, "Auto-ocultado inteligente, tamaño, magnificación a 240 FPS y temas de iconos", "Smart window dodging, 240 FPS magnification and icon tint themes"),
         );
 
-        // Group 1: Behavior toggles (11 compact rows * 32.5px = 357.5px)
-        self.draw_group_box(d2d, c.left, y, w, 358.0);
+        // Group 1: Behavior toggles (10 compact rows * 32.5px = 325px — Dock permanently locked to Windows Primary Monitor)
+        self.draw_group_box(d2d, c.left, y, w, 326.0);
         let mut gy = y;
-        let rows_dock: [(&str, bool, ControlAction); 11] = [
-            (tr(lang, "Mostrar Fluid Dock inferior", "Show Bottom Fluid Dock"), cfg.show_dock, ControlAction::ToggleShowDock),
+        let rows_dock: [(&str, bool, ControlAction); 10] = [
+            (tr(lang, "Mostrar Fluid Dock inferior (pantalla principal)", "Show Bottom Fluid Dock (primary display)"), cfg.show_dock, ControlAction::ToggleShowDock),
             (tr(lang, "Vista previa GPU al pasar el ratón por apps abiertas", "Live GPU Window Previews on Dock icon hover"), cfg.dock_hover_previews, ControlAction::ToggleDockHoverPreviews),
             (tr(lang, "Cápsula inferior derecha (Control Center, ^ procesos y reloj)", "Bottom-right Status Capsule (Control Center, ^ apps & clock)"), cfg.show_tray_capsule, ControlAction::ToggleTrayCapsule),
-            (tr(lang, "Dock Multi-Monitor (sigue el ratón al borde inferior de cada pantalla)", "Multi-Monitor Smart Dock (follows cursor to any display bottom)"), cfg.dock_follow_cursor, ControlAction::ToggleDockFollowCursor),
             (tr(lang, "Ocultar al maximizar o solapar ventanas (no tapa texto)", "Auto-dodge maximized & overlapping windows"), cfg.dock_dodge_windows, ControlAction::ToggleDodgeWindows),
             (tr(lang, "Ocultar siempre (aparece al tocar borde inferior)", "Always auto-hide (reveal on bottom edge)"), cfg.dock_always_auto_hide, ControlAction::ToggleAlwaysAutoHide),
             (tr(lang, "Sincronizar apps fijadas de Windows", "Sync Windows Taskbar pinned apps"), cfg.dock_sync_taskbar_pins, ControlAction::ToggleSyncPins),
@@ -1749,7 +1769,7 @@ impl SettingsWindow {
             self.hits.push(HitItem { rect: row, action: act });
             gy += rh;
         }
-        y += 368.0;
+        y += 338.0;
 
         // Group 2: Size & Magnification Sliders (92px)
         self.draw_group_box(d2d, c.left, y, w, 92.0);
@@ -3077,11 +3097,6 @@ impl SettingsWindow {
                         ControlAction::ToggleAlwaysAutoHide => {
                             cfg.dock_always_auto_hide = !cfg.dock_always_auto_hide;
                             cfg.save();
-                        }
-                        ControlAction::ToggleDockFollowCursor => {
-                            cfg.dock_follow_cursor = !cfg.dock_follow_cursor;
-                            cfg.save();
-                            actions.push(AppAction::ApplyConfigChanges);
                         }
                         ControlAction::ToggleSyncPins => {
                             cfg.dock_sync_taskbar_pins = !cfg.dock_sync_taskbar_pins;

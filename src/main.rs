@@ -98,14 +98,15 @@ use crate::quick_look::QuickLookWindow;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
-    collect_open_windows, copy_text_to_clipboard, empty_recycle_bin,
-    enforce_desktop_icons_hidden_if_enabled, enforce_taskbar_hidden_if_enabled, focus_window_hwnd,
-    foreground_top_bar_info, get_cursor_monitor_rect, get_primary_monitor_rect,
-    hide_windows_taskbar, idle_time_secs, is_foreground_true_fullscreen, launch_path,
-    launch_snipping_tool, lock_workstation, open_recycle_bin, query_active_power_plan,
-    restore_all_windows_ui, restore_windows_taskbar, resume_wallpaper_engine_if_running,
-    set_desktop_icons_visible, set_keep_awake, set_start_with_windows, set_windows_power_plan,
-    should_dock_auto_hide, snap_foreground_window, snap_window_hwnd, unclip_cursor_if_stuck,
+    capture_primary_screen_png_and_clipboard, cleanup_legacy_aether_cache, collect_open_windows,
+    copy_text_to_clipboard, empty_recycle_bin, enforce_desktop_icons_hidden_if_enabled,
+    enforce_taskbar_hidden_if_enabled, focus_window_hwnd, foreground_top_bar_info,
+    get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
+    is_foreground_true_fullscreen, launch_path, launch_snipping_tool, lock_workstation,
+    open_recycle_bin, query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
+    resume_wallpaper_engine_if_running, set_desktop_icons_visible, set_keep_awake,
+    set_start_with_windows, set_windows_power_plan, should_dock_auto_hide, snap_foreground_window,
+    snap_window_hwnd, unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
@@ -148,6 +149,7 @@ const HK_LOCK_SCREEN: i32 = 12;
 const HK_SIRI: i32 = 13;
 const HK_CONTROL_CENTER: i32 = 14;
 const HK_MISSION_CONTROL: i32 = 15;
+const HK_STUDIO_SCREENSHOT: i32 = 16;
 
 struct RestoreGuard;
 impl Drop for RestoreGuard {
@@ -852,7 +854,7 @@ fn process_actions_inner(app: &mut AppState) {
                         app.cfg.lock_clock_style = LockClockStyle::LiquidGlass;
                         app.cfg.dock_material = DockMaterial::LiquidGlass;
                         app.island.show_toast(
-                            tr(app.cfg.language, "Perfil ❖ macOS 26 Full aplicado", "❖ macOS 26 Full profile applied").into(),
+                            tr(app.cfg.language, "Perfil ❖ macOS 27 Studio aplicado", "❖ macOS 27 Studio profile applied").into(),
                             app.cfg.accent_rgb(),
                         );
                     }
@@ -1303,6 +1305,30 @@ fn process_actions_inner(app: &mut AppState) {
                 app.island.mark_dirty();
             }
             AppAction::Screenshot => launch_snipping_tool(),
+            AppAction::CaptureStudioScreenshot => {
+                app.control_center.close();
+                app.spotlight.close();
+                app.launchpad.close();
+                match capture_primary_screen_png_and_clipboard() {
+                    Ok(path) => {
+                        let fname = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "PNG".to_string());
+                        app.island.show_toast(
+                            format!(
+                                "{}: {}",
+                                tr(app.cfg.language, "Captura PNG + Portapapeles", "Saved PNG + Clipboard"),
+                                fname
+                            ),
+                            [48, 209, 88],
+                        );
+                    }
+                    Err(_) => {
+                        launch_snipping_tool();
+                    }
+                }
+            }
             AppAction::OpenTrash => open_recycle_bin(),
             AppAction::EmptyTrash => {
                 empty_recycle_bin(app.host_hwnd);
@@ -1366,18 +1392,26 @@ fn process_actions_inner(app: &mut AppState) {
             }
             AppAction::CopyDiagnostics => {
                 let mon = get_primary_monitor_rect();
-                let (ram_mb, cpu_pct) = app
+                let (ram_mb, cpu_pct, gpu_str) = app
                     .media_svc
                     .state
                     .lock()
-                    .map(|s| (s.telemetry.own_ram_mb, s.telemetry.own_cpu_pct))
-                    .unwrap_or((0.0, 0.0));
+                    .map(|s| {
+                        let g = crate::media_audio::format_gpu_badge(
+                            s.telemetry.gpu_util_pct,
+                            s.telemetry.gpu_temp_c,
+                        )
+                        .unwrap_or_else(|| "GPU N/A".to_string());
+                        (s.telemetry.own_ram_mb, s.telemetry.own_cpu_pct, g)
+                    })
+                    .unwrap_or((0.0, 0.0, "GPU N/A".to_string()));
                 let (slots, loaded) = app.dock.icon_counts();
                 let diag = format!(
-                    "Aether Interface Pro v{} | Direct2D 240Hz | RAM: {:.2} MB | CPU: {:.2}% | Display: {}x{} | Dock: {}/{} icons | Desktop Icons: {} | Active Widgets: {} | Taskbar Hidden: {} | Caffeine: {}",
+                    "Aether Interface Pro v{} | Direct2D 240Hz | RAM: {:.2} MB | CPU: {:.2}% | {} | Display: {}x{} | Dock: {}/{} icons | Desktop Icons: {} | Active Widgets: {} | Taskbar Hidden: {} | Caffeine: {}",
                     CURRENT_VERSION,
                     ram_mb,
                     cpu_pct,
+                    gpu_str,
                     mon.right - mon.left,
                     mon.bottom - mon.top,
                     loaded,
@@ -1460,9 +1494,18 @@ fn tick_frame(app: &mut AppState) -> bool {
 
     if app.timer.tick() {
         app.widgets.mark_dirty(WidgetKind::Timer);
+        let msg = if app.timer.pomodoro_is_break {
+            let mins = app.timer.total_secs / 60;
+            match app.cfg.language {
+                Language::Es => format!("¡Pomodoro #{} listo! Descanso de {} min", app.timer.completed_sessions, mins),
+                Language::En => format!("Pomodoro #{} done! {}-min break started", app.timer.completed_sessions, mins),
+            }
+        } else {
+            tr(app.cfg.language, "¡Temporizador finalizado!", "Timer finished!").into()
+        };
         app.island.show_toast(
-            tr(app.cfg.language, "¡Temporizador finalizado!", "Timer finished!").into(),
-            [255, 159, 10],
+            msg,
+            if app.timer.pomodoro_is_break { [48, 209, 88] } else { [255, 159, 10] },
         );
         // Subtle Windows notification chime when countdown hits 00:00
         unsafe {
@@ -1904,6 +1947,7 @@ unsafe extern "system" fn host_wnd_proc(
                             HK_SIRI => app.pending_actions.push(AppAction::TriggerSiri),
                             HK_CONTROL_CENTER => app.pending_actions.push(AppAction::ToggleControlCenter),
                             HK_MISSION_CONTROL => app.pending_actions.push(AppAction::ToggleMissionControl),
+                            HK_STUDIO_SCREENSHOT => app.pending_actions.push(AppAction::CaptureStudioScreenshot),
                             _ => {}
                         }
                         process_actions_inner(app);
@@ -2321,8 +2365,12 @@ fn main() {
         let _ = RegisterHotKey(host_hwnd, HK_SNAP_DOWN, mods, VK_DOWN.0 as u32);
         let _ = RegisterHotKey(host_hwnd, HK_LOCK_SCREEN, mods, b'L' as u32);
         let _ = RegisterHotKey(host_hwnd, HK_SIRI, mods, 0x20); // Ctrl + Alt + Space -> Siri!
-        let _ = RegisterHotKey(host_hwnd, HK_CONTROL_CENTER, mods, b'N' as u32); // Ctrl + Alt + N -> iOS 26 Control Center!
-        let _ = RegisterHotKey(host_hwnd, HK_MISSION_CONTROL, mods, b'M' as u32); // Ctrl + Alt + M -> macOS 26 Mission Control!
+        let _ = RegisterHotKey(host_hwnd, HK_CONTROL_CENTER, mods, b'N' as u32); // Ctrl + Alt + N -> iOS 27 Control Center!
+        let _ = RegisterHotKey(host_hwnd, HK_MISSION_CONTROL, mods, b'M' as u32); // Ctrl + Alt + M -> macOS 27 Mission Control!
+        let _ = RegisterHotKey(host_hwnd, HK_STUDIO_SCREENSHOT, mods, b'P' as u32); // Ctrl + Alt + P -> Studio Instant Screenshot!
+    }
+    if !benchmark_mode {
+        cleanup_legacy_aether_cache();
     }
 
     let gfx = GfxContext::new().expect("Direct2D init failed");
@@ -2554,6 +2602,7 @@ fn main() {
         let _ = UnregisterHotKey(host_hwnd, HK_SIRI);
         let _ = UnregisterHotKey(host_hwnd, HK_CONTROL_CENTER);
         let _ = UnregisterHotKey(host_hwnd, HK_MISSION_CONTROL);
+        let _ = UnregisterHotKey(host_hwnd, HK_STUDIO_SCREENSHOT);
     }
 
     APP.with(|cell| {
@@ -3238,7 +3287,7 @@ fn execute_single_siri_intent(
         }
         SiriIntent::TakeScreenshot => {
             app.siri.cancel();
-            app.pending_actions.push(AppAction::Screenshot);
+            app.pending_actions.push(AppAction::CaptureStudioScreenshot);
             process_actions_inner(app);
             return None;
         }

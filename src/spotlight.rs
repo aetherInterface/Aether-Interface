@@ -82,6 +82,12 @@ pub struct SpotlightWindow {
     pub visible: bool,
     pub dirty: bool,
     fade_alpha: f32,
+    slide_y: f32,
+    anchor_x: i32,
+    anchor_y: i32,
+    sel_pill_y: f32,
+    sel_pill_init: bool,
+    sel_pill_moving: bool,
     last_anim: Instant,
     open_cursor_pt: POINT,
     mouse_hover_unlocked: bool,
@@ -151,6 +157,12 @@ impl SpotlightWindow {
                 visible: false,
                 dirty: true,
                 fade_alpha: 1.0,
+                slide_y: 0.0,
+                anchor_x: x,
+                anchor_y: y,
+                sel_pill_y: 0.0,
+                sel_pill_init: false,
+                sel_pill_moving: false,
                 last_anim: Instant::now(),
                 open_cursor_pt: POINT::default(),
                 mouse_hover_unlocked: false,
@@ -196,7 +208,8 @@ impl SpotlightWindow {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && self.fade_alpha < 0.995
+        self.visible
+            && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.3 || self.sel_pill_moving)
     }
 
     /// Fuzzy-matches any installed Start Menu / Desktop app by voice query (used by Siri "abre <app>").
@@ -245,6 +258,9 @@ impl SpotlightWindow {
         self.rebuild_results(cfg);
         self.visible = true;
         self.fade_alpha = 0.08;
+        self.slide_y = -14.0;
+        self.sel_pill_init = false;
+        self.sel_pill_moving = false;
         self.last_anim = Instant::now();
         self.mouse_hover_unlocked = false;
         unsafe { let _ = GetCursorPos(&mut self.open_cursor_pt); }
@@ -257,12 +273,14 @@ impl SpotlightWindow {
         self.h_px = ((BAR_H_DIP + SHADOW_PAD * 2.0) * dpi).round() as u32;
         let x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
         let y = mon.top + ((mon.bottom - mon.top) as f32 * 0.19).round() as i32;
+        self.anchor_x = x;
+        self.anchor_y = y;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y,
+                y + (self.slide_y * dpi).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_SHOWWINDOW,
@@ -673,15 +691,15 @@ impl SpotlightWindow {
                 AppAction::ToggleMissionControl,
             ),
             (
-                tr(lang, "Centro de Control iOS 26", "iOS 26 Control Center"),
-                "Ctrl + Alt + N · Brillo, Audio, Wi-Fi, Enfoque",
+                tr(lang, "Centro de Control iOS 27", "iOS 27 Control Center"),
+                "Ctrl + Alt + N · Brillo, Audio, GPU, Enfoque",
                 "CTRL",
                 [10, 132, 255],
                 AppAction::ToggleControlCenter,
             ),
             (
                 tr(lang, "Opciones de Energía (Bloquear / Suspender / Apagar)", "Power Options (Lock / Sleep / Shut Down)"),
-                tr(lang, "Panel Liquid Glass macOS 26", "macOS 26 Liquid Glass Power Sheet"),
+                tr(lang, "Panel Liquid Glass macOS 27", "macOS 27 Liquid Glass Power Sheet"),
                 "PWR",
                 [255, 69, 58],
                 AppAction::OpenPowerDialog,
@@ -736,8 +754,15 @@ impl SpotlightWindow {
                 AppAction::ToggleDesktopIcons,
             ),
             (
-                tr(lang, "Captura de pantalla rápida", "Quick Screenshot"),
-                "Snipping Tool",
+                tr(lang, "Captura Studio Instantánea (PNG + Portapapeles)", "Instant Studio Screenshot (PNG + Clipboard)"),
+                "Ctrl + Alt + P · Escritorio PNG sin pérdida + Portapapeles",
+                "PNG",
+                [56, 212, 168],
+                AppAction::CaptureStudioScreenshot,
+            ),
+            (
+                tr(lang, "Recorte de pantalla (Snipping Tool)", "Screen Snip (Snipping Tool)"),
+                "Win + Shift + S",
                 "SNAP",
                 [90, 200, 250],
                 AppAction::Screenshot,
@@ -1066,19 +1091,46 @@ impl SpotlightWindow {
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
         self.last_anim = now;
-        let mut fade_moved = false;
+        let mut win_moved = false;
+        let k_win = 1.0 - (-26.0 * dt).exp();
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-24.0 * dt).exp());
+            self.fade_alpha += (1.0 - self.fade_alpha) * k_win;
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
             }
-            fade_moved = true;
+            win_moved = true;
         }
+        if self.slide_y.abs() > 0.25 {
+            self.slide_y += (0.0 - self.slide_y) * k_win;
+            if self.slide_y.abs() <= 0.25 {
+                self.slide_y = 0.0;
+            }
+            win_moved = true;
+        }
+        let target_pill_y = SHADOW_PAD + 62.0 + 7.0 + self.selected as f32 * 52.0;
+        if !self.sel_pill_init {
+            self.sel_pill_y = target_pill_y;
+            self.sel_pill_init = true;
+            self.sel_pill_moving = false;
+        } else if (target_pill_y - self.sel_pill_y).abs() > 0.35 {
+            self.sel_pill_y += (target_pill_y - self.sel_pill_y) * (1.0 - (-30.0 * dt).exp());
+            if (target_pill_y - self.sel_pill_y).abs() <= 0.35 {
+                self.sel_pill_y = target_pill_y;
+                self.sel_pill_moving = false;
+            } else {
+                self.sel_pill_moving = true;
+            }
+            self.dirty = true;
+        } else {
+            self.sel_pill_y = target_pill_y;
+            self.sel_pill_moving = false;
+        }
+        let cur_y = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+        let alpha_u8 = (self.fade_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
         if !self.dirty {
-            if fade_moved {
+            if win_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    let a = (self.fade_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
-                    s.present_cached_alpha(a);
+                    s.present_cached_pos_alpha(self.anchor_x, cur_y, alpha_u8);
                 }
             }
             return;
@@ -1209,9 +1261,30 @@ impl SpotlightWindow {
             }
         }
 
-        // 3. Split Studio Layout: Left Results List (456px) + Right macOS 26 Quick-Look Preview Pane (276px)!
+        // 3. Split Studio Layout: Left Results List (456px) + Right macOS 27 Quick-Look Preview Pane (276px)!
         let split_x = card.left + 462.0;
         let list_right = if has_preview { split_x - 8.0 } else { card.right - 10.0 };
+        if !self.results.is_empty() {
+            let glide_row = D2D_RECT_F {
+                left: card.left + 10.0,
+                top: self.sel_pill_y,
+                right: list_right,
+                bottom: self.sel_pill_y + row_h - 4.0,
+            };
+            let srr = D2D1_ROUNDED_RECT { rect: glide_row, radiusX: 12.0, radiusY: 12.0 };
+            if let Some(sb) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: glide_row.left, y: glide_row.top },
+                D2D_POINT_2F { x: glide_row.right, y: glide_row.top },
+                rgba(ar, ag, ab, 0.34),
+                rgba(ar, ag, ab, 0.14),
+            ) {
+                unsafe { d2d.FillRoundedRectangle(&srr, &sb); }
+            }
+            if let Some(sbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.56)) {
+                unsafe { d2d.DrawRoundedRectangle(&srr, &sbd, 1.0, None); }
+            }
+        }
         let mut y = card.top + input_h + 7.0;
         for (i, res) in self.results.iter().enumerate() {
             let row = D2D_RECT_F {
@@ -1222,21 +1295,6 @@ impl SpotlightWindow {
             };
             self.row_rects.push(row);
             let sel = i == self.selected;
-            if sel {
-                let srr = D2D1_ROUNDED_RECT { rect: row, radiusX: 12.0, radiusY: 12.0 };
-                if let Some(sb) = linear_gradient_brush(
-                    &d2d,
-                    D2D_POINT_2F { x: row.left, y: row.top },
-                    D2D_POINT_2F { x: row.right, y: row.top },
-                    rgba(ar, ag, ab, 0.34),
-                    rgba(ar, ag, ab, 0.14),
-                ) {
-                    unsafe { d2d.FillRoundedRectangle(&srr, &sb); }
-                }
-                if let Some(sbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.56)) {
-                    unsafe { d2d.DrawRoundedRectangle(&srr, &sbd, 1.0, None); }
-                }
-            }
 
             // Left Icon (32x32 real app icon or colored action badge)
             let icon_r = D2D_RECT_F {
@@ -1492,7 +1550,9 @@ impl SpotlightWindow {
                         AppAction::ToggleGameModeWinLock => draw_sf_gamepad(gfx, &d2d, pcx, icy, 30.0, ic),
                         AppAction::OpenSettings | AppAction::OpenSettingsTab(_) => draw_sf_gear(gfx, &d2d, pcx, icy, 30.0, ic),
                         AppAction::LockPc => draw_sf_lock(gfx, &d2d, pcx, icy, 28.0, ic),
-                        AppAction::Screenshot => draw_sf_capture(gfx, &d2d, pcx, icy, 30.0, ic),
+                        AppAction::Screenshot | AppAction::CaptureStudioScreenshot => {
+                            draw_sf_capture(gfx, &d2d, pcx, icy, 30.0, ic)
+                        }
                         AppAction::ToggleKeepAwake => draw_sf_caffeine(gfx, &d2d, pcx, icy, 28.0, ic),
                         AppAction::ExecuteSiriText(_) => draw_sf_sparkle(gfx, &d2d, pcx, icy, 30.0, ic),
                         _ => draw_text_center(gfx, &d2d, &sel_res.badge, badge_r, 15.0, weight_bold(), ic),
@@ -1545,8 +1605,10 @@ impl SpotlightWindow {
         );
 
         if let Some(s) = self.surface.as_ref() {
-            let a = (self.fade_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            s.end_draw_and_present_alpha(gfx, a);
+            unsafe {
+                let _ = s.d2d.EndDraw(None, None);
+            }
+            s.present_cached_pos_alpha(self.anchor_x, cur_y, alpha_u8);
         }
     }
 

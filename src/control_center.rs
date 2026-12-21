@@ -353,6 +353,10 @@ pub struct ControlCenterWindow {
     pub dirty: bool,
     fade_alpha: f32,
     slide_y: f32,
+    disp_bright: f32,
+    disp_vol: f32,
+    sliders_init: bool,
+    sliders_moving: bool,
     last_anim: Instant,
     eq_phase: f32,
     last_eq_redraw: Instant,
@@ -366,7 +370,7 @@ pub struct ControlCenterWindow {
     album_bmp: Option<ID2D1Bitmap>,
     album_art_ver: u64,
     album_accent: [u8; 3],
-    last_refresh_key: (u8, bool, bool, u8, bool, u64, usize, usize),
+    last_refresh_key: (u8, bool, bool, u8, bool, u64, usize, usize, u8),
 }
 
 impl ControlCenterWindow {
@@ -419,6 +423,10 @@ impl ControlCenterWindow {
                 dirty: false,
                 fade_alpha: 1.0,
                 slide_y: 0.0,
+                disp_bright: 0.8,
+                disp_vol: 0.5,
+                sliders_init: false,
+                sliders_moving: false,
                 last_anim: Instant::now(),
                 eq_phase: 0.0,
                 last_eq_redraw: Instant::now(),
@@ -431,13 +439,14 @@ impl ControlCenterWindow {
                 album_bmp: None,
                 album_art_ver: 0,
                 album_accent: [10, 132, 255],
-                last_refresh_key: (255, false, false, 255, false, 0, 0, 0),
+                last_refresh_key: (255, false, false, 255, false, 0, 0, 0, 255),
             })
         }
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35)
+        self.visible
+            && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35 || self.sliders_moving)
     }
 
     pub fn current_brightness_pct(&self) -> u8 {
@@ -516,6 +525,8 @@ impl ControlCenterWindow {
         self.panel_h = PANEL_H;
         self.slide_y = 14.0;
         self.fade_alpha = 0.08;
+        self.sliders_init = false;
+        self.sliders_moving = false;
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.dragging = None;
@@ -608,15 +619,50 @@ impl ControlCenterWindow {
         }
 
         let eff_vol = self.effective_volume(live);
+        let target_b = self.brightness.value();
+        let target_v = if live.master_muted { 0.0 } else { eff_vol };
+        if !self.sliders_init {
+            self.disp_bright = target_b;
+            self.disp_vol = target_v;
+            self.sliders_init = true;
+            self.sliders_moving = false;
+        } else {
+            let ks = 1.0 - (-26.0 * dt).exp();
+            let mut sm = false;
+            if (target_b - self.disp_bright).abs() > 0.004 {
+                self.disp_bright += (target_b - self.disp_bright) * ks;
+                if (target_b - self.disp_bright).abs() <= 0.004 {
+                    self.disp_bright = target_b;
+                } else {
+                    sm = true;
+                }
+                self.dirty = true;
+            } else {
+                self.disp_bright = target_b;
+            }
+            if (target_v - self.disp_vol).abs() > 0.004 {
+                self.disp_vol += (target_v - self.disp_vol) * ks;
+                if (target_v - self.disp_vol).abs() <= 0.004 {
+                    self.disp_vol = target_v;
+                } else {
+                    sm = true;
+                }
+                self.dirty = true;
+            } else {
+                self.disp_vol = target_v;
+            }
+            self.sliders_moving = sm;
+        }
         let key = (
             (eff_vol * 100.0).round() as u8,
             live.master_muted,
             live.mic_muted,
-            (self.brightness.value() * 100.0).round() as u8,
+            (target_b * 100.0).round() as u8,
             live.media.is_playing,
             live.media.art_version,
             live.output_devices.len(),
             live.input_devices.len(),
+            live.telemetry.gpu_temp_c.unwrap_or(live.telemetry.sys_ram_pct.min(100) as u8),
         );
         if key != self.last_refresh_key {
             self.last_refresh_key = key;
@@ -700,7 +746,12 @@ impl ControlCenterWindow {
             weight_bold(),
             fg,
         );
-        let badge_txt = if live.telemetry.has_battery {
+        let badge_txt = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(
+            live.telemetry.gpu_util_pct,
+            live.telemetry.gpu_temp_c,
+        ) {
+            gpu_s
+        } else if live.telemetry.has_battery {
             format!(
                 "CPU {:.0}% · BAT {}%{}",
                 live.telemetry.sys_cpu_pct,
@@ -837,7 +888,7 @@ impl ControlCenterWindow {
             gfx,
             &d2d,
             bright_r,
-            b_val,
+            self.disp_bright,
             "SUN",
             &format!("{}%", (b_val * 100.0).round() as i32),
             [255, 204, 64],
@@ -906,7 +957,7 @@ impl ControlCenterWindow {
             gfx,
             &d2d,
             vol_r,
-            if muted { 0.0 } else { eff_vol },
+            self.disp_vol,
             vol_icon,
             &vol_lbl,
             accent,
@@ -1643,7 +1694,7 @@ impl ControlCenterWindow {
                         }
                         CcHit::Screenshot => {
                             self.close();
-                            actions.push(AppAction::Screenshot);
+                            actions.push(AppAction::CaptureStudioScreenshot);
                         }
                         CcHit::PowerDialog => {
                             self.close();

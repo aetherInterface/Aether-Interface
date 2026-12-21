@@ -62,6 +62,8 @@ pub struct SharedTimer {
     pub last_tick: Instant,
     pub finished_flash_until: Option<Instant>,
     pub completed_sessions: u32,
+    pub pomodoro_auto_cycle: bool,
+    pub pomodoro_is_break: bool,
     pub stopwatch_mode: bool,
     pub sw_running: bool,
     pub sw_elapsed_secs: f64,
@@ -77,6 +79,8 @@ impl Default for SharedTimer {
             last_tick: Instant::now(),
             finished_flash_until: None,
             completed_sessions: 0,
+            pomodoro_auto_cycle: false,
+            pomodoro_is_break: false,
             stopwatch_mode: false,
             sw_running: false,
             sw_elapsed_secs: 0.0,
@@ -94,17 +98,25 @@ impl SharedTimer {
         self.start_seconds(mins * 60);
     }
 
+    pub fn start_pomodoro_cycle(&mut self) {
+        self.start_seconds(25 * 60);
+        self.pomodoro_auto_cycle = true;
+        self.pomodoro_is_break = false;
+    }
+
     pub fn start_seconds(&mut self, secs: u64) {
         self.total_secs = secs.max(5);
         self.remaining_secs = self.total_secs as f64;
         self.running = true;
+        self.pomodoro_auto_cycle = false;
+        self.pomodoro_is_break = false;
         self.last_tick = Instant::now();
         self.finished_flash_until = None;
     }
 
     pub fn toggle_pause(&mut self) {
         if self.remaining_secs <= 0.01 {
-            self.start_minutes(25);
+            self.start_pomodoro_cycle();
             return;
         }
         self.running = !self.running;
@@ -114,6 +126,8 @@ impl SharedTimer {
     pub fn reset(&mut self) {
         self.running = false;
         self.remaining_secs = 0.0;
+        self.pomodoro_auto_cycle = false;
+        self.pomodoro_is_break = false;
         self.finished_flash_until = None;
     }
 
@@ -147,9 +161,24 @@ impl SharedTimer {
         if self.remaining_secs > 0.0 {
             self.remaining_secs = (self.remaining_secs - dt).max(0.0);
             if self.remaining_secs <= 0.0 {
-                self.running = false;
-                self.completed_sessions = self.completed_sessions.saturating_add(1);
                 self.finished_flash_until = Some(now + Duration::from_secs(5));
+                if self.pomodoro_auto_cycle {
+                    if !self.pomodoro_is_break {
+                        self.completed_sessions = self.completed_sessions.saturating_add(1);
+                        self.pomodoro_is_break = true;
+                        let break_mins = if self.completed_sessions % 4 == 0 { 15 } else { 5 };
+                        self.total_secs = break_mins * 60;
+                        self.remaining_secs = self.total_secs as f64;
+                        self.running = true;
+                    } else {
+                        self.pomodoro_is_break = false;
+                        self.pomodoro_auto_cycle = false;
+                        self.running = false;
+                    }
+                } else {
+                    self.running = false;
+                    self.completed_sessions = self.completed_sessions.saturating_add(1);
+                }
                 return true;
             }
         }
@@ -292,6 +321,7 @@ pub enum AppAction {
     CancelSiri,
     SyncSiriConfig,
     Screenshot,
+    CaptureStudioScreenshot,
     OpenTrash,
     EmptyTrash,
     OpenConfigFolder,
@@ -411,6 +441,34 @@ mod tests {
         assert_eq!(p, PowerPlan::HighPerformance);
         assert_eq!(p.guid().len(), 36);
         assert_eq!(p.next(), PowerPlan::PowerSaver);
+    }
+
+    #[test]
+    fn pomodoro_auto_cycle_transitions_to_short_and_long_break() {
+        let mut t = SharedTimer::default();
+        t.start_pomodoro_cycle();
+        assert!(t.pomodoro_auto_cycle && !t.pomodoro_is_break);
+        t.remaining_secs = 0.001;
+        t.last_tick = Instant::now() - Duration::from_secs(1);
+        assert!(t.tick());
+        assert_eq!(t.completed_sessions, 1);
+        assert!(t.pomodoro_is_break && t.running);
+        assert_eq!(t.total_secs, 5 * 60);
+
+        // 4th completed focus session triggers 15-minute long break!
+        t.completed_sessions = 3;
+        t.pomodoro_is_break = false;
+        t.remaining_secs = 0.001;
+        t.last_tick = Instant::now() - Duration::from_secs(1);
+        assert!(t.tick());
+        assert_eq!(t.completed_sessions, 4);
+        assert!(t.pomodoro_is_break && t.total_secs == 15 * 60);
+
+        // Completing break ends cycle cleanly
+        t.remaining_secs = 0.001;
+        t.last_tick = Instant::now() - Duration::from_secs(1);
+        assert!(t.tick());
+        assert!(!t.running && !t.pomodoro_is_break && !t.pomodoro_auto_cycle);
     }
 
     #[test]

@@ -354,7 +354,10 @@ impl MenuBarWindow {
             | (if cfg.block_win_key_in_games { 4 } else { 0 });
         let metric_key = (
             live.telemetry.sys_cpu_pct.round() as u8,
-            live.telemetry.net_ping_ms.map(|p| p as i32).unwrap_or(-1),
+            live.telemetry
+                .gpu_temp_c
+                .map(|t| 1000 + t as i32)
+                .unwrap_or_else(|| live.telemetry.net_ping_ms.map(|p| p as i32).unwrap_or(-1)),
             flags,
         );
         if lt.wMinute != self.last_minute || metric_key != self.last_metric_key {
@@ -560,9 +563,18 @@ impl MenuBarWindow {
         let [ar, ag, ab] = cfg.accent_rgb();
         let cy = (pill.top + pill.bottom) * 0.5;
 
-        // 1. Compact Live Ping / CPU pill
+        // 1. Compact Live GPU °C / Ping / CPU pill
         let tel_r = D2D_RECT_F { left: pill.left + 8.0, top: pill.top + 3.0, right: pill.left + 90.0, bottom: pill.bottom - 3.0 };
-        let (tel_txt, tel_col) = if let Some(ms) = live.telemetry.net_ping_ms {
+        let (tel_txt, tel_col) = if let (Some(u), Some(tc)) = (live.telemetry.gpu_util_pct, live.telemetry.gpu_temp_c) {
+            let col = if tc <= 62 {
+                rgba(48, 209, 88, 0.96)
+            } else if tc <= 78 {
+                rgba(255, 159, 10, 0.96)
+            } else {
+                rgba(255, 69, 58, 0.96)
+            };
+            (format!("GPU {}% · {}°", u, tc), col)
+        } else if let Some(ms) = live.telemetry.net_ping_ms {
             let col = if ms <= 45 {
                 rgba(48, 209, 88, 0.96)
             } else if ms <= 95 {

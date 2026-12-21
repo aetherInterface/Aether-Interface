@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -6,13 +7,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows::core::{IUnknown, Interface, GUID};
+use windows::core::{IUnknown, Interface, GUID, PCSTR, PCWSTR};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
 use windows::Storage::Streams::{Buffer, InputStreamOptions};
-use windows::Win32::Foundation::{FILETIME, S_OK};
+use windows::Win32::Foundation::{FreeLibrary, FILETIME, HMODULE, S_OK};
 use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioMeterInformation};
 use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eMultimedia, eRender, AudioSessionStateActive,
@@ -21,6 +22,7 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::NetworkManagement::IpHelper::{GetIfTable, MIB_IFROW, MIB_IFTABLE};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_VALUE_TYPE,
 };
@@ -30,6 +32,7 @@ use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 
+use crate::gfx::wide;
 use crate::shell::get_process_exe_path;
 
 #[derive(Debug, Clone)]
@@ -73,6 +76,10 @@ pub struct SystemTelemetry {
     pub own_cpu_pct: f32,
     pub sys_cpu_pct: f32,
     pub sys_ram_pct: u32,
+    pub gpu_util_pct: Option<u8>,
+    pub gpu_temp_c: Option<u8>,
+    pub gpu_vram_used_gb: f32,
+    pub gpu_vram_total_gb: f32,
     pub net_down_kbps: f32,
     pub net_up_kbps: f32,
     pub net_ping_ms: Option<u32>,
@@ -88,12 +95,142 @@ impl Default for SystemTelemetry {
             own_cpu_pct: 0.0,
             sys_cpu_pct: 0.0,
             sys_ram_pct: 0,
+            gpu_util_pct: None,
+            gpu_temp_c: None,
+            gpu_vram_used_gb: 0.0,
+            gpu_vram_total_gb: 0.0,
             net_down_kbps: 0.0,
             net_up_kbps: 0.0,
             net_ping_ms: None,
             battery_pct: 100,
             has_battery: false,
             is_charging: true,
+        }
+    }
+}
+
+pub fn format_gpu_badge(util: Option<u8>, temp: Option<u8>) -> Option<String> {
+    match (util, temp) {
+        (Some(u), Some(t)) => Some(format!("GPU {}% · {}°C", u, t)),
+        (Some(u), None) => Some(format!("GPU {}%", u)),
+        (None, Some(t)) => Some(format!("GPU {}°C", t)),
+        (None, None) => None,
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NvmlUtilization {
+    gpu: u32,
+    memory: u32,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct NvmlMemory {
+    total: u64,
+    free: u64,
+    used: u64,
+}
+
+type FnNvmlInitV2 = unsafe extern "C" fn() -> i32;
+type FnNvmlShutdown = unsafe extern "C" fn() -> i32;
+type FnNvmlGetHandle = unsafe extern "C" fn(u32, *mut *mut c_void) -> i32;
+type FnNvmlGetUtil = unsafe extern "C" fn(*mut c_void, *mut NvmlUtilization) -> i32;
+type FnNvmlGetTemp = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> i32;
+type FnNvmlGetMem = unsafe extern "C" fn(*mut c_void, *mut NvmlMemory) -> i32;
+
+/// Zero-dependency dynamic NVIDIA NVML hardware telemetry reader (`nvml.dll`).
+/// Consumes 0 MB RAM on non-NVIDIA systems and <0.01% CPU when polling once per second.
+struct NvmlGpuReader {
+    hmod: HMODULE,
+    device: *mut c_void,
+    shutdown: FnNvmlShutdown,
+    get_util: FnNvmlGetUtil,
+    get_temp: FnNvmlGetTemp,
+    get_mem: FnNvmlGetMem,
+}
+
+impl NvmlGpuReader {
+    fn try_init() -> Option<Self> {
+        unsafe {
+            let dll = wide("nvml.dll");
+            let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
+            let init_p = GetProcAddress(hmod, PCSTR(b"nvmlInit_v2\0".as_ptr()));
+            let shut_p = GetProcAddress(hmod, PCSTR(b"nvmlShutdown\0".as_ptr()));
+            let handle_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()));
+            let util_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetUtilizationRates\0".as_ptr()));
+            let temp_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetTemperature\0".as_ptr()));
+            let mem_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetMemoryInfo\0".as_ptr()));
+
+            let (Some(init_p), Some(shut_p), Some(handle_p), Some(util_p), Some(temp_p), Some(mem_p)) =
+                (init_p, shut_p, handle_p, util_p, temp_p, mem_p)
+            else {
+                let _ = FreeLibrary(hmod);
+                return None;
+            };
+
+            let init_fn: FnNvmlInitV2 = std::mem::transmute::<*const c_void, FnNvmlInitV2>(init_p as *const c_void);
+            let shutdown: FnNvmlShutdown = std::mem::transmute::<*const c_void, FnNvmlShutdown>(shut_p as *const c_void);
+            let get_handle: FnNvmlGetHandle = std::mem::transmute::<*const c_void, FnNvmlGetHandle>(handle_p as *const c_void);
+            let get_util: FnNvmlGetUtil = std::mem::transmute::<*const c_void, FnNvmlGetUtil>(util_p as *const c_void);
+            let get_temp: FnNvmlGetTemp = std::mem::transmute::<*const c_void, FnNvmlGetTemp>(temp_p as *const c_void);
+            let get_mem: FnNvmlGetMem = std::mem::transmute::<*const c_void, FnNvmlGetMem>(mem_p as *const c_void);
+
+            if init_fn() != 0 {
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+            let mut device: *mut c_void = std::ptr::null_mut();
+            if get_handle(0, &mut device) != 0 || device.is_null() {
+                let _ = shutdown();
+                let _ = FreeLibrary(hmod);
+                return None;
+            }
+            Some(Self {
+                hmod,
+                device,
+                shutdown,
+                get_util,
+                get_temp,
+                get_mem,
+            })
+        }
+    }
+
+    fn sample(&self) -> (Option<u8>, Option<u8>, f32, f32) {
+        unsafe {
+            let mut util_s = NvmlUtilization::default();
+            let util = if (self.get_util)(self.device, &mut util_s) == 0 {
+                Some(util_s.gpu.min(100) as u8)
+            } else {
+                None
+            };
+            let mut temp_c = 0u32;
+            let temp = if (self.get_temp)(self.device, 0, &mut temp_c) == 0 && temp_c <= 130 {
+                Some(temp_c as u8)
+            } else {
+                None
+            };
+            let mut mem = NvmlMemory::default();
+            let (used_gb, total_gb) = if (self.get_mem)(self.device, &mut mem) == 0 && mem.total > 0 {
+                (
+                    (mem.used as f64 / 1_073_741_824.0) as f32,
+                    (mem.total as f64 / 1_073_741_824.0) as f32,
+                )
+            } else {
+                (0.0, 0.0)
+            };
+            (util, temp, used_gb, total_gb)
+        }
+    }
+}
+
+impl Drop for NvmlGpuReader {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = (self.shutdown)();
+            let _ = FreeLibrary(self.hmod);
         }
     }
 }
@@ -253,6 +390,7 @@ fn worker_loop(
     let mut prev_proc_kernel = 0u64;
     let mut prev_proc_user = 0u64;
     let mut prev_net_in: Option<(u64, u64, Instant)> = None;
+    let nvml_gpu = NvmlGpuReader::try_init();
     let mut last_slow_poll = Instant::now() - Duration::from_secs(10);
     let mut last_tel_poll = Instant::now() - Duration::from_secs(10);
     let mut last_media_poll = Instant::now() - Duration::from_secs(10);
@@ -433,6 +571,7 @@ fn worker_loop(
                 &mut prev_proc_kernel,
                 &mut prev_proc_user,
                 &mut prev_net_in,
+                nvml_gpu.as_ref(),
             );
             let p_raw = ping_ms_atomic.load(Ordering::Relaxed);
             tel.net_ping_ms = if p_raw > 0 { Some(p_raw as u32) } else { None };
@@ -1382,6 +1521,7 @@ fn poll_telemetry(
     prev_proc_kernel: &mut u64,
     prev_proc_user: &mut u64,
     prev_net: &mut Option<(u64, u64, Instant)>,
+    nvml_gpu: Option<&NvmlGpuReader>,
 ) -> SystemTelemetry {
     let mut tel = SystemTelemetry::default();
     unsafe {
@@ -1486,6 +1626,14 @@ fn poll_telemetry(
             };
             tel.is_charging = ps.ACLineStatus == 1;
         }
+        // Live Hardware NVIDIA GPU Telemetry via dynamic nvml.dll (0 MB on non-NVIDIA PCs!)
+        if let Some(gpu) = nvml_gpu {
+            let (u, t, used_gb, total_gb) = gpu.sample();
+            tel.gpu_util_pct = u;
+            tel.gpu_temp_c = t;
+            tel.gpu_vram_used_gb = used_gb;
+            tel.gpu_vram_total_gb = total_gb;
+        }
     }
     tel
 }
@@ -1517,6 +1665,20 @@ mod tests {
         assert_eq!(short_audio_device_label("Micrófono (FDUCE SL40 Audio Device)"), "FDUCE SL40 Audio Device");
         assert_eq!(short_audio_device_label("Auriculares (BW06-BT)"), "BW06-BT");
         assert_eq!(short_audio_device_label("LG ULTRAGEAR (NVIDIA High Definition Audio)"), "LG ULTRAGEAR");
+    }
+
+    #[test]
+    fn gpu_badge_formatting_and_nvml_probe_are_safe() {
+        assert_eq!(format_gpu_badge(Some(42), Some(58)), Some("GPU 42% · 58°C".to_string()));
+        assert_eq!(format_gpu_badge(Some(15), None), Some("GPU 15%".to_string()));
+        assert_eq!(format_gpu_badge(None, Some(61)), Some("GPU 61°C".to_string()));
+        assert_eq!(format_gpu_badge(None, None), None);
+        if let Some(reader) = NvmlGpuReader::try_init() {
+            let (u, t, used, total) = reader.sample();
+            assert!(u.map(|v| v <= 100).unwrap_or(true));
+            assert!(t.map(|v| v <= 130).unwrap_or(true));
+            assert!(used >= 0.0 && total >= used);
+        }
     }
 
     #[test]

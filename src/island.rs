@@ -3223,10 +3223,20 @@ impl IslandWindow {
                 }
             }
         } else {
+            let sys_label = if t.gpu_util_pct.is_some() || t.gpu_temp_c.is_some() {
+                tr(lang, "CPU · GPU · °C", "CPU · GPU · °C")
+            } else {
+                tr(lang, "Sistema CPU / RAM", "System CPU / RAM")
+            };
+            let sys_val = if let (Some(gu), Some(gt)) = (t.gpu_util_pct, t.gpu_temp_c) {
+                format!("{:.0}% · {}% · {}°C", t.sys_cpu_pct, gu, gt)
+            } else {
+                format!("{:.0}%  ·  {}%", t.sys_cpu_pct, t.sys_ram_pct)
+            };
             let cards = [
                 (tr(lang, "Aether RAM", "Aether RAM"), format!("{:.1} MB", t.own_ram_mb), rgba(74, 222, 128, 0.98)),
                 (tr(lang, "Aether CPU", "Aether CPU"), format!("{:.1}%", t.own_cpu_pct), rgba(96, 178, 255, 0.98)),
-                (tr(lang, "Sistema CPU / RAM", "System CPU / RAM"), format!("{:.0}%  ·  {}%", t.sys_cpu_pct, t.sys_ram_pct), rgba(255, 255, 255, 0.94)),
+                (sys_label, sys_val, rgba(255, 255, 255, 0.94)),
                 (
                     if t.has_battery {
                         tr(lang, "Batería / Red", "Power / Net")
@@ -3323,11 +3333,16 @@ impl IslandWindow {
             draw_text_left(
                 gfx,
                 d2d,
-                tr(lang, "EN VIVO · 240 HZ", "LIVE · 240 HZ"),
+                if let Some(gpu_s) = crate::media_audio::format_gpu_badge(t.gpu_util_pct, t.gpu_temp_c) {
+                    gpu_s
+                } else {
+                    tr(lang, "EN VIVO · 240 HZ", "LIVE · 240 HZ").to_string()
+                }
+                .as_str(),
                 D2D_RECT_F { left: body.left + 2.0, top: body.top - 2.0, right: pwr_r.left - 4.0, bottom: body.top + hdr_h - 2.0 },
                 8.8,
                 weight_bold(),
-                rgba(255, 255, 255, 0.42),
+                rgba(255, 255, 255, 0.56),
             );
         }
 
@@ -3815,7 +3830,7 @@ impl IslandWindow {
                 }
                 HitAction::Screenshot => {
                     self.expanded = false;
-                    actions.push(AppAction::Screenshot);
+                    actions.push(AppAction::CaptureStudioScreenshot);
                 }
                 HitAction::LockPc => {
                     self.expanded = false;

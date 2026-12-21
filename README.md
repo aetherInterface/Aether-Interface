@@ -1,6 +1,16 @@
-# 🚀 Aether Interface Pro — v2.1.4 (*Liquid Glass · iOS 26 / macOS 26 Tahoe Edition*)
+# 🚀 Aether Interface Pro — v3.0.0 (*Liquid Glass Studio · iOS 27 / macOS 27 Edition*)
 
-Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–18 MB` de RAM en reposo, `0.00%` CPU idle, **149+ tests unitarios**, 0 warnings).
+Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–20 MB` de RAM en reposo, `0.00%` CPU idle, **152+ tests unitarios**, 0 warnings).
+
+## ✨ Novedades v3.0.0 (*Major Release · iOS 27 / macOS 27 Studio*)
+- **🌡️ Telemetría Hardware GPU NVIDIA en vivo (NVML nativo · 0 dependencias):** lectura directa de uso **GPU %**, **temperatura °C** y **VRAM (GB)** vía `nvml.dll` (con fallback limpio a `0 MB` en equipos sin NVIDIA), integrada en **Dynamic Island**, **Control Center 4.0**, **Barra de Menú**, **Monitor PC**, **Gaming Hub** y **Ajustes Studio**.
+- **📸 Motor de Captura Studio Instantánea (`Ctrl + Alt + P`):** captura sin pérdida de la pantalla principal a **PNG en tu Escritorio (`Aether_Capture_YYYYMMDD_HHMMSS.png`)** y copia instantánea al **Portapapeles (`CF_DIB`)** en un solo clic desde `Ctrl + Alt + P`, Centro de Control, Dynamic Island, Spotlight o Siri (`0.00 MB` RAM en reposo).
+- **🎞️ Animaciones 240 Hz con física de resorte en TODAS las interfaces:**
+  - **Launchpad (`Win`):** entrada suave con deslizamiento + fade a 240 Hz, píldora de categoría deslizante continua y elevación/escala fluida por icono al pasar el ratón o navegar con teclado.
+  - **Spotlight 6.0 (`Alt + Space`):** entrada fluida desde arriba + píldora de selección deslizante a 240 Hz entre resultados.
+  - **Centro de Control 4.0 (`Ctrl + Alt + N`):** suavizado visual 240 Hz en barras de brillo y volumen + insignia GPU °C/% en vivo.
+  - **Ajustes Studio (`Ctrl + Alt + S`):** entrada suave a 240 Hz, eliminación de opciones redundantes (Dock siempre anclado a tu pantalla principal de Windows), limpieza automática de cachés heredadas y tarjeta *Motor en Vivo* con GPU en tiempo real.
+- **🍅 Ciclo Pomodoro Automático (25m Enfoque → 5m / 15m Descanso):** avance automático inteligente con descansos cortos de 5 min y descanso largo de 15 min cada 4 sesiones completadas.
 
 ## ✨ Novedades v2.1.4 (*Dock e Isla Fijos en Pantalla Principal*)
 - **🖥️ Fijados 100% a tu pantalla principal de Windows:** tanto el **Fluid Dock** como la **Isla Dinámica** permanecen siempre anclados en el monitor principal configurado en Ajustes de Pantalla de Windows (sin saltar al monitor secundario y resincronizándose al instante si cambias la pantalla principal).
@@ -37,25 +47,26 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 - **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
 ## 📦 Instalación y actualización rápida
-1. Descarga **`AetherInterface-2.1.4-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.1.3 conservando tus ajustes).
-3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v2.1.4` automáticamente con verificación SHA-256.
+1. Descarga **`AetherInterface-3.0.0-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.x conservando tus ajustes).
+3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v3.0.0` automáticamente con verificación SHA-256.
 
 ## ⌨️ Atajos globales
 | Atajo | Acción |
 | --- | --- |
-| `Alt + Space` | Abrir / cerrar Aether Spotlight 5.5 (`> cmd` ejecuta Siri 4.0 por texto) |
-| `Ctrl + Alt + N` | Abrir / cerrar Centro de Control 3.5 (brillo, Night Shift, volumen, micro, audio) |
-| `Ctrl + Alt + M` | Abrir / cerrar Mission Control 2.5 (Exposé GPU · Cuartos 2×2 · Dividir 50/50) |
-| `Alt + Tab` | Cambiador de ventanas macOS 26 con Vistas Previas en Vivo GPU (`W` cierra) |
-| `Win` | Abrir Launchpad 2.0 con favoritos (o bloqueada en juegos con **Modo Juego**) |
-| `Ctrl + Alt + Space` | Activar asistente por voz «Oye Siri» 4.0 en la Isla Dinámica |
+| `Alt + Space` | Abrir / cerrar Aether Spotlight 6.0 (`> cmd` ejecuta Siri por texto) |
+| `Ctrl + Alt + N` | Abrir / cerrar Centro de Control 4.0 (brillo, Night Shift, volumen, micro, GPU) |
+| `Ctrl + Alt + M` | Abrir / cerrar Mission Control 3.0 (Exposé GPU · Cuartos 2×2 · Dividir 50/50) |
+| `Ctrl + Alt + P` | Captura Studio Instantánea (PNG sin pérdida en Escritorio + Portapapeles) |
+| `Alt + Tab` | Cambiador de ventanas macOS 27 con Vistas Previas en Vivo GPU (`W` cierra) |
+| `Win` | Abrir Launchpad 3.0 a 240 Hz con favoritos (o bloqueada en juegos con **Modo Juego**) |
+| `Ctrl + Alt + Space` | Activar asistente por voz «Oye Siri» en la Isla Dinámica |
 | `Ctrl + Alt + ← / → / ↑ / ↓` | Acoplar ventana activa con silueta Liquid Glass Ghost Preview |
-| `Ctrl + Alt + L` | Pantalla de bloqueo iOS 26 multi-monitor (240 Hz) |
-| `Ctrl + Alt + S` | Abrir Ajustes Studio 5.0 (pestañas `1`–`6`, `Esc` cerrar, `↺ Fábrica` doble confirmación) |
+| `Ctrl + Alt + L` | Pantalla de bloqueo iOS 27 multi-monitor (240 Hz) |
+| `Ctrl + Alt + S` | Abrir Ajustes Studio (pestañas `1`–`6`, `Esc` cerrar, `↺ Fábrica` doble confirmación) |
 | `Ctrl + Alt + T` | Mostrar / ocultar barra de tareas de Windows |
 | `Ctrl + Alt + W` | Mostrar / ocultar los 13 widgets de escritorio |
-| `Ctrl + Alt + I` | Expandir / contraer Isla Dinámica |
+| `Ctrl + Alt + I` | Expandir / contraer Isla Dinámica 7.0 |
 | `Ctrl + Alt + V` / `C` | Historial de portapapeles fijado / Cuentagotas 2.0 (`Tab` alterna HEX/RGB/HSL/CSS) |
 
 ## 🛠️ Compilar desde código fuente

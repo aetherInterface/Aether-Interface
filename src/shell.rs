@@ -6,14 +6,22 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::core::{Interface, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, COLORREF, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    BOOL, COLORREF, GENERIC_WRITE, HANDLE, HWND, LPARAM, MAX_PATH, POINT, RECT, SYSTEMTIME, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow,
-    SetWindowRgn, HDC, HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+    GetDC, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow, ReleaseDC,
+    SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+    HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
+};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
+    IWICImagingFactory, WICBitmapEncoderNoCache,
 };
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
 use windows::Win32::System::Com::{
@@ -32,7 +40,7 @@ use windows::Win32::System::Registry::{
     KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
-use windows::Win32::System::SystemInformation::{GetTickCount, GetTickCount64};
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
@@ -2361,6 +2369,197 @@ pub fn set_windows_power_plan(plan: crate::shared::PowerPlan) {
     });
 }
 
+/// Formats a lossless Studio Screenshot PNG filename (`Aether_Capture_YYYYMMDD_HHMMSS.png`).
+pub fn format_studio_capture_filename(st: &SYSTEMTIME) -> String {
+    format!(
+        "Aether_Capture_{:04}{:02}{:02}_{:02}{:02}{:02}.png",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
+/// Non-destructive startup housekeeping: removes stale legacy cache directories (`cursors_v1`) from old builds.
+pub fn cleanup_legacy_aether_cache() {
+    let legacy_cursors = crate::config::app_data_dir().join("cursors_v1");
+    if legacy_cursors.is_dir() {
+        let _ = std::fs::remove_dir_all(&legacy_cursors);
+    }
+}
+
+/// Studio Instant Screenshot Engine (`Ctrl + Alt + P`):
+/// Captures the full Windows Primary Monitor via native GDI `BitBlt`, copies a crisp `CF_DIB` image directly
+/// to the Windows Clipboard, and encodes a lossless PNG via native Windows WIC to Desktop — 0.00 MB idle RAM!
+pub fn capture_primary_screen_png_and_clipboard() -> Result<String, String> {
+    const CF_DIB_FMT: u32 = 8;
+    let mon = get_primary_monitor_rect();
+    let w = (mon.right - mon.left).max(1) as u32;
+    let h = (mon.bottom - mon.top).max(1) as u32;
+    let stride = w * 4;
+    let byte_len = (stride as usize) * (h as usize);
+
+    let mut top_down_bgra = vec![0u8; byte_len];
+    unsafe {
+        let screen_dc = GetDC(HWND::default());
+        if screen_dc.is_invalid() {
+            return Err("GetDC failed".into());
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return Err("CreateCompatibleDC failed".into());
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32), // top-down BGRA for direct WIC PNG encoding
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: byte_len as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0);
+        let Ok(hbmp) = hbmp else {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return Err("CreateDIBSection failed".into());
+        };
+        if bits_ptr.is_null() {
+            let _ = DeleteObject(hbmp);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(HWND::default(), screen_dc);
+            return Err("DIB bits pointer was null".into());
+        }
+        let old = SelectObject(mem_dc, hbmp);
+        let blit_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            screen_dc,
+            mon.left,
+            mon.top,
+            SRCCOPY,
+        )
+        .is_ok();
+        if blit_ok {
+            std::ptr::copy_nonoverlapping(
+                bits_ptr as *const u8,
+                top_down_bgra.as_mut_ptr(),
+                byte_len,
+            );
+        }
+        let _ = SelectObject(mem_dc, old);
+        let _ = DeleteObject(hbmp);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(HWND::default(), screen_dc);
+        if !blit_ok {
+            return Err("BitBlt failed".into());
+        }
+
+        // Force opaque alpha channel (0xFF) so PNG viewers & clipboard consumers never see transparent desktop pixels
+        for px in top_down_bgra.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        // 1. Copy bottom-up CF_DIB directly to Windows Clipboard (universally pasteable in Discord, Paint, Edge, etc.)
+        let hdr_sz = std::mem::size_of::<BITMAPINFOHEADER>();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, hdr_sz + byte_len) {
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if !ptr.is_null() {
+                let dib_hdr = BITMAPINFOHEADER {
+                    biSize: hdr_sz as u32,
+                    biWidth: w as i32,
+                    biHeight: h as i32, // bottom-up standard CF_DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    biSizeImage: byte_len as u32,
+                    ..Default::default()
+                };
+                std::ptr::copy_nonoverlapping(
+                    &dib_hdr as *const _ as *const u8,
+                    ptr,
+                    hdr_sz,
+                );
+                let dst_pixels = ptr.add(hdr_sz);
+                let row_bytes = stride as usize;
+                for row in 0..(h as usize) {
+                    let src_row = top_down_bgra.as_ptr().add((h as usize - 1 - row) * row_bytes);
+                    std::ptr::copy_nonoverlapping(src_row, dst_pixels.add(row * row_bytes), row_bytes);
+                }
+                let _ = GlobalUnlock(hmem);
+                if OpenClipboard(HWND::default()).is_ok() {
+                    let _ = EmptyClipboard();
+                    let _ = SetClipboardData(CF_DIB_FMT, HANDLE(hmem.0));
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+    }
+
+    // 2. Encode lossless PNG via native Windows WIC to Desktop\Aether_Capture_YYYYMMDD_HHMMSS.png
+    let lt = unsafe { GetLocalTime() };
+    let fname = format_studio_capture_filename(&lt);
+    let target_dir = std::env::var("USERPROFILE")
+        .map(|u| std::path::PathBuf::from(u).join("Desktop"))
+        .ok()
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(crate::config::app_data_dir);
+    let out_path = target_dir.join(fname);
+    let out_str = out_path.to_string_lossy().to_string();
+
+    unsafe {
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory failed: {e}"))?;
+        let stream = factory
+            .CreateStream()
+            .map_err(|e| format!("WIC CreateStream failed: {e}"))?;
+        let wpath = wide(&out_str);
+        stream
+            .InitializeFromFilename(PCWSTR(wpath.as_ptr()), GENERIC_WRITE.0)
+            .map_err(|e| format!("WIC InitializeFromFilename failed: {e}"))?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatPng, std::ptr::null())
+            .map_err(|e| format!("WIC CreateEncoder failed: {e}"))?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| format!("WIC Encoder::Initialize failed: {e}"))?;
+        let mut frame = None;
+        let mut props = None;
+        encoder
+            .CreateNewFrame(&mut frame, &mut props)
+            .map_err(|e| format!("WIC CreateNewFrame failed: {e}"))?;
+        let frame = frame.ok_or_else(|| "WIC frame missing".to_string())?;
+        frame
+            .Initialize(props.as_ref())
+            .map_err(|e| format!("WIC frame Init failed: {e}"))?;
+        frame
+            .SetSize(w, h)
+            .map_err(|e| format!("WIC SetSize failed: {e}"))?;
+        let mut fmt = GUID_WICPixelFormat32bppBGRA;
+        frame
+            .SetPixelFormat(&mut fmt)
+            .map_err(|e| format!("WIC SetPixelFormat failed: {e}"))?;
+        frame
+            .WritePixels(h, stride, &top_down_bgra)
+            .map_err(|e| format!("WIC WritePixels failed: {e}"))?;
+        frame
+            .Commit()
+            .map_err(|e| format!("WIC frame Commit failed: {e}"))?;
+        encoder
+            .Commit()
+            .map_err(|e| format!("WIC encoder Commit failed: {e}"))?;
+    }
+
+    Ok(out_str)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2526,6 +2725,23 @@ mod tests {
         assert!(
             has_apps_folder,
             "Expected shell:AppsFolder UWP/Store apps to be indexed!"
+        );
+    }
+
+    #[test]
+    fn studio_capture_filename_is_sortable_and_png() {
+        let st = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 22,
+            wHour: 9,
+            wMinute: 5,
+            wSecond: 4,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_studio_capture_filename(&st),
+            "Aether_Capture_20261222_090504.png"
         );
     }
 }
