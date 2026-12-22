@@ -166,7 +166,7 @@ impl SharedTimer {
                     if !self.pomodoro_is_break {
                         self.completed_sessions = self.completed_sessions.saturating_add(1);
                         self.pomodoro_is_break = true;
-                        let break_mins = if self.completed_sessions % 4 == 0 { 15 } else { 5 };
+                        let break_mins = if self.completed_sessions.is_multiple_of(4) { 15 } else { 5 };
                         self.total_secs = break_mins * 60;
                         self.remaining_secs = self.total_secs as f64;
                         self.running = true;
@@ -306,6 +306,8 @@ pub enum AppAction {
     RefreshNetData,
     SyncWidgetsVisibility,
     ApplyConfigChanges,
+    PreviewDockLayout,
+    PreviewIslandLayout,
     ApplyWallpaperPreset(usize),
     ImportCustomWallpaper,
     PickPhotoWidgetImage,
@@ -324,7 +326,6 @@ pub enum AppAction {
     CaptureStudioScreenshot,
     OpenTrash,
     EmptyTrash,
-    OpenConfigFolder,
     ExportConfig,
     ImportConfig,
     CopyDiagnostics,
@@ -334,19 +335,12 @@ pub enum AppAction {
 }
 
 #[derive(Debug, Clone)]
+#[derive(Default)]
 pub struct SharedNetState {
     pub weather: WeatherData,
     pub stocks: Vec<StockQuote>,
 }
 
-impl Default for SharedNetState {
-    fn default() -> Self {
-        Self {
-            weather: WeatherData::default(),
-            stocks: Vec::new(),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

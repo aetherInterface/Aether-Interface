@@ -11,8 +11,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, CreateSolidBrush, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsIconic, IsWindow, LoadCursorW,
     PostMessageW, RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
@@ -176,21 +175,18 @@ impl DockHoverPreview {
         self.surface = None; // 0.00 MB RAM!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
     fn destroy_thumbs(&mut self) {
-        for slot in self.thumb_hosts.drain(..) {
-            if let Some(th) = slot {
-                unsafe {
-                    if th.thumb_handle != 0 {
-                        let _ = DwmUnregisterThumbnail(th.thumb_handle);
-                    }
-                    if IsWindow(th.host_hwnd).as_bool() {
-                        let _ = ShowWindow(th.host_hwnd, SW_HIDE);
-                        let _ = DestroyWindow(th.host_hwnd);
-                    }
+        for th in self.thumb_hosts.drain(..).flatten() {
+            unsafe {
+                if th.thumb_handle != 0 {
+                    let _ = DwmUnregisterThumbnail(th.thumb_handle);
+                }
+                if IsWindow(th.host_hwnd).as_bool() {
+                    let _ = ShowWindow(th.host_hwnd, SW_HIDE);
+                    let _ = DestroyWindow(th.host_hwnd);
                 }
             }
         }

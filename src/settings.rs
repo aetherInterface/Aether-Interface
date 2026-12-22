@@ -6,8 +6,6 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW,
@@ -96,6 +94,7 @@ enum ControlAction {
     ToggleMacDesktopIcons,
     ToggleMacosCursor,
     ToggleStartWithWindows,
+    ToggleClipboardHistory,
     ToggleHotCorners,
     CycleHotCorner(u8),
     ApplyQuickProfile(u8),
@@ -103,7 +102,6 @@ enum ControlAction {
     SetAccentTheme(AccentTheme),
     OpenSpotlight,
     StartColorPicker,
-    OpenConfigFolder,
     ExportConfig,
     ImportConfig,
     ResetAllDefaults,
@@ -338,7 +336,6 @@ impl SettingsWindow {
         self.surface = None; // 0 MB while closed!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -928,6 +925,10 @@ impl SettingsWindow {
                         }
                         ControlAction::ToggleMacDesktopIcons => actions.push(AppAction::ToggleMacDesktopIcons),
                         ControlAction::ToggleMacosCursor => actions.push(AppAction::ToggleMacosCursor),
+                        ControlAction::ToggleClipboardHistory => {
+                            cfg.clipboard_history_enabled = !cfg.clipboard_history_enabled;
+                            cfg.save();
+                        }
                         ControlAction::ToggleStartWithWindows => {
                             cfg.start_with_windows = !cfg.start_with_windows;
                             cfg.save();
@@ -971,9 +972,6 @@ impl SettingsWindow {
                         ControlAction::StartColorPicker => {
                             self.close();
                             actions.push(AppAction::StartColorPicker);
-                        }
-                        ControlAction::OpenConfigFolder => {
-                            actions.push(AppAction::OpenConfigFolder);
                         }
                         ControlAction::ExportConfig => {
                             actions.push(AppAction::ExportConfig);
@@ -1314,8 +1312,10 @@ impl SettingsWindow {
                     apply_slider_value(cfg, sk, n);
                     if sk == SliderKind::NightShiftStrength {
                         actions.push(AppAction::ApplyNightShiftStrength);
+                    } else if sk == SliderKind::IslandMargin {
+                        actions.push(AppAction::PreviewIslandLayout);
                     } else if sk != SliderKind::CursorScale {
-                        actions.push(AppAction::ApplyConfigChanges);
+                        actions.push(AppAction::PreviewDockLayout);
                     }
                     self.dirty = true;
                 } else if self.dragging_win {
@@ -1345,6 +1345,8 @@ impl SettingsWindow {
                     cfg.save();
                     if sk == SliderKind::CursorScale {
                         actions.push(AppAction::ApplyMacosCursorScale);
+                    } else if sk != SliderKind::NightShiftStrength {
+                        actions.push(AppAction::ApplyConfigChanges);
                     }
                 }
                 self.dragging_slider = None;

@@ -593,11 +593,9 @@ mod tests {
 
     #[test]
     fn glass_menu_keyboard_step_skips_separators_cleanly() {
-        let items = vec![
-            GlassMenuItem::item(1, "A"),
+        let items = [GlassMenuItem::item(1, "A"),
             GlassMenuItem::separator(),
-            GlassMenuItem::item(2, "B"),
-        ];
+            GlassMenuItem::item(2, "B")];
         let step_next = |cur: Option<usize>, step: isize| -> Option<usize> {
             let len = items.len() as isize;
             let mut idx = cur.map(|i| i as isize).unwrap_or(if step > 0 { -1 } else { len });

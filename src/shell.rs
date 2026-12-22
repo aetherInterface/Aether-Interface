@@ -1083,11 +1083,9 @@ pub fn should_dock_auto_hide(
             std::mem::size_of::<RECT>() as u32,
         )
         .is_err()
-        {
-            if GetWindowRect(hwnd, &mut rc).is_err() {
+            && GetWindowRect(hwnd, &mut rc).is_err() {
                 return BOOL(1);
             }
-        }
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
         if w < 180 || h < 120 {
@@ -1656,8 +1654,7 @@ fn app_dedup_key(name: &str) -> String {
         .replace('ó', "o")
         .replace('ú', "u")
         .replace('ñ', "n")
-        .replace('®', "")
-        .replace('™', "")
+        .replace(['®', '™'], "")
         .trim()
         .to_string()
 }
@@ -1828,7 +1825,7 @@ pub fn index_installed_apps() -> Vec<IndexedApp> {
         }
     }
 
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 
@@ -2030,10 +2027,15 @@ pub fn read_clipboard_text_for_history(history: bool) -> Option<String> {
                 if let Ok(h) = GetClipboardData(included) {
                     let mem = windows::Win32::Foundation::HGLOBAL(h.0);
                     let ptr = GlobalLock(mem) as *const u32;
-                    if !ptr.is_null() {
+                    if !ptr.is_null() && windows::Win32::System::Memory::GlobalSize(mem) >= 4 {
                         skip |= *ptr == 0;
                         let _ = GlobalUnlock(mem);
+                    } else {
+                        skip = true;
+                        if !ptr.is_null() { let _ = GlobalUnlock(mem); }
                     }
+                } else {
+                    skip = true;
                 }
             }
             if skip {
@@ -2046,6 +2048,12 @@ pub fn read_clipboard_text_for_history(history: bool) -> Option<String> {
         if let Ok(handle) = GetClipboardData(13) {
             if !handle.is_invalid() {
                 let hglob = windows::Win32::Foundation::HGLOBAL(handle.0);
+                // Large clipboard payloads can stall the UI and consume unbounded memory.
+                // Explicit paste remains available without the history limit.
+                if history && windows::Win32::System::Memory::GlobalSize(hglob) > 256 * 1024 {
+                    let _ = CloseClipboard();
+                    return None;
+                }
                 let ptr = GlobalLock(hglob) as *const u16;
                 if !ptr.is_null() {
                     let capacity = windows::Win32::System::Memory::GlobalSize(hglob) / 2;
@@ -2631,7 +2639,7 @@ pub fn capture_primary_screen_png_and_clipboard() -> Result<String, String> {
         }
 
         // Force opaque alpha channel (0xFF) so PNG viewers & clipboard consumers never see transparent desktop pixels
-        for px in top_down_bgra.chunks_exact_mut(4) {
+        for px in top_down_bgra.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
 

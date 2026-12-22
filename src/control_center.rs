@@ -12,8 +12,6 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RIGHT, VK_SPACE, VK_UP,
 };
@@ -77,11 +75,11 @@ impl Dxva2Api {
         unsafe {
             let name = wide("dxva2.dll");
             let hmod = LoadLibraryW(PCWSTR(name.as_ptr())).ok()?;
-            let get_num = GetProcAddress(hmod, PCSTR(b"GetNumberOfPhysicalMonitorsFromHMONITOR\0".as_ptr()))?;
-            let get_phys = GetProcAddress(hmod, PCSTR(b"GetPhysicalMonitorsFromHMONITOR\0".as_ptr()))?;
-            let get_bright = GetProcAddress(hmod, PCSTR(b"GetMonitorBrightness\0".as_ptr()))?;
-            let set_bright = GetProcAddress(hmod, PCSTR(b"SetMonitorBrightness\0".as_ptr()))?;
-            let destroy_phys = GetProcAddress(hmod, PCSTR(b"DestroyPhysicalMonitors\0".as_ptr()))?;
+            let get_num = GetProcAddress(hmod, PCSTR(c"GetNumberOfPhysicalMonitorsFromHMONITOR".as_ptr().cast()))?;
+            let get_phys = GetProcAddress(hmod, PCSTR(c"GetPhysicalMonitorsFromHMONITOR".as_ptr().cast()))?;
+            let get_bright = GetProcAddress(hmod, PCSTR(c"GetMonitorBrightness".as_ptr().cast()))?;
+            let set_bright = GetProcAddress(hmod, PCSTR(c"SetMonitorBrightness".as_ptr().cast()))?;
+            let destroy_phys = GetProcAddress(hmod, PCSTR(c"DestroyPhysicalMonitors".as_ptr().cast()))?;
             Some(Self {
                 get_num: std::mem::transmute::<*const c_void, FnGetNumPhys>(get_num as *const c_void),
                 get_phys: std::mem::transmute::<*const c_void, FnGetPhys>(get_phys as *const c_void),
@@ -560,7 +558,6 @@ impl ControlCenterWindow {
         self.surface = None; // 0.00 MB RAM while closed!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 

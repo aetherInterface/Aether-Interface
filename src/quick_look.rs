@@ -1,5 +1,30 @@
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
+
+mod data;
+
+const WM_PREVIEW_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 51;
+type PreviewRequest = (u64, String, bool);
+type PreviewResult = (u64, Option<data::Preview>);
+
+fn preview_worker(hwnd: HWND) -> (Sender<PreviewRequest>, Receiver<PreviewResult>) {
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    let (requests, incoming) = mpsc::channel::<PreviewRequest>();
+    let (outgoing, results) = mpsc::channel();
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        while let Ok(mut request) = incoming.recv() {
+            // Skip previews superseded while a slow filesystem was responding.
+            while let Ok(next) = incoming.try_recv() { request = next; }
+            let (generation, path, refresh) = request;
+            let preview = data::load(&path, refresh);
+            if outgoing.send((generation, preview)).is_err() { break; }
+            unsafe { let _ = PostMessageW(HWND(raw as *mut _), WM_PREVIEW_READY, WPARAM(0), LPARAM(0)); }
+        }
+    });
+    (requests, results)
+}
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -8,8 +33,6 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_OEM_MINUS, VK_OEM_PLUS, VK_RETURN, VK_RIGHT,
     VK_SPACE, VK_UP,
@@ -63,9 +86,13 @@ enum QlHit {
 /// Apple macOS 26 Tahoe Quick Look Inspector (`Space` on any Desktop file / folder)!
 /// - Renders native WIC images (preserving aspect ratio), UTF-8 code/text snippets,
 ///   folder listings, and file metadata cards inside a Liquid Glass studio window.
-/// - Uses 0.00 MB RAM when closed (drops surface + preview bitmap + `EmptyWorkingSet`).
+/// - Releases the preview surface and bitmap when closed.
 pub struct QuickLookWindow {
     pub hwnd: HWND,
+    preview_requests: Sender<PreviewRequest>,
+    preview_results: Receiver<PreviewResult>,
+    preview_generation: u64,
+    loading: bool,
     surface: Option<DCompSurface>,
     dpi_scale: f32,
     w_px: u32,
@@ -131,9 +158,14 @@ impl QuickLookWindow {
             )?;
             let dpi = get_dpi_scale(hwnd);
             let _ = ShowWindow(hwnd, SW_HIDE);
+            let (preview_requests, preview_results) = preview_worker(hwnd);
 
             Ok(Self {
                 hwnd,
+                preview_requests,
+                preview_results,
+                preview_generation: 0,
+                loading: false,
                 surface: None,
                 dpi_scale: dpi,
                 w_px: ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32,
@@ -184,9 +216,6 @@ impl QuickLookWindow {
 
     fn load_path_internal(&mut self, path: &str, refresh_siblings: bool) {
         let p = Path::new(path);
-        if !p.exists() {
-            return;
-        }
         self.target_path = path.to_string();
         self.title = p
             .file_name()
@@ -208,50 +237,11 @@ impl QuickLookWindow {
         if refresh_siblings {
             self.siblings.clear();
             self.sibling_idx = 0;
-            if let Some(parent) = p.parent() {
-                if let Ok(rd) = std::fs::read_dir(parent) {
-                    let mut list: Vec<String> = rd
-                        .flatten()
-                        .take(256)
-                        .map(|e| e.path().to_string_lossy().to_string())
-                        .collect();
-                    list.sort_by_key(|s| s.to_lowercase());
-                    if let Some(pos) = list.iter().position(|s| s.eq_ignore_ascii_case(path)) {
-                        self.sibling_idx = pos;
-                    }
-                    self.siblings = list;
-                }
-            }
         }
-
-        if p.is_dir() {
-            self.kind = QuickLookKind::Folder;
-            let mut total_cnt = 0usize;
-            if let Ok(rd) = std::fs::read_dir(p) {
-                for entry in rd.flatten() {
-                    total_cnt += 1;
-                    if self.folder_entries.len() < 12 {
-                        let name = entry.file_name().to_string_lossy().to_string();
-                        let is_d = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
-                        self.folder_entries.push((name, is_d));
-                    }
-                }
-            }
-            self.size_label = format!("{} items", total_cnt);
-        } else {
-            let bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-            self.size_label = format_file_size(bytes);
-            self.kind = classify_quick_look_ext(&self.ext);
-            if self.kind == QuickLookKind::Text {
-                if let Ok(raw) = (|| -> std::io::Result<Vec<u8>> { use std::io::Read; let mut buf = Vec::new(); std::fs::File::open(p)?.take(32768).read_to_end(&mut buf)?; Ok(buf) })() {
-                    let slice = &raw[..raw.len().min(32768)];
-                    let s = String::from_utf8_lossy(slice).to_string();
-                    self.text_lines = s.lines().take(240).map(|l| l.replace('\t', "    ")).collect();
-                    self.text_preview = s;
-                }
-            }
-        }
-
+        self.size_label = "…".into();
+        self.kind = QuickLookKind::File;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.loading = self.preview_requests.send((self.preview_generation, path.to_owned(), refresh_siblings)).is_ok();
         let was_visible = self.visible;
         if !was_visible {
             let mon = get_cursor_monitor_rect();
@@ -285,6 +275,27 @@ impl QuickLookWindow {
         self.dirty = true;
     }
 
+    fn apply_preview_results(&mut self) {
+        while let Ok((generation, result)) = self.preview_results.try_recv() {
+            if generation != self.preview_generation || !self.visible { continue; }
+            self.loading = false;
+            if let Some(preview) = result {
+                self.kind = preview.kind;
+                self.size_label = preview.size;
+                self.text_lines = preview.text.lines().take(240).map(|l| l.replace('\t', "    ")).collect();
+                self.text_preview = preview.text;
+                self.folder_entries = preview.entries;
+                if let Some(files) = preview.siblings {
+                    self.sibling_idx = files.iter().position(|s| s.eq_ignore_ascii_case(&self.target_path)).unwrap_or(0);
+                    self.siblings = files;
+                }
+            } else {
+                self.size_label = "—".into();
+                self.preview_bmp_loaded = true;
+            }
+            self.dirty = true;
+        }
+    }
     fn step_sibling(&mut self, delta: isize) {
         if self.siblings.len() <= 1 {
             return;
@@ -300,6 +311,8 @@ impl QuickLookWindow {
             return;
         }
         self.visible = false;
+        self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.loading = false;
         self.mouse_local = None;
         self.hits.clear();
         self.preview_bmp = None;
@@ -312,7 +325,6 @@ impl QuickLookWindow {
         self.surface = None; // 0.00 MB RAM!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -326,6 +338,7 @@ impl QuickLookWindow {
         if !self.visible {
             return;
         }
+        if self.loading { self.apply_preview_results(); }
         let now = Instant::now();
         let dt = now
             .duration_since(self.last_anim)
@@ -371,7 +384,7 @@ impl QuickLookWindow {
             }
         }
 
-        if !self.preview_bmp_loaded {
+        if !self.loading && !self.preview_bmp_loaded {
             self.preview_bmp_loaded = true;
             if let Some(s) = self.surface.as_ref() {
                 match self.kind {
@@ -663,6 +676,7 @@ impl QuickLookWindow {
 
     pub fn handle_message(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM, actions: &mut Vec<AppAction>) {
         match msg {
+            WM_PREVIEW_READY => self.apply_preview_results(),
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
                     self.close();
@@ -832,11 +846,10 @@ pub fn classify_code_line_tint(line: &str, ext: &str) -> Option<[u8; 3]> {
     if ext == "md" && t.starts_with('#') {
         return Some([255, 210, 96]);
     }
-    if matches!(ext, "json" | "toml" | "yaml" | "yml" | "ini") {
-        if (t.starts_with('"') && t.contains("\":")) || (t.starts_with('[') && t.ends_with(']')) || t.contains(" = ") {
+    if matches!(ext, "json" | "toml" | "yaml" | "yml" | "ini")
+        && ((t.starts_with('"') && t.contains("\":")) || (t.starts_with('[') && t.ends_with(']')) || t.contains(" = ")) {
             return Some([120, 206, 255]);
         }
-    }
     for kw in [
         "fn ", "pub ", "struct ", "enum ", "impl ", "use ", "mod ", "const ", "let ",
         "def ", "class ", "import ", "from ", "function ", "export ", "return ", "async ",
@@ -855,7 +868,7 @@ unsafe extern "system" fn quick_look_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_ACTIVATE | WM_KEYDOWN | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MOUSEWHEEL => {
+        WM_PREVIEW_READY | WM_ACTIVATE | WM_KEYDOWN | WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MOUSEWHEEL => {
             crate::dispatch_quick_look_message(msg, wparam, lparam);
             LRESULT(0)
         }

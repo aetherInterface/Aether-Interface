@@ -156,12 +156,12 @@ impl NvmlGpuReader {
         unsafe {
             let dll = wide("nvml.dll");
             let hmod = LoadLibraryW(PCWSTR(dll.as_ptr())).ok()?;
-            let init_p = GetProcAddress(hmod, PCSTR(b"nvmlInit_v2\0".as_ptr()));
-            let shut_p = GetProcAddress(hmod, PCSTR(b"nvmlShutdown\0".as_ptr()));
-            let handle_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetHandleByIndex_v2\0".as_ptr()));
-            let util_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetUtilizationRates\0".as_ptr()));
-            let temp_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetTemperature\0".as_ptr()));
-            let mem_p = GetProcAddress(hmod, PCSTR(b"nvmlDeviceGetMemoryInfo\0".as_ptr()));
+            let init_p = GetProcAddress(hmod, PCSTR(c"nvmlInit_v2".as_ptr().cast()));
+            let shut_p = GetProcAddress(hmod, PCSTR(c"nvmlShutdown".as_ptr().cast()));
+            let handle_p = GetProcAddress(hmod, PCSTR(c"nvmlDeviceGetHandleByIndex_v2".as_ptr().cast()));
+            let util_p = GetProcAddress(hmod, PCSTR(c"nvmlDeviceGetUtilizationRates".as_ptr().cast()));
+            let temp_p = GetProcAddress(hmod, PCSTR(c"nvmlDeviceGetTemperature".as_ptr().cast()));
+            let mem_p = GetProcAddress(hmod, PCSTR(c"nvmlDeviceGetMemoryInfo".as_ptr().cast()));
 
             let (Some(init_p), Some(shut_p), Some(handle_p), Some(util_p), Some(temp_p), Some(mem_p)) =
                 (init_p, shut_p, handle_p, util_p, temp_p, mem_p)

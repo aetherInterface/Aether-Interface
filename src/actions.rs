@@ -494,6 +494,13 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
                 app.settings.dirty = true;
             }
+            AppAction::PreviewDockLayout => {
+                app.dock.preview_layout(&app.cfg);
+            }
+            AppAction::PreviewIslandLayout => {
+                app.island.reposition(&app.cfg);
+                app.island.mark_dirty();
+            }
             AppAction::ApplyConfigChanges => {
                 if app.cfg.hide_taskbar {
                     hide_windows_taskbar(app.cfg.reclaim_work_area);
@@ -688,9 +695,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
             AppAction::EmptyTrash => {
                 let hwnd = app.host_hwnd.0 as isize;
                 run_desktop_work(app.host_hwnd, move || WorkResult::Trash(empty_recycle_bin(HWND(hwnd as *mut _))));
-            }
-            AppAction::OpenConfigFolder => {
-                launch_path(&config::app_data_dir().to_string_lossy(), "");
             }
             AppAction::ExportConfig => {
                 if let Some(path) = save_file_dialog(

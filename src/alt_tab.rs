@@ -13,8 +13,6 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, CreateSolidBrush, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LMENU, VK_RMENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, IsWindow,
@@ -286,16 +284,14 @@ impl AltTabSwitcher {
     }
 
     fn destroy_thumbnails(&mut self) {
-        for slot in self.thumb_hosts.drain(..) {
-            if let Some(th) = slot {
-                unsafe {
-                    if th.thumb_handle != 0 {
-                        let _ = DwmUnregisterThumbnail(th.thumb_handle);
-                    }
-                    if IsWindow(th.host_hwnd).as_bool() {
-                        let _ = ShowWindow(th.host_hwnd, SW_HIDE);
-                        let _ = DestroyWindow(th.host_hwnd);
-                    }
+        for th in self.thumb_hosts.drain(..).flatten() {
+            unsafe {
+                if th.thumb_handle != 0 {
+                    let _ = DwmUnregisterThumbnail(th.thumb_handle);
+                }
+                if IsWindow(th.host_hwnd).as_bool() {
+                    let _ = ShowWindow(th.host_hwnd, SW_HIDE);
+                    let _ = DestroyWindow(th.host_hwnd);
                 }
             }
         }
@@ -405,7 +401,6 @@ impl AltTabSwitcher {
         ShellHooks::set_alttab_active(false);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -421,7 +416,7 @@ impl AltTabSwitcher {
         let (_, _, _, max_cols) = self.tile_dims();
         let count = self.windows.len().max(1);
         let cols = count.min(max_cols);
-        let rows = (count + cols - 1) / cols;
+        let rows = count.div_ceil(cols);
         (cols, rows)
     }
 

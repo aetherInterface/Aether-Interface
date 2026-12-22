@@ -843,9 +843,13 @@ impl SettingsWindow {
         self.draw_glass_utility_pill(
             gfx, d2d,
             D2D_RECT_F { left: c.left + (ubw + ugap) * 2.0, top: uy, right: c.left + ubw * 3.0 + ugap * 2.0, bottom: uy + 33.0 },
-            None,
-            tr(lang, "⊞ Carpeta", "⊞ Folder"),
-            ControlAction::OpenConfigFolder,
+            Some(if cfg.clipboard_history_enabled { [48, 209, 88] } else { [142, 150, 168] }),
+            if cfg.clipboard_history_enabled {
+                tr(lang, "Portapapeles: ON", "Clipboard: ON")
+            } else {
+                tr(lang, "Portapapeles: OFF", "Clipboard: OFF")
+            },
+            ControlAction::ToggleClipboardHistory,
         );
         self.draw_glass_utility_pill(
             gfx, d2d,
@@ -1623,9 +1627,9 @@ impl SettingsWindow {
         // Lazily decode compact 240x135 thumbnails ONLY while this tab is open (freed automatically on close!)
         for (i, preset) in WALLPAPER_PRESETS.iter().enumerate() {
             if let Some(asset_file) = preset.asset_file {
-                if !self.wallpaper_thumbs.contains_key(&i) {
+                if let std::collections::hash_map::Entry::Vacant(e) = self.wallpaper_thumbs.entry(i) {
                     if let Some(bmp) = load_wallpaper_thumb_bitmap(gfx, d2d, asset_file) {
-                        self.wallpaper_thumbs.insert(i, bmp);
+                        e.insert(bmp);
                     }
                 }
             }

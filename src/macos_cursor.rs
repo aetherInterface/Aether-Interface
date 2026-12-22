@@ -209,7 +209,7 @@ fn write_reg_cursor_typed(name: &str, value: &str, ty: REG_VALUE_TYPE) -> bool {
 
 /// Encodes a 32-bit BGRA RGBA-alpha Windows `.cur` binary with exact hotspot coordinates.
 fn encode_cur_file(width: u32, height: u32, hot_x: u16, hot_y: u16, rgba_top_down: &[u8]) -> Vec<u8> {
-    let and_stride = (((width + 31) / 32) * 4) as usize;
+    let and_stride = (width.div_ceil(32) * 4) as usize;
     let and_size = and_stride * (height as usize);
     let xor_size = (width * height * 4) as usize;
     let dib_size = 40 + xor_size + and_size;
@@ -687,7 +687,7 @@ mod tests {
             let xor_start = 22 + 40;
             let xor_end = xor_start + 32 * 32 * 4;
             let opaque_px = bytes[xor_start..xor_end]
-                .chunks_exact(4)
+                .as_chunks::<4>().0.iter()
                 .filter(|px| px[3] > 200)
                 .count();
             assert!(opaque_px > 40, "role {role} had too few opaque pixels: {opaque_px}");

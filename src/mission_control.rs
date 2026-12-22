@@ -13,8 +13,6 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, CreateSolidBrush, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_UP,
 };
@@ -256,7 +254,6 @@ impl MissionControlWindow {
                     | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
                     | windows::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW,
             );
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -286,16 +283,14 @@ impl MissionControlWindow {
     }
 
     fn destroy_thumbnails(&mut self) {
-        for slot in self.thumb_hosts.drain(..) {
-            if let Some(th) = slot {
-                unsafe {
-                    if th.thumb_handle != 0 {
-                        let _ = DwmUnregisterThumbnail(th.thumb_handle);
-                    }
-                    if IsWindow(th.host_hwnd).as_bool() {
-                        let _ = ShowWindow(th.host_hwnd, SW_HIDE);
-                        let _ = DestroyWindow(th.host_hwnd);
-                    }
+        for th in self.thumb_hosts.drain(..).flatten() {
+            unsafe {
+                if th.thumb_handle != 0 {
+                    let _ = DwmUnregisterThumbnail(th.thumb_handle);
+                }
+                if IsWindow(th.host_hwnd).as_bool() {
+                    let _ = ShowWindow(th.host_hwnd, SW_HIDE);
+                    let _ = DestroyWindow(th.host_hwnd);
                 }
             }
         }
@@ -998,7 +993,7 @@ pub fn compute_expose_grid(count: usize, stage: D2D_RECT_F) -> Vec<D2D_RECT_F> {
         3..=6 => 3,
         _ => 4,
     };
-    let rows = (count + cols - 1) / cols;
+    let rows = count.div_ceil(cols);
     let gap = 22.0f32;
     let sw = (stage.right - stage.left).max(200.0);
     let sh = (stage.bottom - stage.top).max(160.0);

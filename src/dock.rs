@@ -258,6 +258,10 @@ impl DockWindow {
 
     pub fn sync_layout(&mut self, cfg: &AppConfig) {
         self.trash_items = query_recycle_bin_items();
+        self.preview_layout(cfg);
+    }
+
+    pub fn preview_layout(&mut self, cfg: &AppConfig) {
         self.ensure_window_bounds(cfg);
         self.dirty = true;
     }
@@ -328,7 +332,7 @@ impl DockWindow {
 
         if !changed && !self.slots.is_empty() {
             // Still update hwnds silently without forcing a repaint
-            for (slot, e) in self.slots.iter_mut().zip(entries.into_iter()) {
+            for (slot, e) in self.slots.iter_mut().zip(entries) {
                 slot.entry.hwnds = e.hwnds;
             }
             return;
@@ -1431,8 +1435,8 @@ impl DockWindow {
             if self.dragging_reorder {
                 // Find target pinned slot by cursor X
                 for i in 0..self.slots.len() {
-                    if i != from && self.slots[i].entry.is_pinned {
-                        if (lx - self.slots[i].cx).abs() < self.slots[i].size * 0.42 {
+                    if i != from && self.slots[i].entry.is_pinned
+                        && (lx - self.slots[i].cx).abs() < self.slots[i].size * 0.42 {
                             self.slots.swap(from, i);
                             self.drag_idx = Some(i);
                             cfg.pin_order = self
@@ -1445,7 +1449,6 @@ impl DockWindow {
                             self.dirty = true;
                             break;
                         }
-                    }
                 }
             }
         }

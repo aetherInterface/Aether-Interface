@@ -1971,7 +1971,6 @@ pub(super) fn render_ios_quick_launch(
 
 /// 12. iPhone Batteries & Multi-Drive Storage Widget (S: Main Power Ring | M: 4 iOS Device Rings | L: Rings + All Local Drives!)
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn render_ios_battery_power(
     gfx: &mut GfxContext,
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,

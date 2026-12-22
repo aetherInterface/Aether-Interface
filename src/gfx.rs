@@ -675,9 +675,9 @@ pub fn draw_ios26_glass_slider(
                 D2D_POINT_2F { x: fill_r.right, y: fill_r.bottom },
                 rgba(255, 255, 255, 0.94),
                 rgba(
-                    ((224 + ar / 8).min(255)) as u8,
-                    ((236 + ag / 12).min(255)) as u8,
-                    ((252 + ab / 40).min(255)) as u8,
+                    224 + ar / 8,
+                    236 + ag / 12,
+                    252 + ab / 40,
                     0.90,
                 ),
             ) {
@@ -1603,9 +1603,9 @@ pub fn build_macos_folder_icon(
         for x in 0..sz {
             let u = x as f32 * inv;
             // Back folder flap + rounded top-left tab
-            let in_tab = u >= 0.08 && u <= 0.44 && v >= 0.14 && v <= 0.30;
-            let in_back = u >= 0.08 && u <= 0.92 && v >= 0.22 && v <= 0.86;
-            let in_front = u >= 0.08 && u <= 0.92 && v >= 0.30 && v <= 0.86;
+            let in_tab = (0.08..=0.44).contains(&u) && (0.14..=0.30).contains(&v);
+            let in_back = (0.08..=0.92).contains(&u) && (0.22..=0.86).contains(&v);
+            let in_front = (0.08..=0.92).contains(&u) && (0.30..=0.86).contains(&v);
             if !in_tab && !in_back {
                 continue;
             }
@@ -1696,10 +1696,10 @@ pub fn build_macos_trash_icon(
             // Tapered glass bin trapezoid inside [0.22..0.78] x [0.24..0.84]
             let t = ((v - 0.24) / 0.60).clamp(0.0, 1.0);
             let half_w = 0.28 * (1.0 - t) + 0.21 * t;
-            let in_bin = v >= 0.24 && v <= 0.84 && (u - 0.50).abs() <= half_w;
+            let in_bin = (0.24..=0.84).contains(&v) && (u - 0.50).abs() <= half_w;
             let on_rim = (v - 0.24).abs() < 0.025 && (u - 0.50).abs() <= 0.30;
 
-            if has_items && v >= 0.16 && v <= 0.34 {
+            if has_items && (0.16..=0.34).contains(&v) {
                 // Crumpled paper tufts peeking out when Trash is full!
                 let d1 = ((u - 0.42).powi(2) + (v - 0.24).powi(2)).sqrt();
                 let d2 = ((u - 0.57).powi(2) + (v - 0.22).powi(2)).sqrt();
@@ -1913,9 +1913,9 @@ fn build_macos_app_icon(
                     } else {
                         let pulse = if u > 0.28 && u < 0.42 {
                             0.55 - ((u - 0.28) / 0.14) * 0.32
-                        } else if u >= 0.42 && u < 0.54 {
+                        } else if (0.42..0.54).contains(&u) {
                             0.23 + ((u - 0.42) / 0.12) * 0.54
-                        } else if u >= 0.54 && u < 0.66 {
+                        } else if (0.54..0.66).contains(&u) {
                             0.77 - ((u - 0.54) / 0.12) * 0.22
                         } else {
                             0.55
@@ -1990,8 +1990,8 @@ fn build_macos_app_icon(
                     let mut ab = 252.0;
                     // Crisp geometric "A" legs + crossbar
                     let dy = v - 0.22;
-                    let leg_l = dy >= 0.0 && dy <= 0.54 && ((u - (0.50 - dy * 0.48)).abs() < 0.052);
-                    let leg_r = dy >= 0.0 && dy <= 0.54 && ((u - (0.50 + dy * 0.48)).abs() < 0.052);
+                    let leg_l = (0.0..=0.54).contains(&dy) && ((u - (0.50 - dy * 0.48)).abs() < 0.052);
+                    let leg_r = (0.0..=0.54).contains(&dy) && ((u - (0.50 + dy * 0.48)).abs() < 0.052);
                     let bar = (v - 0.58).abs() < 0.042 && (u - 0.50).abs() < 0.16;
                     if leg_l || leg_r || bar {
                         ar = 250.0;
@@ -2041,7 +2041,7 @@ fn build_macos_app_icon(
     }
 
     if let Some([tr, tg, tb]) = tint_rgb {
-        for chunk in pixels.chunks_exact_mut(4) {
+        for chunk in pixels.as_chunks_mut::<4>().0 {
             let b = chunk[0] as f32 / 255.0;
             let g = chunk[1] as f32 / 255.0;
             let r = chunk[2] as f32 / 255.0;
@@ -2219,7 +2219,7 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
     let mut dom_g = 0.0f64;
     let mut dom_b = 0.0f64;
     let mut sat_w = 0.0f64;
-    for chunk in src.chunks_exact(4) {
+    for chunk in src.as_chunks::<4>().0 {
         let a = chunk[3] as f64 / 255.0;
         if a > 0.35 {
             let b = (chunk[0] as f64 / 255.0) / a;
@@ -2377,7 +2377,7 @@ fn bitmap_from_shell_item_image(
         };
 
         let decoded = decode_with(WICBitmapUseAlpha).and_then(|(w, h, px)| {
-            let has_alpha = px.chunks_exact(4).any(|c| c[3] > 8);
+            let has_alpha = px.as_chunks::<4>().0.iter().any(|c| c[3] > 8);
             if has_alpha {
                 Some((w, h, px))
             } else {
@@ -2481,7 +2481,7 @@ fn finalize_icon_pixels(
     }
 
     if let Some([tr, tg, tb]) = tint_rgb {
-        for chunk in out_pixels.chunks_exact_mut(4) {
+        for chunk in out_pixels.as_chunks_mut::<4>().0 {
             let a = chunk[3] as f32 / 255.0;
             if a > 0.004 {
                 let b = (chunk[0] as f32 / 255.0) / a;

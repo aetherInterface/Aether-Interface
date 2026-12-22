@@ -1377,7 +1377,7 @@ fn scan_desktop_items(lang: crate::config::Language) -> Vec<DesktopItemInfo> {
         }
     }
 
-    raw_entries.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    raw_entries.sort_by_key(|a| a.label.to_lowercase());
     out.extend(raw_entries);
     out
 }

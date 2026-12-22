@@ -51,9 +51,8 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, GetCurrentProcessId};
+use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -228,8 +227,6 @@ struct AppState {
     last_fast_win_check: Instant,
     last_housekeeping: Instant,
     last_primary_mon: windows::Win32::Foundation::RECT,
-    initial_ws_trimmed: bool,
-    startup_instant: Instant,
     last_net_refresh: Instant,
     hot_corner_state: Option<(u8, Instant, bool)>,
     should_dodge_dock: bool,
@@ -722,7 +719,7 @@ fn tick_frame(app: &mut AppState) -> bool {
             );
             app.dock.refresh_apps(&app.gfx, &app.cfg);
         }
-        app.spotlight.poll_clipboard_history();
+        app.spotlight.poll_clipboard_history(app.cfg.clipboard_history_enabled);
         if app.settings.visible {
             app.settings.dirty = true;
         }
@@ -735,21 +732,6 @@ fn tick_frame(app: &mut AppState) -> bool {
             && idle_time_secs() >= (app.cfg.lock_idle_minutes as u64) * 60
         {
             lock_workstation();
-        }
-    }
-
-    // One-time post-startup working-set trim + gentle idle memory cap (never trims during games or animations!)
-    if (!app.initial_ws_trimmed && now.duration_since(app.startup_instant) >= Duration::from_secs(12))
-        || (app.initial_ws_trimmed
-            && !app.is_true_fullscreen
-            && now.duration_since(app.startup_instant).as_secs() % 90 == 0
-            && now.duration_since(app.last_housekeeping) < Duration::from_millis(80))
-    {
-        if !app.dock.is_animating() && !app.island.is_animating() {
-            app.initial_ws_trimmed = true;
-            unsafe {
-                let _ = EmptyWorkingSet(GetCurrentProcess());
-            }
         }
     }
 
@@ -1707,8 +1689,6 @@ fn main() {
         last_fast_win_check: now - Duration::from_secs(1),
         last_housekeeping: now - Duration::from_secs(1),
         last_primary_mon: get_primary_monitor_rect(),
-        initial_ws_trimmed: false,
-        startup_instant: now,
         last_net_refresh: now,
         hot_corner_state: None,
         should_dodge_dock: false,

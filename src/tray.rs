@@ -208,7 +208,7 @@ fn create_aether_hicon() -> HICON {
 
                 // Crisp white 'A' prism legs inside icon
                 let dy = v - 0.24;
-                if dy >= 0.0 && dy <= 0.52 {
+                if (0.0..=0.52).contains(&dy) {
                     let spread = dy * 0.46;
                     let d_left = (u - (0.50 - spread)).abs();
                     let d_right = (u - (0.50 + spread)).abs();

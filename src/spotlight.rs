@@ -6,9 +6,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
@@ -184,8 +182,13 @@ impl SpotlightWindow {
     }
 
     /// Ultra-cheap 1-integer sequence check every ~900ms to capture clipboard text history (0% CPU!)
-    pub fn poll_clipboard_history(&mut self) {
+    pub fn poll_clipboard_history(&mut self, enabled: bool) {
         let seq = clipboard_sequence_number();
+        if !enabled {
+            self.last_clip_seq = seq;
+            self.clipboard_history.clear();
+            return;
+        }
         if seq != self.last_clip_seq {
             self.last_clip_seq = seq;
             if let Some(clean) = crate::shell::read_clipboard_text_for_history(true) {
@@ -249,7 +252,7 @@ impl SpotlightWindow {
         if self.apps.is_empty() {
             self.apps = index_installed_apps();
         }
-        self.poll_clipboard_history();
+        self.poll_clipboard_history(cfg.clipboard_history_enabled);
         self.open_windows = collect_open_windows(own_pid);
         self.user_files = index_recent_user_files();
         self.query = initial.to_string();
@@ -300,7 +303,6 @@ impl SpotlightWindow {
         self.user_files.clear();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -636,7 +638,7 @@ impl SpotlightWindow {
                 if !filter.is_empty() && !item.to_lowercase().contains(filter) {
                     continue;
                 }
-                let one_line = item.replace('\r', "").replace('\n', " ⏎ ").chars().take(240).collect::<String>();
+                let one_line = item.chars().take(240).collect::<String>().replace('\r', "").replace('\n', " ⏎ ");
                 self.results.push(SpotlightResult {
                     title: format!("★ {}", one_line),
                     subtitle: tr(lang, "Fijado permanentemente · Enter copiar · Ctrl+P desfijar", "Pinned favorite · Enter copy · Ctrl+P unpin").to_string(),
@@ -655,7 +657,7 @@ impl SpotlightWindow {
                 if !filter.is_empty() && !item.to_lowercase().contains(filter) {
                     continue;
                 }
-                let one_line = item.replace('\r', "").replace('\n', " ⏎ ");
+                let one_line = item.chars().take(240).collect::<String>().replace('\r', "").replace('\n', " ⏎ ");
                 self.results.push(SpotlightResult {
                     title: one_line,
                     subtitle: tr(lang, "Portapapeles · Enter copiar · Ctrl+P fijar favorito", "Clipboard · Enter copy · Ctrl+P pin favorite").to_string(),
@@ -670,7 +672,11 @@ impl SpotlightWindow {
             if self.results.is_empty() {
                 self.results.push(SpotlightResult {
                     title: tr(lang, "Historial del portapapeles vacío", "Clipboard history is empty").to_string(),
-                    subtitle: tr(lang, "Copia cualquier texto (Ctrl+C) para guardarlo aquí", "Copy any text (Ctrl+C) to capture it here").to_string(),
+                    subtitle: if cfg.clipboard_history_enabled {
+                        tr(lang, "Copia texto con Ctrl+C para guardarlo aquí", "Copy text with Ctrl+C to capture it here")
+                    } else {
+                        tr(lang, "Actívalo en Ajustes → General → Portapapeles", "Enable it in Settings → General → Clipboard")
+                    }.to_string(),
                     badge: "CLIP".to_string(),
                     accent: [191, 90, 242],
                     kind: SpotlightKind::ClipboardItem(String::new()),
@@ -2466,7 +2472,7 @@ fn index_recent_user_files() -> Vec<(String, String, String)> {
 /// Zero-dependency RFC 4648 Base64 encode/decode, SHA-256 hash & URL encode/decode in Spotlight!
 fn base64_encode(input: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
@@ -2482,7 +2488,7 @@ fn base64_encode(input: &[u8]) -> String {
 
 fn base64_decode(input: &str) -> Option<String> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() || clean.len() % 4 != 0 {
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
         return None;
     }
     let val = |b: u8| -> Option<u32> {
@@ -2496,7 +2502,7 @@ fn base64_decode(input: &str) -> Option<String> {
         }
     };
     let mut bytes = Vec::with_capacity((clean.len() / 4) * 3);
-    for chunk in clean.chunks_exact(4) {
+    for chunk in clean.as_chunks::<4>().0 {
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;
         let pad1 = chunk[2] == b'=';
@@ -2784,6 +2790,18 @@ unsafe extern "system" fn spotlight_wnd_proc(
     }
 }
 
+/// Toggles a snippet in the persistent pinned clipboard favorites list (newest first, capped at 10).
+pub fn toggle_pinned_clip(pinned: &mut Vec<String>, text: &str) -> bool {
+    if let Some(pos) = pinned.iter().position(|p| p == text) {
+        pinned.remove(pos);
+        false
+    } else {
+        pinned.insert(0, text.to_string());
+        pinned.truncate(10);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2990,17 +3008,5 @@ mod tests {
         assert_eq!(ms_iso, "2023-11-14 22:13:20 UTC");
         let (lorem, _, _) = eval_dev_tools("lorem 2", "lorem 2", crate::config::Language::En).unwrap();
         assert!(lorem.starts_with("Lorem ipsum") && lorem.contains("Sed do eiusmod"));
-    }
-}
-
-/// Toggles a snippet in the persistent pinned clipboard favorites list (newest first, capped at 10).
-pub fn toggle_pinned_clip(pinned: &mut Vec<String>, text: &str) -> bool {
-    if let Some(pos) = pinned.iter().position(|p| p == text) {
-        pinned.remove(pos);
-        false
-    } else {
-        pinned.insert(0, text.to_string());
-        pinned.truncate(10);
-        true
     }
 }

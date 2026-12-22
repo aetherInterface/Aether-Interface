@@ -779,7 +779,7 @@ impl WidgetManager {
                                 let total_m = (lt.wYear as i32) * 12 + (lt.wMonth as i32 - 1) + self.calendar_month_offset;
                                 let disp_y = total_m.div_euclid(12);
                                 let disp_m = total_m.rem_euclid(12) + 1;
-                                if ly >= SHADOW_PAD + 8.0 && ly <= SHADOW_PAD + 38.0 {
+                                if (SHADOW_PAD + 8.0..=SHADOW_PAD + 38.0).contains(&ly) {
                                     // Interactive month browser buttons in top-right of Large Calendar header
                                     if lx >= card_r - 122.0 && lx < card_r - 82.0 && (self.calendar_month_offset != 0 || self.calendar_selected_day.is_some()) {
                                         self.calendar_month_offset = 0;
@@ -792,7 +792,7 @@ impl WidgetManager {
                                         self.calendar_month_offset = (self.calendar_month_offset + 1).clamp(-60, 60);
                                         self.mark_dirty(WidgetKind::Calendar);
                                     }
-                                } else if ly >= SHADOW_PAD + 60.0 && ly <= SHADOW_PAD + 216.0 {
+                                } else if (SHADOW_PAD + 60.0..=SHADOW_PAD + 216.0).contains(&ly) {
                                     // Click any day in the month grid to select/inspect it!
                                     let pad = 16.0;
                                     let grid_w = (w_dip - SHADOW_PAD * 2.0 - pad * 2.0).max(70.0);
@@ -886,8 +886,7 @@ impl WidgetManager {
                                 && done_cnt > 0
                                 && lx >= w_dip - SHADOW_PAD - 134.0
                                 && lx <= w_dip - SHADOW_PAD - 52.0
-                                && ly >= SHADOW_PAD + 12.0
-                                && ly <= SHADOW_PAD + 36.0;
+                                && (SHADOW_PAD + 12.0..=SHADOW_PAD + 36.0).contains(&ly);
                             // Floating iOS "+" add button at bottom-right corner
                             let fab_cx = w_dip - SHADOW_PAD - 24.0;
                             let fab_cy = h_dip - SHADOW_PAD - 24.0;
@@ -1053,8 +1052,7 @@ impl WidgetManager {
                                     if self.last_media_duration > 1.0
                                         && lx >= bar_l - 4.0
                                         && lx <= bar_r + 4.0
-                                        && ly >= SHADOW_PAD + 88.0
-                                        && ly <= SHADOW_PAD + 116.0
+                                        && (SHADOW_PAD + 88.0..=SHADOW_PAD + 116.0).contains(&ly)
                                     {
                                         let frac = ((lx - bar_l) / (bar_r - bar_l).max(1.0)).clamp(0.0, 1.0) as f64;
                                         media_svc.send(AudioCommand::MediaSeek(frac * self.last_media_duration));
@@ -1077,8 +1075,7 @@ impl WidgetManager {
                                     if self.last_media_duration > 1.0
                                         && lx >= bar_l - 4.0
                                         && lx <= bar_r + 4.0
-                                        && ly >= SHADOW_PAD + 264.0
-                                        && ly <= SHADOW_PAD + 292.0
+                                        && (SHADOW_PAD + 264.0..=SHADOW_PAD + 292.0).contains(&ly)
                                     {
                                         let frac = ((lx - bar_l) / (bar_r - bar_l).max(1.0)).clamp(0.0, 1.0) as f64;
                                         media_svc.send(AudioCommand::MediaSeek(frac * self.last_media_duration));

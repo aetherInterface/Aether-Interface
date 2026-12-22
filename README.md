@@ -24,7 +24,7 @@ Para restaurar la interfaz de Windows, ejecuta `Restaurar_Windows.bat` o inicia 
 
 ## Privacidad
 
-Los ajustes, notas e historial se gestionan localmente. El clima, las cotizaciones y las actualizaciones consultan servicios externos cuando se utilizan. Las actualizaciones se verifican con SHA-256 sobre HTTPS. Los MSI se distribuyen sin firma digital.
+Los ajustes y notas se gestionan localmente. El historial del portapapeles está desactivado por defecto y se activa en Ajustes → General → Portapapeles. Los favoritos fijados se guardan en la configuración local. El clima, las cotizaciones y las actualizaciones consultan servicios externos cuando se utilizan. Las actualizaciones se verifican con SHA-256 sobre HTTPS. Los MSI se distribuyen sin firma digital.
 
 ## Compilación
 

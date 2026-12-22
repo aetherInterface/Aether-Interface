@@ -338,9 +338,7 @@ pub fn apply_preset_wallpaper_async(index: usize) -> Option<[u8; 3]> {
                 unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 }
-                let final_path = if png_cache.exists() {
-                    png_cache
-                } else if transcode_to_lossless_png(&src, &png_cache).is_ok() && png_cache.exists() {
+                let final_path = if png_cache.exists() || (transcode_to_lossless_png(&src, &png_cache).is_ok() && png_cache.exists()) {
                     png_cache
                 } else {
                     src

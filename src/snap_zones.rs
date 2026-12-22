@@ -5,8 +5,6 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, GetForegroundWindow, GetWindowRect, IsWindow,
@@ -192,7 +190,6 @@ impl SnapZonesBar {
         snap_ghost.hide_persistent();
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -436,7 +433,7 @@ impl SnapZonesBar {
         // 5th Card: 3-Column Ultrawide Thirds (Left 1/3 | Center 1/3 | Right 1/3)
         let tx = card.left + pad_x + 4.0 * (tile_w + gap);
         let tr_r = D2D_RECT_F { left: tx, top: tile_top, right: tx + tile_w, bottom: tile_bot };
-        let any_third_hov = matches!(self.hovered_mode, Some(4 | 5 | 6));
+        let any_third_hov = matches!(self.hovered_mode, Some(4..=6));
         draw_tile_backdrop(&d2d, tr_r, any_third_hov, accent, light);
         let m = D2D_RECT_F { left: tr_r.left + 10.0, top: tr_r.top + 8.0, right: tr_r.right - 10.0, bottom: tr_r.top + 42.0 };
         draw_mini_screen(&d2d, m, light);
@@ -472,7 +469,7 @@ impl SnapZonesBar {
         // 6th Card: 4-Corner Quarters Grid (TL=7 | TR=8 | BL=9 | BR=10)
         let qx = card.left + pad_x + 5.0 * (tile_w + gap);
         let qr_r = D2D_RECT_F { left: qx, top: tile_top, right: qx + tile_w, bottom: tile_bot };
-        let any_q_hov = matches!(self.hovered_mode, Some(7 | 8 | 9 | 10));
+        let any_q_hov = matches!(self.hovered_mode, Some(7..=10));
         draw_tile_backdrop(&d2d, qr_r, any_q_hov, accent, light);
         let qm = D2D_RECT_F { left: qr_r.left + 10.0, top: qr_r.top + 8.0, right: qr_r.right - 10.0, bottom: qr_r.top + 42.0 };
         draw_mini_screen(&d2d, qm, light);

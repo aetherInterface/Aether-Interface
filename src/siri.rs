@@ -248,7 +248,7 @@ impl SiriService {
         let joined: String = names
             .iter()
             .take(64)
-            .map(|n| n.replace('|', " ").replace('\n', " ").trim().to_string())
+            .map(|n| n.replace(['|', '\n'], " ").trim().to_string())
             .filter(|n| n.len() >= 3 && n.len() <= 24)
             .collect::<Vec<_>>()
             .join("|");

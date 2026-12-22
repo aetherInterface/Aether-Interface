@@ -50,20 +50,19 @@ impl IconTint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum DockMaterial {
+    #[default]
     LiquidGlass,
     Obsidian,
     FrostLight,
 }
 
-impl Default for DockMaterial {
-    fn default() -> Self {
-        DockMaterial::LiquidGlass
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum AccentTheme {
+    #[default]
     AppleBlue,
     SequoiaPurple,
     Emerald,
@@ -72,11 +71,6 @@ pub enum AccentTheme {
     MatchWallpaper,
 }
 
-impl Default for AccentTheme {
-    fn default() -> Self {
-        AccentTheme::AppleBlue
-    }
-}
 
 impl AccentTheme {
     pub fn all() -> &'static [AccentTheme] {
@@ -112,53 +106,26 @@ pub enum WidgetStyle {
 
 /// iOS 26 / 27 Lock Screen Clock Styles
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum LockClockStyle {
+    #[default]
     LiquidGlass,
     Classic,
     Rounded,
     Editorial,
 }
 
-impl Default for LockClockStyle {
-    fn default() -> Self {
-        LockClockStyle::LiquidGlass
-    }
-}
-
-impl LockClockStyle {
-    #[allow(dead_code)]
-    pub fn all() -> &'static [LockClockStyle] {
-        &[
-            LockClockStyle::LiquidGlass,
-            LockClockStyle::Classic,
-            LockClockStyle::Rounded,
-            LockClockStyle::Editorial,
-        ]
-    }
-
-    pub fn label(&self, lang: Language) -> &'static str {
-        match self {
-            LockClockStyle::LiquidGlass => "Liquid Glass",
-            LockClockStyle::Classic => tr(lang, "Clásico", "Classic"),
-            LockClockStyle::Rounded => tr(lang, "Redondeado", "Rounded"),
-            LockClockStyle::Editorial => "Editorial",
-        }
-    }
-}
 
 /// Authentic iPhone iOS 18 Widget Sizes: Small (1x1), Medium (2x1), Large (2x2)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum WidgetSize {
+    #[default]
     Small,
     Medium,
     Large,
 }
 
-impl Default for WidgetSize {
-    fn default() -> Self {
-        WidgetSize::Small
-    }
-}
 
 impl WidgetSize {
     pub fn dimensions(&self) -> (f32, f32) {
@@ -270,7 +237,9 @@ pub struct CustomPin {
 
 /// Configurable macOS Hot Corner action (each of the 4 screen corners can trigger any action!).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum HotCornerAction {
+    #[default]
     None,
     MissionControl,
     ControlCenter,
@@ -283,11 +252,6 @@ pub enum HotCornerAction {
     NightShift,
 }
 
-impl Default for HotCornerAction {
-    fn default() -> Self {
-        HotCornerAction::None
-    }
-}
 
 impl HotCornerAction {
     pub fn all() -> &'static [HotCornerAction] {
@@ -360,6 +324,7 @@ pub struct AppConfig {
     pub recent_launchpad_apps: Vec<String>,
     pub launchpad_favorites: Vec<String>,
     pub pinned_clips: Vec<String>,
+    pub clipboard_history_enabled: bool,
     pub desktop_icon_positions: HashMap<String, [i32; 2]>,
     pub start_with_windows: bool,
     pub hot_corners_enabled: bool,
@@ -451,6 +416,7 @@ impl Default for AppConfig {
             recent_launchpad_apps: Vec::new(),
             launchpad_favorites: Vec::new(),
             pinned_clips: Vec::new(),
+            clipboard_history_enabled: false,
             desktop_icon_positions: HashMap::new(),
             start_with_windows: false,
             hot_corners_enabled: false,
@@ -713,8 +679,10 @@ mod tests {
     #[test]
     fn config_roundtrip_and_temperature_units() {
         let mut cfg = AppConfig::default();
+        assert!(!cfg.clipboard_history_enabled);
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.clipboard_history_enabled);
         assert_eq!(WidgetKind::all().len(), 13);
-        assert_eq!(LockClockStyle::all().len(), 4);
         assert!(cfg.alttab_live_previews);
         assert!(!cfg.dock_follow_cursor);
         assert_eq!(cfg.lock_clock_style, LockClockStyle::LiquidGlass);
@@ -749,8 +717,6 @@ mod tests {
         assert!(cfg.show_menu_bar);
         assert!(cfg.show_osd_hud);
         assert!(cfg.dock_hover_previews);
-        assert_eq!(LockClockStyle::LiquidGlass.label(Language::Es), "Liquid Glass");
-        assert_eq!(LockClockStyle::Editorial.label(Language::En), "Editorial");
 
         cfg.widget_style = WidgetStyle::LiquidClear;
         cfg.show_menu_bar = false;

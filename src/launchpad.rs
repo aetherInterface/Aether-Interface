@@ -6,8 +6,6 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetFocus, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
 };
@@ -279,7 +277,6 @@ impl LaunchpadWindow {
         self.surface = None;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 
@@ -389,7 +386,7 @@ impl LaunchpadWindow {
     }
 
     fn total_pages(&self) -> usize {
-        (self.filtered.len().max(1) + PER_PAGE - 1) / PER_PAGE
+        self.filtered.len().max(1).div_ceil(PER_PAGE)
     }
 
     fn is_hovered(&self, r: D2D_RECT_F) -> bool {
