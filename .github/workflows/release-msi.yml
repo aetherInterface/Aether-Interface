@@ -27,7 +27,6 @@ jobs:
           components: clippy
       - name: Install GNU host toolchain
         run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
-          components: clippy
       - name: Clippy
         run: cargo clippy --locked --all-targets
       - name: Tests
