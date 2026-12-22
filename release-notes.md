@@ -1,7 +1,7 @@
-# Aether Interface Pro 3.0.5
+# Aether Interface Pro 3.0.6
 
-- Quick Look now loads file information and text previews in the background and limits large folder listings.
-- Dock and Island sliders use lightweight live previews, with full settings changes applied on release.
-- Removes forced memory trimming when panels close to reduce interaction stalls.
-- Clipboard history is now opt-in in Settings → General. Oversized clipboard entries are skipped.
-- Simplifies Rust code and resolves many Clippy suggestions.
+- Search file names in Desktop, Documents and Downloads, including subfolders with iles name or rchivos nombre.
+- Find recently modified files with ecent files or ecientes.
+- Open pasted absolute paths directly from Spotlight.
+- Preview files with Shift+Enter, reveal their folder with Ctrl+Enter, or copy their path with Ctrl+Shift+Enter.
+- Spotlight supports Ctrl+V, Ctrl+Backspace and Unicode keyboard input. File searches run in the background.

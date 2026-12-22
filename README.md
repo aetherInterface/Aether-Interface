@@ -20,6 +20,16 @@ Si Windows solicita el instalador de una versión anterior, consulta la [versió
 | `Ctrl + Alt + L` | Bloquear Windows |
 | `Ctrl + Alt + Space` | Asistente de voz |
 
+### Archivos en Spotlight
+
+Abre Spotlight con `Alt + Space`.
+
+- Escribe `archivos factura` para buscar por nombre en Escritorio, Documentos y Descargas, incluidas subcarpetas.
+- Escribe `recientes` para ver archivos modificados recientemente en esas carpetas.
+- Pega una ruta absoluta con `Ctrl + V` para abrirla directamente.
+- En un resultado de archivo, usa `Enter` para abrir, `Ctrl + Enter` para mostrar su carpeta, `Mayús + Enter` para vista previa y `Ctrl + Mayús + Enter` para copiar la ruta.
+
+La búsqueda es local y tiene límites de profundidad y cantidad de archivos. Omite enlaces y carpetas de redirección especiales dentro de las carpetas buscadas para evitar recorridos circulares.
 Para restaurar la interfaz de Windows, ejecuta `Restaurar_Windows.bat` o inicia Aether con `--restore`.
 
 ## Privacidad

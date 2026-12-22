@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
+mod files;
+
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
@@ -11,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
+    GetKeyState, SetFocus, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW,
@@ -49,6 +51,7 @@ const MAX_RESULTS: usize = 6;
 
 #[derive(Debug, Clone)]
 enum SpotlightKind {
+    Info,
     CalcResult(String),
     ColorSwatch(String, [u8; 3]),
     Emoji { glyph: String, shortcode: String },
@@ -94,6 +97,8 @@ pub struct SpotlightWindow {
     selected: usize,
     apps: Vec<IndexedApp>,
     user_files: Vec<(String, String, String)>,
+    file_search: files::FileSearch,
+    pending_high_surrogate: Option<u16>,
     recent_apps: Vec<String>,
     open_windows: Vec<OpenWindowInfo>,
     clipboard_history: Vec<String>,
@@ -168,6 +173,8 @@ impl SpotlightWindow {
                 selected: 0,
                 apps: Vec::new(),
                 user_files: Vec::new(),
+                file_search: files::FileSearch::new(hwnd),
+                pending_high_surrogate: None,
                 recent_apps: Vec::new(),
                 open_windows: Vec::new(),
                 clipboard_history: Vec::new(),
@@ -254,7 +261,7 @@ impl SpotlightWindow {
         }
         self.poll_clipboard_history(cfg.clipboard_history_enabled);
         self.open_windows = collect_open_windows(own_pid);
-        self.user_files = index_recent_user_files();
+        self.pending_high_surrogate = None;
         self.query = initial.to_string();
         self.selected = 0;
         self.rebuild_results(cfg);
@@ -301,6 +308,7 @@ impl SpotlightWindow {
         self.surface = None; // 0 MB RAM while closed!
         self.icon_cache.clear();
         self.user_files.clear();
+        self.file_search.request(None);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -311,6 +319,61 @@ impl SpotlightWindow {
         let q = self.query.trim();
         let q_low = q.to_lowercase();
         self.results.clear();
+        let direct_path = absolute_file_path(q);
+        let query = if direct_path.is_some() { None } else { files::query_for(q) };
+        if self.file_search.request(query.clone()) {
+            self.user_files.clear();
+        }
+        if let Some(path) = direct_path {
+            self.results.push(SpotlightResult {
+                title: tr(lang, "Abrir ruta", "Open path").into(),
+                subtitle: path.clone(),
+                badge: "PATH".into(),
+                accent: [56, 189, 248],
+                kind: SpotlightKind::File { path },
+            });
+            self.selected = 0;
+            return;
+        }
+
+        // Explicit searches include subfolders. Ordinary searches stay at the top level.
+        if q_low == "files" || q_low == "archivos" || q_low.starts_with("files ")
+            || q_low.starts_with("archivos ") || matches!(q_low.as_str(), "recent files" | "archivos recientes" | "recientes") {
+            if let Some(query) = query.as_ref() {
+                for (name, path, _) in self.user_files.iter().take(MAX_RESULTS) {
+                    self.results.push(SpotlightResult {
+                        title: name.clone(),
+                        subtitle: path.clone(),
+                        badge: "FILE".into(),
+                        accent: [56, 189, 248],
+                        kind: SpotlightKind::File { path: path.clone() },
+                    });
+                }
+                if self.results.is_empty() {
+                    self.results.push(SpotlightResult {
+                        title: if self.file_search.pending {
+                            tr(lang, "Buscando archivos…", "Searching files…")
+                        } else {
+                            tr(lang, "Sin resultados en la búsqueda limitada", "No matches in the limited search")
+                        }.into(),
+                        subtitle: if query.text.is_empty() {
+                            tr(lang, "Archivos modificados en Escritorio, Documentos y Descargas", "Files modified in Desktop, Documents and Downloads").into()
+                        } else { query.text.clone() },
+                        badge: "FILE".into(),
+                        accent: [56, 189, 248],
+                        kind: SpotlightKind::Info,
+                    });
+                }
+            } else {
+                self.results.push(SpotlightResult {
+                    title: tr(lang, "Escribe el nombre del archivo", "Enter a file name").into(),
+                    subtitle: tr(lang, "archivos nombre · busca en subcarpetas", "files name · searches subfolders").into(),
+                    badge: "FILE".into(), accent: [56, 189, 248], kind: SpotlightKind::Info,
+                });
+            }
+            self.selected = 0;
+            return;
+        }
 
         // 00. Direct Text-to-Siri Execution (`> <cmd>` or `siri <cmd>`)
         let siri_cmd_opt = q
@@ -1089,10 +1152,21 @@ impl SpotlightWindow {
         }
     }
 
+    fn refresh_file_results(&mut self, cfg: &AppConfig) {
+        if let Some(files) = self.file_search.poll() {
+            if self.visible {
+                self.user_files = files;
+                self.rebuild_results(cfg);
+                self.dirty = true;
+            }
+        }
+    }
+
     pub fn render_if_dirty(&mut self, gfx: &mut GfxContext, cfg: &AppConfig) {
         if !self.visible {
             return;
         }
+        self.refresh_file_results(cfg);
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
         self.last_anim = now;
@@ -1156,9 +1230,7 @@ impl SpotlightWindow {
         if let Some(s) = self.surface.as_ref() {
             for r in &self.results {
                 let icon_opt = match &r.kind {
-                    SpotlightKind::App { icon, .. }
-                    | SpotlightKind::Window { icon, .. }
-                    | SpotlightKind::File { path: icon } => Some(icon),
+                    SpotlightKind::App { icon, .. } | SpotlightKind::Window { icon, .. } => Some(icon),
                     _ => None,
                 };
                 if let Some(icon) = icon_opt {
@@ -1412,6 +1484,18 @@ impl SpotlightWindow {
             let lang = cfg.language;
 
             match &sel_res.kind {
+                SpotlightKind::Info => {
+                    draw_text_aligned(
+                        gfx, &d2d, &sel_res.title,
+                        D2D_RECT_F { left: pane.left + 14.0, top: pane.top + 24.0, right: pane.right - 14.0, bottom: pane.top + 88.0 },
+                        14.0, weight_bold(), fg, DWRITE_TEXT_ALIGNMENT_LEADING, false, true,
+                    );
+                    draw_text_aligned(
+                        gfx, &d2d, &sel_res.subtitle,
+                        D2D_RECT_F { left: pane.left + 14.0, top: pane.top + 94.0, right: pane.right - 14.0, bottom: pane.bottom - 20.0 },
+                        11.0, weight_normal(), fg_sub, DWRITE_TEXT_ALIGNMENT_LEADING, false, true,
+                    );
+                }
                 SpotlightKind::App { launch, icon, .. } => {
                     let ir = D2D_RECT_F { left: pcx - 36.0, top: pane.top + 22.0, right: pcx + 36.0, bottom: pane.top + 94.0 };
                     draw_soft_shadow(&d2d, ir, 16.0, 8.0, 4.0, 0.42);
@@ -1578,7 +1662,8 @@ impl SpotlightWindow {
             }
 
             // Bottom Quick-Look action pill (skip for empty clipboard placeholder)
-            let hide_bottom_pill = matches!(&sel_res.kind, SpotlightKind::ClipboardItem(t) if t.is_empty());
+            let hide_bottom_pill = matches!(&sel_res.kind, SpotlightKind::Info)
+                || matches!(&sel_res.kind, SpotlightKind::ClipboardItem(t) if t.is_empty());
             if !hide_bottom_pill {
                 let act_r = D2D_RECT_F { left: pane.left + 14.0, top: pane.bottom - 34.0, right: pane.right - 14.0, bottom: pane.bottom - 10.0 };
                 if let Some(ab) = solid_brush(&d2d, rgba(ar, ag, ab, 0.24)) {
@@ -1592,6 +1677,7 @@ impl SpotlightWindow {
                         tr(lang, "↵ Enter para copiar", "↵ Enter to copy")
                     }
                     SpotlightKind::Window { .. } => tr(lang, "↵ Enter para enfocar ventana", "↵ Enter to focus window"),
+                    SpotlightKind::File { .. } => tr(lang, "↵ Abrir · Ctrl+↵ Carpeta · Mayús+↵ Vista previa", "↵ Open · Ctrl+↵ Folder · Shift+↵ Preview"),
                     _ => tr(lang, "↵ Enter abrir  ·  Ctrl+↵ carpeta", "↵ Enter open  ·  Ctrl+↵ reveal"),
                 };
                 draw_text_center(gfx, &d2d, act_lbl, act_r, 10.2, weight_semibold(), rgba(220, 240, 255, 0.96));
@@ -1602,7 +1688,7 @@ impl SpotlightWindow {
         draw_text_left(
             gfx,
             &d2d,
-            tr(cfg.language, "↑↓ · Enter · :fire Emojis · > Siri · b64 / sha256 · 100 eur to usd · clip", "↑↓ · Enter · :fire Emojis · > Siri · b64 / sha256 · 100 eur to usd · clip"),
+            tr(cfg.language, "archivos nombre · recientes · Mayús+Enter vista previa · Ctrl+V pegar", "files name · recent files · Shift+Enter preview · Ctrl+V paste"),
             D2D_RECT_F { left: card.left + 16.0, top: card.bottom - footer_h, right: card.right - 16.0, bottom: card.bottom - 2.0 },
             9.9,
             weight_medium(),
@@ -1626,6 +1712,7 @@ impl SpotlightWindow {
         actions: &mut Vec<AppAction>,
     ) {
         match msg {
+            files::READY => self.refresh_file_results(cfg),
             WM_ACTIVATE => {
                 if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE && self.visible {
                     self.close();
@@ -1647,20 +1734,60 @@ impl SpotlightWindow {
                     }
                 } else if vk == VK_RETURN.0 {
                     let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
-                    self.execute_selected(actions, ctrl);
+                    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                    if shift {
+                        if let Some(SpotlightKind::File { path }) = self.results.get(self.selected).map(|r| &r.kind) {
+                            let path = path.clone();
+                            self.close();
+                            if ctrl {
+                                copy_text_to_clipboard(&path);
+                                actions.push(AppAction::ShowIslandToast(
+                                    tr(cfg.language, "Ruta copiada", "Path copied").into(), [56, 189, 248],
+                                ));
+                            } else {
+                                actions.push(AppAction::OpenQuickLook(path));
+                            }
+                        }
+                    } else {
+                        self.execute_selected(actions, ctrl);
+                    }
                 } else if vk == b'P' as u16 && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 } {
                     self.toggle_selected_clip_pin(cfg, actions);
                 } else if vk == VK_BACK.0 {
-                    self.query.pop();
+                    if unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 } {
+                        self.query = self.query.trim_end().rsplit_once(char::is_whitespace)
+                            .map_or_else(String::new, |(prefix, _)| prefix.trim_end().to_owned());
+                    } else {
+                        self.query.pop();
+                    }
+                    self.pending_high_surrogate = None;
                     self.rebuild_results(cfg);
                     self.dirty = true;
                 }
             }
             WM_CHAR => {
                 let ch = wparam.0 as u32;
-                if ch >= 32 {
-                    if let Some(c) = char::from_u32(ch) {
-                        if !c.is_control() && self.query.len() < 64 {
+                if ch == 22 {
+                    if let Some(text) = crate::shell::read_clipboard_text() {
+                        let remaining = 1024usize.saturating_sub(self.query.chars().count());
+                        self.query.extend(text.chars().take_while(|c| *c != '\n' && *c != '\r')
+                            .filter(|c| !c.is_control()).take(remaining));
+                        self.rebuild_results(cfg);
+                        self.dirty = true;
+                    }
+                } else if (0xD800..=0xDBFF).contains(&ch) {
+                    self.pending_high_surrogate = Some(ch as u16);
+                } else if ch >= 32 && ch != 127 {
+                    let value = if (0xDC00..=0xDFFF).contains(&ch) {
+                        self.pending_high_surrogate.take().and_then(|high| {
+                            char::decode_utf16([high, ch as u16]).next()?.ok()
+                        })
+                    } else {
+                        self.pending_high_surrogate = None;
+                        char::from_u32(ch)
+                    };
+                    if let Some(c) = value.filter(|c| !c.is_control()) {
+                        if self.query.chars().count() < 1024 {
                             self.query.push(c);
                             self.rebuild_results(cfg);
                             self.dirty = true;
@@ -1738,6 +1865,7 @@ impl SpotlightWindow {
             self.close();
             return;
         };
+        if matches!(res.kind, SpotlightKind::Info) { return; }
         self.close();
         if reveal_folder {
             match &res.kind {
@@ -1767,6 +1895,7 @@ impl SpotlightWindow {
             }
         }
         match res.kind {
+            SpotlightKind::Info => {}
             SpotlightKind::CalcResult(val) => {
                 let expr = self.query.trim().to_string();
                 if !expr.is_empty() && expr != "=" && expr != "hist" && expr != "calc" {
@@ -1913,6 +2042,15 @@ pub fn search_emojis(needle: &str) -> Vec<(&'static str, &'static str, &'static 
                 || en.to_lowercase().contains(&q)
         })
         .collect()
+}
+
+fn absolute_file_path(input: &str) -> Option<String> {
+    let path = input.trim();
+    let path = path.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(path);
+    if path.chars().any(char::is_control) || path.starts_with(r"\\?\") || path.starts_with(r"\\.\") {
+        return None;
+    }
+    std::path::Path::new(path).is_absolute().then(|| path.to_owned())
 }
 
 fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
@@ -2439,36 +2577,6 @@ fn eval_date_or_countdown(q_low: &str, lang: crate::config::Language) -> Option<
     eval_date_countdown_from(q_low, lt.wYear as i32, lt.wMonth as u32, lt.wDay as u32, lt.wDayOfWeek, lang)
 }
 
-/// Scans top-level recent files in Downloads, Desktop & Documents (~1 ms, freed on Spotlight close).
-fn index_recent_user_files() -> Vec<(String, String, String)> {
-    use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Desktop, FOLDERID_Documents};
-    let roots = [
-        (crate::shell::known_folder(&FOLDERID_Downloads), "Descargas"),
-        (crate::shell::known_folder(&FOLDERID_Desktop), "Escritorio"),
-        (crate::shell::known_folder(&FOLDERID_Documents), "Documentos"),
-    ];
-    let mut out = Vec::new();
-    for (dir, label) in roots {
-        let Some(dir) = dir else { continue; };
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten().take(45) {
-                let p = entry.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let Some(name) = p.file_name().map(|s| s.to_string_lossy().to_string()) else {
-                    continue;
-                };
-                if name.starts_with('.') || name.eq_ignore_ascii_case("desktop.ini") || name.to_lowercase().ends_with(".lnk") {
-                    continue;
-                }
-                out.push((name, p.to_string_lossy().to_string(), label.to_string()));
-            }
-        }
-    }
-    out
-}
-
 /// Zero-dependency RFC 4648 Base64 encode/decode, SHA-256 hash & URL encode/decode in Spotlight!
 fn base64_encode(input: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2782,7 +2890,7 @@ unsafe extern "system" fn spotlight_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_ACTIVATE | WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_LBUTTONDOWN => {
+        files::READY | WM_ACTIVATE | WM_KEYDOWN | WM_CHAR | WM_MOUSEMOVE | WM_LBUTTONDOWN => {
             crate::dispatch_spotlight_message(hwnd, msg, wparam, lparam);
             LRESULT(0)
         }
@@ -2805,6 +2913,14 @@ pub fn toggle_pinned_clip(pinned: &mut Vec<String>, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_paths_accept_quotes_and_reject_device_paths() {
+        assert_eq!(absolute_file_path(r#""C:\Users\Test\my file.txt""#).as_deref(), Some(r"C:\Users\Test\my file.txt"));
+        assert!(absolute_file_path(r"\\server\share\file.txt").is_some());
+        assert!(absolute_file_path(r"\\.\PhysicalDrive0").is_none());
+        assert!(absolute_file_path("relative.txt").is_none());
+    }
 
     #[test]
     fn math_evaluator_handles_precedence_and_parens() {
