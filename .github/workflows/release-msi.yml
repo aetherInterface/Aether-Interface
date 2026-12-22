@@ -16,6 +16,16 @@ jobs:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
     steps:
       - uses: actions/checkout@v4
+      - name: Verify release signing configuration
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          if (!$env:SIGNING_PFX_BASE64 -or !$env:SIGNING_PFX_PASSWORD) {
+            throw 'Configure SIGNING_PFX_BASE64 and SIGNING_PFX_PASSWORD before publishing a release.'
+          }
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
