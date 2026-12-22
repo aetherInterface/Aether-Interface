@@ -413,17 +413,6 @@ match dl_res {
                 }
 
                 // Launch passive MSI self-upgrade runner & notify coordinator to exit cleanly (`wparam = 2`)!
-                let signature_ok = std::process::Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", "if ((Get-AuthenticodeSignature -LiteralPath $env:AETHER_MSI).Status -ne 'Valid') { exit 1 }"])
-                    .env("AETHER_MSI", &msi_path)
-                    .creation_flags(0x0800_0000)
-                    .status().is_ok_and(|s| s.success());
-                if !signature_ok {
-                    let _ = std::fs::remove_file(&msi_path);
-                    if let Ok(mut st) = state.lock() { st.status = UpdateStatus::Error("Firma MSI no válida".into()); }
-                    unsafe { let _ = PostMessageW(HWND(hwnd_raw as *mut _), notify_msg, WPARAM(1), LPARAM(0)); }
-                    return;
-                }
                 match launch_msi_upgrade_helper(&msi_path) {
                     Ok(()) => {
                         if let Ok(mut st) = state.lock() {

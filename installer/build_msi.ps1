@@ -56,13 +56,6 @@ Remove-Item $wixobj -Force -ErrorAction SilentlyContinue
 
 # 4. Calcular SHA-256 y generar dist\version.json listo para publicar
 Write-Host '[4/4] Calculando SHA-256 y generando dist\version.json...'
-$thumbprint = $env:AETHER_SIGNING_CERT_THUMBPRINT
-if (!$thumbprint) {
-    throw 'Configure AETHER_SIGNING_CERT_THUMBPRINT para generar una actualización firmada.'
-}
-$cert = Get-Item "Cert:\CurrentUser\My\$thumbprint"
-$signature = Set-AuthenticodeSignature -FilePath $msiOut -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
-if ($signature.Status -ne 'Valid') { throw "Firma MSI no válida: $($signature.Status)" }
 $hash = (Get-FileHash -Path $msiOut -Algorithm SHA256).Hash.ToLower()
 $shaFile = "$msiOut.sha256"
 Set-Content -Path $shaFile -Value "$hash  AetherInterface-$ver-x64.msi" -Encoding Ascii

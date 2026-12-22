@@ -1,12 +1,12 @@
-# 🚀 Aether Interface Pro — v3.0.2 (*Liquid Glass Studio · iOS 27 / macOS 27 Edition*)
+# 🚀 Aether Interface Pro — v3.0.3 (*Liquid Glass Studio · iOS 27 / macOS 27 Edition*)
 
 ## Seguridad y recuperación en 3.0.2
 
-Se admiten carpetas redirigidas de Windows, se conserva una copia de la configuración y el bloqueo usa Windows. La actualización exige HTTPS, SHA-256 y una firma Authenticode válida. El vigilante recupera la interfaz tras un cierre forzado.
+Se admiten carpetas redirigidas de Windows, se conserva una copia de la configuración y el bloqueo usa Windows. La actualización exige HTTPS y SHA-256. Los MSI pueden distribuirse sin firma. El vigilante recupera la interfaz tras un cierre forzado.
 
 ## Publicar una actualización
 
-El flujo de GitHub compila con Rust GNU de 64 bits, ejecuta las pruebas y Clippy y publica el MSI firmado al crear una etiqueta `v<versión>` que coincida con Cargo.toml. Configure los secretos de Actions `SIGNING_PFX_BASE64` y `SIGNING_PFX_PASSWORD` con un certificado de firma de código de confianza y su contraseña. El flujo detiene la publicación si falta la firma. El manifiesto y su hash se generan después de firmar.
+El flujo de GitHub compila con Rust GNU de 64 bits, ejecuta las pruebas y Clippy y publica el MSI al crear una etiqueta `v<versión>` que coincida con Cargo.toml. El manifiesto y su hash se generan automáticamente. No se requiere certificado de firma. SHA-256 comprueba la integridad del archivo, pero no identifica al editor.
 
 Para compartir el código de la última revisión, ejecute `tools-source-archive.ps1`. El archivo se crea desde Git y excluye `target/`.
 
@@ -61,7 +61,7 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 - **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
 ## 📦 Instalación y actualización rápida
-1. Descarga el MSI firmado desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+1. Descarga el MSI desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
 2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v3.0.0 / v2.x conservando tus ajustes).
 3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para instalar la versión disponible.
 
