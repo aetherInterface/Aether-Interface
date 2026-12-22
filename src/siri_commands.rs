@@ -411,7 +411,7 @@ pub(super) fn execute_single_siri_intent(
         }
         SiriIntent::TellDate => {
             let lt = unsafe { GetLocalTime() };
-            let d = format_iphone_date(lt.wDayOfWeek, lt.wDay, lt.wMonth, lang);
+            let d = format_local_date(lt.wDayOfWeek, lt.wDay, lt.wMonth, lang);
             let msg = match lang {
                 Language::Es => format!("Hoy es {}", d),
                 Language::En => format!("Today is {}", d),
@@ -683,9 +683,7 @@ pub(super) fn execute_single_siri_intent(
         }
         SiriIntent::OpenLaunchpad => {
             app.siri.cancel();
-            if !app.lock_screen.is_open() {
-                app.launchpad.open(&app.cfg);
-            }
+            app.launchpad.open(&app.cfg);
             return None;
         }
         SiriIntent::ToggleTempUnit(f_opt) => {

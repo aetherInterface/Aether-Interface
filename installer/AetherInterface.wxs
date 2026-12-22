@@ -60,7 +60,7 @@
       </Component>
     </DirectoryRef>
 
-    <!-- Bundled Nano Banana 3 Studio Wallpapers (0 MB runtime RAM, crisp high-res JPEG) -->
+    <!-- Bundled wallpapers -->
     <DirectoryRef Id="WALLPAPERSFOLDER">
       <Component Id="NanoBananaWallpapers" Guid="5C2E9A11-4F8B-4A6D-9B73-2E0C4D8A1104" Win64="yes">
         <RegistryValue Root="HKCU" Key="Software\AetherInterface\Install" Name="WallpapersNB3" Type="integer" Value="1" KeyPath="yes" />

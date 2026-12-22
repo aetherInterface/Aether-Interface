@@ -27,6 +27,13 @@ jobs:
           components: clippy
       - name: Install GNU host toolchain
         run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+      - name: Validate update helper syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path src/apply_update.ps1).Path, [ref]$tokens, [ref]$errors) | Out-Null
+          if ($errors.Count) { $errors | Write-Error; exit 1 }
       - name: Clippy
         run: cargo clippy --locked --all-targets
       - name: Tests

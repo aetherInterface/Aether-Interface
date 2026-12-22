@@ -4,7 +4,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
     for act in actions {
         match act {
             AppAction::OpenSettings => {
-                if app.lock_screen.is_open() { continue; }
                 app.power_dialog.close();
                 app.control_center.close();
                 app.mission_control.close();
@@ -13,7 +12,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.settings.open(&app.cfg, None);
             }
             AppAction::OpenSettingsTab(idx) => {
-                if app.lock_screen.is_open() { continue; }
                 app.power_dialog.close();
                 app.control_center.close();
                 app.mission_control.close();
@@ -30,7 +28,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.settings.open(&app.cfg, Some(tab));
             }
             AppAction::OpenSpotlight => {
-                if app.lock_screen.is_open() { continue; }
                 app.power_dialog.close();
                 app.control_center.close();
                 app.mission_control.close();
@@ -39,7 +36,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.spotlight.toggle(&app.cfg, app.own_pid);
             }
             AppAction::OpenSpotlightClipboard => {
-                if app.lock_screen.is_open() { continue; }
                 app.power_dialog.close();
                 app.control_center.close();
                 app.mission_control.close();
@@ -48,7 +44,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.spotlight.open_with_query(&app.cfg, app.own_pid, "clip ");
             }
             AppAction::ToggleControlCenter => {
-                if app.lock_screen.is_open() { continue; }
                 app.launchpad.close();
                 app.mission_control.close();
                 app.power_dialog.close();
@@ -57,7 +52,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.control_center.toggle(&app.cfg);
             }
             AppAction::ToggleTrayPopover => {
-                if app.lock_screen.is_open() { continue; }
                 app.control_center.close();
                 app.spotlight.close();
                 app.tray_capsule.toggle_popover(app.own_pid);
@@ -90,7 +84,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 );
             }
             AppAction::ToggleMissionControl => {
-                if app.lock_screen.is_open() { continue; }
                 app.launchpad.close();
                 app.spotlight.close();
                 app.alt_tab.cancel();
@@ -437,7 +430,6 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.settings.dirty = true;
             }
             AppAction::ToggleExpandIsland => {
-                if app.lock_screen.is_open() { continue; }
                 app.power_dialog.close();
                 app.spotlight.close();
                 app.control_center.close();

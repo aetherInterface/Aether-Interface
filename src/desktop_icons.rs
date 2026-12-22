@@ -1273,7 +1273,7 @@ fn render_single_icon(
     ic.surface.end_draw_and_present(gfx);
 }
 
-/// Scans `%USERPROFILE%\Desktop` & `C:\Users\Public\Desktop` + Recycle Bin without duplicating items.
+/// Scans Windows known desktop folders and the Recycle Bin without duplicates.
 fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Com::CoTaskMemFree;

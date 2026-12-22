@@ -16,3 +16,11 @@
 *.log
 *.tmp
 *.zip
+
+# Private local settings and credentials
+.env
+.env.*
+*.pfx
+*.p12
+*.pem
+*.key

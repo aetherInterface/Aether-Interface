@@ -460,19 +460,7 @@ match dl_res {
 /// installs the `.msi` cleanly with `/passive /norestart`, and relaunches the updated Aether!
 fn launch_msi_upgrade_helper(msi_path: &Path) -> Result<(), String> {
     let script_path = msi_path.with_extension("ps1");
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-try {
-    Wait-Process -Id ([int]$env:AETHER_PID) -ErrorAction SilentlyContinue
-    $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $env:AETHER_MSI + '"'), '/passive', '/norestart') -Wait -PassThru
-    if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {
-        Start-Process -FilePath $env:AETHER_EXE
-    }
-} finally {
-    Remove-Item -LiteralPath $env:AETHER_MSI -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue
-}
-"#;
+    let script = include_str!("apply_update.ps1");
     std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let status = std::process::Command::new("powershell.exe")
@@ -789,8 +777,8 @@ mod tests {
         assert!(!is_newer_version("1.2.0", "1.1.9"));
 
         assert_eq!(
-            normalize_feed_url("github:rocke/aether-interface"),
-            "https://api.github.com/repos/rocke/aether-interface/releases/latest"
+            normalize_feed_url("github:example/aether-interface"),
+            "https://api.github.com/repos/example/aether-interface/releases/latest"
         );
     }
 

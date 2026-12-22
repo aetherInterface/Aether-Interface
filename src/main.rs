@@ -6,6 +6,7 @@ mod config;
 mod diagnostics;
 mod context_menu;
 mod control_center;
+mod dates;
 mod desktop_icons;
 mod dock;
 mod dock_preview;
@@ -15,9 +16,6 @@ mod hooks;
 mod icons_vec;
 mod island;
 mod launchpad;
-// Retained for the lock-screen animation tests and compatibility with existing UI state.
-#[allow(dead_code)]
-mod lock_screen;
 mod macos_cursor;
 mod media_audio;
 mod menu_bar;
@@ -90,7 +88,7 @@ use crate::hooks::{
 };
 use crate::island::IslandWindow;
 use crate::launchpad::LaunchpadWindow;
-use crate::lock_screen::{format_iphone_date, LockScreenWindow};
+use crate::dates::format_local_date;
 use crate::media_audio::{format_net_speed, AudioCommand, MediaAudioService};
 use crate::menu_bar::MenuBarWindow;
 use crate::mission_control::MissionControlWindow;
@@ -216,7 +214,6 @@ struct AppState {
     tray_capsule: TrayCapsuleWindow,
     downloads_stack: DownloadsStackPopup,
     color_picker: ColorPickerLoupe,
-    lock_screen: LockScreenWindow,
     siri: SiriService,
     tray: TrayIcon,
     _hooks: Option<ShellHooks>,
@@ -414,27 +411,6 @@ pub fn dispatch_desktop_icon_message(
         }
         None
     })
-}
-
-pub fn dispatch_lock_screen_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
-    APP.with(|cell| {
-        if let Ok(mut opt) = cell.try_borrow_mut() {
-            if let Some(app) = opt.as_deref_mut() {
-                let mut actions = Vec::new();
-                app.lock_screen.handle_message(
-                    hwnd,
-                    msg,
-                    wparam,
-                    lparam,
-                    &mut app.cfg,
-                    &app.media_svc,
-                    &mut actions,
-                );
-                app.pending_actions.extend(actions);
-                process_actions_inner(app);
-            }
-        }
-    });
 }
 
 pub fn dispatch_settings_message(_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -755,7 +731,6 @@ fn tick_frame(app: &mut AppState) -> bool {
             && app.cfg.lock_idle_minutes > 0
             && !app.is_true_fullscreen
             && !app.keep_awake
-            && !app.lock_screen.is_open()
             && app.benchmark_until.is_none()
             && idle_time_secs() >= (app.cfg.lock_idle_minutes as u64) * 60
         {
@@ -770,7 +745,7 @@ fn tick_frame(app: &mut AppState) -> bool {
             && now.duration_since(app.startup_instant).as_secs() % 90 == 0
             && now.duration_since(app.last_housekeeping) < Duration::from_millis(80))
     {
-        if !app.dock.is_animating() && !app.island.is_animating() && !app.lock_screen.is_open() {
+        if !app.dock.is_animating() && !app.island.is_animating() {
             app.initial_ws_trimmed = true;
             unsafe {
                 let _ = EmptyWorkingSet(GetCurrentProcess());
@@ -838,8 +813,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.mission_control.visible
         || app.spotlight.visible
         || app.control_center.visible
-        || app.power_dialog.visible
-        || app.lock_screen.is_open();
+        || app.power_dialog.visible;
     app.dock_preview
         .update_and_render(&mut app.gfx, &app.cfg, hover_anchor, preview_blocked);
 
@@ -868,7 +842,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.cfg,
         &live_snap,
         &app.active_app_name,
-        app.overlap_top_bar || app.mission_control.visible || app.launchpad.visible || app.lock_screen.is_open(),
+        app.overlap_top_bar || app.mission_control.visible || app.launchpad.visible,
         app.is_true_fullscreen,
     );
 
@@ -901,7 +875,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         &mut app.gfx,
         &app.cfg,
         app.own_pid,
-        app.is_true_fullscreen || app.lock_screen.is_open() || app.mission_control.visible,
+        app.is_true_fullscreen || app.mission_control.visible,
         &mut app.snap_ghost,
     ) {
         app.island.show_toast(lbl, app.cfg.accent_rgb());
@@ -915,8 +889,6 @@ fn tick_frame(app: &mut AppState) -> bool {
         app.own_pid,
     );
     app.downloads_stack.render_if_dirty(&mut app.gfx, &app.cfg);
-    app.lock_screen
-        .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, &net_snap, &app.timer);
 
     // Live 240Hz Color Picker Loupe (0 MB RAM when inactive)
     let mut picker_acts = Vec::new();
@@ -1021,7 +993,6 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.downloads_stack.is_animating()
         || app.color_picker.is_animating()
         || app.desktop_icons.is_animating()
-        || app.lock_screen.is_animating()
 }
 
 fn is_any_animating() -> bool {
@@ -1049,7 +1020,6 @@ fn is_any_animating() -> bool {
                         || a.downloads_stack.is_animating()
                         || a.color_picker.is_animating()
                         || a.desktop_icons.is_animating()
-                        || a.lock_screen.is_animating()
                 })
             })
             .unwrap_or(false)
@@ -1530,7 +1500,7 @@ fn main() {
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        diagnostics::log(&format!("panic: {info}"));
+        diagnostics::log("application panic");
         restore_all_windows_ui();
         prev_hook(info);
     }));
@@ -1629,7 +1599,6 @@ fn main() {
     let tray_capsule = TrayCapsuleWindow::new(&cfg).expect("TrayCapsuleWindow init failed");
     let downloads_stack = DownloadsStackPopup::new().expect("DownloadsStackPopup init failed");
     let color_picker = ColorPickerLoupe::new().expect("ColorPickerLoupe init failed");
-    let lock_screen = LockScreenWindow::new().expect("LockScreenWindow init failed");
     let mut siri = SiriService::new(
         cfg.siri_enabled && !benchmark_mode,
         cfg.siri_wake_word,
@@ -1725,7 +1694,6 @@ fn main() {
         tray_capsule,
         downloads_stack,
         color_picker,
-        lock_screen,
         siri,
         tray,
         _hooks: hooks,

@@ -33,7 +33,7 @@ use crate::shell::get_primary_monitor_rect;
 pub struct WallpaperPreset {
     pub name_es: &'static str,
     pub name_en: &'static str,
-    /// Bundled Nano Banana 3 studio wallpaper file (inside `wallpapers/`), or `None` for procedural 4K silk-wave.
+    /// Bundled wallpaper file (inside `wallpapers/`), or `None` for procedural 4K silk-wave.
     pub asset_file: Option<&'static str>,
     pub base: [f32; 3],
     pub glow1: ([f32; 3], f32, f32, f32), // rgb, cx, cy, radius
@@ -45,7 +45,7 @@ pub struct WallpaperPreset {
 }
 
 pub const WALLPAPER_PRESETS: &[WallpaperPreset] = &[
-    // ── ROW 1–2: 8 Flagship Nano Banana 3 Studio Wallpapers (bundled crisp 3D glass artworks!) ──
+    // ── ROW 1–2: 8 bundled wallpapers ──
     WallpaperPreset {
         name_es: "Liquid Glass Cobalto",
         name_en: "Liquid Glass Cobalt",
@@ -241,7 +241,7 @@ pub const WALLPAPER_PRESETS: &[WallpaperPreset] = &[
     },
 ];
 
-/// Resolves a bundled Nano Banana 3 wallpaper asset across MSI install dir, dev repo dir, or AppData.
+/// Resolves a bundled wallpaper asset across MSI install dir, dev repo dir, or AppData.
 pub fn resolve_bundled_wallpaper_path(asset_file: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
@@ -321,7 +321,7 @@ pub fn load_wallpaper_thumb_bitmap(
     }
 }
 
-/// Applies a Nano Banana 3 4K studio wallpaper (or generates a procedural 4K silk-wave fallback) on a background thread (0 UI lag!).
+/// Applies a bundled wallpaper (or generates a procedural 4K silk-wave fallback) on a background thread (0 UI lag!).
 pub fn apply_preset_wallpaper_async(index: usize) -> Option<[u8; 3]> {
     let preset = *WALLPAPER_PRESETS.get(index)?;
     if let Some(asset_name) = preset.asset_file {
