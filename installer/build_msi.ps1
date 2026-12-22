@@ -16,7 +16,7 @@ Write-Host "[1/4] Version detectada en Cargo.toml: v$ver"
 
 # 2. Compilar binario release optimizado + motor local offline "Oye Siri" (aether-siri.exe)
 Write-Host '[2/4] Compilando binario release (Rust + Direct2D) y motor de voz aether-siri.exe...'
-& cargo build --release
+& cargo +stable-x86_64-pc-windows-gnu build --locked --release
 if ($LASTEXITCODE -ne 0) {
     throw 'Fallo la compilacion de Cargo.'
 }
@@ -56,6 +56,13 @@ Remove-Item $wixobj -Force -ErrorAction SilentlyContinue
 
 # 4. Calcular SHA-256 y generar dist\version.json listo para publicar
 Write-Host '[4/4] Calculando SHA-256 y generando dist\version.json...'
+$thumbprint = $env:AETHER_SIGNING_CERT_THUMBPRINT
+if (!$thumbprint) {
+    throw 'Configure AETHER_SIGNING_CERT_THUMBPRINT para generar una actualización firmada.'
+}
+$cert = Get-Item "Cert:\CurrentUser\My\$thumbprint"
+$signature = Set-AuthenticodeSignature -FilePath $msiOut -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+if ($signature.Status -ne 'Valid') { throw "Firma MSI no válida: $($signature.Status)" }
 $hash = (Get-FileHash -Path $msiOut -Algorithm SHA256).Hash.ToLower()
 $shaFile = "$msiOut.sha256"
 Set-Content -Path $shaFile -Value "$hash  AetherInterface-$ver-x64.msi" -Encoding Ascii
@@ -65,7 +72,7 @@ $manifest = [ordered]@{
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
     sha256       = $hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = "Aether Interface Pro v${ver}: Fluid Dock e Isla Dinámica fijados estrictamente a la pantalla principal configurada en Windows (nunca saltan a monitores secundarios), detección fullscreen limitada exclusivamente al monitor principal eliminando desapariciones fantasma por vídeos/apps en el segundo monitor o QUNS_BUSY (ya no hace falta pulsar Esc), re-anclaje automático HWND_TOPMOST al salir de juegos y resincronización instantánea si cambias tu pantalla principal en Windows."
+    notes        = (Get-Content (Join-Path $root 'release-notes.md') -Raw)
 }
 $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
 

@@ -1,7 +1,7 @@
-﻿{
-    "version":  "2.1.4",
-    "msi_url":  "https://github.com/aetherInterface/Aether-Interface/releases/download/v2.1.4/AetherInterface-2.1.4-x64.msi",
-    "sha256":  "668114bdc843a06c1a9e476a2575dce08f718ffdc527c2b2148e29ecd3e6b599",
-    "published_at":  "2026-12-21",
-    "notes":  "Aether Interface Pro v2.1.4: Fluid Dock e Isla Dinámica fijados estrictamente a la pantalla principal configurada en Windows (nunca saltan a monitores secundarios), detección fullscreen limitada exclusivamente al monitor principal eliminando desapariciones fantasma por vídeos/apps en el segundo monitor o QUNS_BUSY (ya no hace falta pulsar Esc), re-anclaje automático HWND_TOPMOST al salir de juegos y resincronización instantánea si cambias tu pantalla principal en Windows."
+{
+  "version": "3.0.0",
+  "msi_url": "https://github.com/aetherInterface/Aether-Interface/releases/download/v3.0.0/AetherInterface-3.0.0-x64.msi",
+  "sha256": "0658231ef556e5efe49bb9afe9f60485a44b00e3ed021dfe952c1af3fafb7e9e",
+  "published_at": "2026-12-21",
+  "notes": "Aether Interface Pro v3.0.0"
 }

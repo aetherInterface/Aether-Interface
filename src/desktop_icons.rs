@@ -43,11 +43,22 @@ use crate::shell::{
 
 const DESKTOP_ICON_CLASS: &str = "AetherDesktopIconWnd";
 const MARQUEE_CLASS: &str = "AetherDesktopMarqueeWnd";
-const ICON_WIN_W_DIP: f32 = 90.0;
-const ICON_WIN_H_DIP: f32 = 106.0;
+const ICON_LABEL_GAP_DIP: f32 = 5.0;
+const ICON_LABEL_HEIGHT_DIP: f32 = 38.0;
 const WIDGET_SHADOW_PAD_DIP: f32 = 12.0;
 const WIDGET_CLEARANCE_PX: i32 = 14;
 const TRASH_ID: &str = "__trash__";
+
+/// Computes `(width_dip, height_dip)` for a macOS desktop icon window at any scale (`0.80..=1.25`),
+/// ALWAYS reserving a full `38.0 DIPs` below the icon so 2-line wrapped labels NEVER clip!
+pub fn desktop_icon_box_dip(scale: f32) -> (f32, f32) {
+    let s = scale.clamp(0.80, 1.25);
+    let icon_t = (8.0 * s).round();
+    let icon_sz = (56.0 * s).round();
+    let win_w = (96.0 * s).round().max(88.0);
+    let win_h = icon_t + icon_sz + ICON_LABEL_GAP_DIP + ICON_LABEL_HEIGHT_DIP;
+    (win_w, win_h)
+}
 
 #[derive(Debug, Clone)]
 pub struct DesktopItemInfo {
@@ -69,6 +80,7 @@ struct SingleDesktopIcon {
     surface: DCompSurface,
     bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
+    icon_scale: f32,
     w_px: i32,
     h_px: i32,
     x_px: i32,
@@ -431,8 +443,9 @@ impl DesktopIconManager {
             .map(|ic| ic.dpi_scale)
             .unwrap_or(1.0);
         let scale = cfg.desktop_icon_scale.clamp(0.80, 1.25);
-        let w_px = (ICON_WIN_W_DIP * scale * dpi).round() as i32;
-        let h_px = (ICON_WIN_H_DIP * scale * dpi).round() as i32;
+        let (win_w_dip, win_h_dip) = desktop_icon_box_dip(scale);
+        let w_px = (win_w_dip * dpi).round() as i32;
+        let h_px = (win_h_dip * dpi).round() as i32;
         let exclusions = widget_exclusion_rects(cfg, dpi);
         let grid = build_macos_grid_cells(mon, w_px, h_px, dpi);
 
@@ -1018,8 +1031,7 @@ fn create_icon_window(
         let hinst = GetModuleHandleW(None)?;
         let cls = wide(DESKTOP_ICON_CLASS);
         let scale = cfg.desktop_icon_scale.clamp(0.80, 1.25);
-        let win_w_dip = (ICON_WIN_W_DIP * scale).round();
-        let win_h_dip = (ICON_WIN_H_DIP * scale).round();
+        let (win_w_dip, win_h_dip) = desktop_icon_box_dip(scale);
         let hwnd = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             PCWSTR(cls.as_ptr()),
@@ -1057,6 +1069,7 @@ fn create_icon_window(
             surface,
             bmp,
             dpi_scale: dpi,
+            icon_scale: scale,
             w_px,
             h_px,
             x_px,
@@ -1141,10 +1154,10 @@ fn render_single_icon(
 
     let win_w_dip = ic.w_px as f32 / ic.dpi_scale.max(0.5);
     let win_h_dip = ic.h_px as f32 / ic.dpi_scale.max(0.5);
-    let scale = (win_w_dip / ICON_WIN_W_DIP).clamp(0.80, 1.25);
+    let scale = ic.icon_scale.clamp(0.80, 1.25);
     let icon_sz = (56.0 * scale).round();
     let icon_l = (win_w_dip - icon_sz) * 0.5;
-    let icon_t = (9.0 * scale).round();
+    let icon_t = (8.0 * scale).round();
     let icon_r = D2D_RECT_F {
         left: icon_l,
         top: icon_t,
@@ -1198,19 +1211,19 @@ fn render_single_icon(
         draw_fallback_app_icon(gfx, &d2d, icon_r, icon_rad, &ic.info.label, rgba(ar, ag, ab, 0.95));
     }
 
-    // Crisp macOS Sequoia desktop label (2-line wrap + readable dark drop shadow or blue selection pill!)
+    // Crisp macOS Sequoia desktop label (full 36 DIPs reserved for 2-line wrap — NEVER clips at any scale!)
     let lbl_r = D2D_RECT_F {
-        left: 3.0,
-        top: icon_r.bottom + 6.0,
-        right: win_w_dip - 3.0,
-        bottom: win_h_dip - 3.0,
+        left: 2.0,
+        top: icon_r.bottom + ICON_LABEL_GAP_DIP,
+        right: win_w_dip - 2.0,
+        bottom: win_h_dip - 2.0,
     };
     if selected && !ic.blocked_by_widget {
         let pill = D2D_RECT_F {
-            left: 5.0,
+            left: 3.0,
             top: lbl_r.top - 1.0,
-            right: win_w_dip - 5.0,
-            bottom: (lbl_r.top + 30.0).min(win_h_dip - 2.0),
+            right: win_w_dip - 3.0,
+            bottom: (lbl_r.top + 33.0).min(win_h_dip - 1.5),
         };
         if let Some(pb) = solid_brush(&d2d, rgba(ar, ag, ab, 0.92)) {
             unsafe {
@@ -1221,25 +1234,27 @@ fn render_single_icon(
             }
         }
     } else {
-        // Subtle macOS legibility shadow behind white desktop text over any bright wallpaper
-        let sh_r = D2D_RECT_F {
-            left: lbl_r.left,
-            top: lbl_r.top + 1.0,
-            right: lbl_r.right,
-            bottom: lbl_r.bottom + 1.0,
-        };
-        draw_text_aligned(
-            gfx,
-            &d2d,
-            &ic.info.label,
-            sh_r,
-            11.0,
-            weight_semibold(),
-            rgba(0, 0, 0, 0.78),
-            DWRITE_TEXT_ALIGNMENT_CENTER,
-            false,
-            true,
-        );
+        // Soft dual-pass macOS legibility halo behind crisp white desktop text over any wallpaper
+        for (ox, oy, alpha) in [(0.0f32, 1.2f32, 0.82f32), (0.0f32, 0.4f32, 0.42f32)] {
+            let sh_r = D2D_RECT_F {
+                left: lbl_r.left + ox,
+                top: lbl_r.top + oy,
+                right: lbl_r.right + ox,
+                bottom: lbl_r.bottom + oy,
+            };
+            draw_text_aligned(
+                gfx,
+                &d2d,
+                &ic.info.label,
+                sh_r,
+                10.8,
+                weight_semibold(),
+                rgba(0, 0, 0, alpha),
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                false,
+                true,
+            );
+        }
     }
 
     draw_text_aligned(
@@ -1247,9 +1262,9 @@ fn render_single_icon(
         &d2d,
         &ic.info.label,
         lbl_r,
-        11.0,
+        10.8,
         weight_semibold(),
-        rgba(255, 255, 255, 0.98),
+        rgba(255, 255, 255, 0.99),
         DWRITE_TEXT_ALIGNMENT_CENTER,
         false,
         true,
@@ -1259,6 +1274,17 @@ fn render_single_icon(
 }
 
 /// Scans `%USERPROFILE%\Desktop` & `C:\Users\Public\Desktop` + Recycle Bin without duplicating items.
+fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let path = p.to_string().ok().map(std::path::PathBuf::from);
+        CoTaskMemFree(Some(p.0 as *const _));
+        path
+    }
+}
 fn scan_desktop_items(lang: crate::config::Language) -> Vec<DesktopItemInfo> {
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -1278,15 +1304,9 @@ fn scan_desktop_items(lang: crate::config::Language) -> Vec<DesktopItemInfo> {
     });
 
     let mut dirs: Vec<(std::path::PathBuf, bool)> = Vec::new();
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        dirs.push((Path::new(&profile).join("Desktop"), true));
-    }
-    if let Ok(pub_dir) = std::env::var("PUBLIC") {
-        dirs.push((Path::new(&pub_dir).join("Desktop"), false));
-    } else {
-        dirs.push((Path::new(r"C:\Users\Public\Desktop").to_path_buf(), false));
-    }
-
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_PublicDesktop};
+    if let Some(p) = known_folder(&FOLDERID_Desktop) { dirs.push((p, true)); }
+    if let Some(p) = known_folder(&FOLDERID_PublicDesktop) { dirs.push((p, false)); }
     let mut raw_entries: Vec<DesktopItemInfo> = Vec::new();
     for (dir, deletable) in dirs {
         let Ok(rd) = std::fs::read_dir(&dir) else {
@@ -1397,8 +1417,8 @@ pub fn rect_overlaps_any(r: [i32; 4], list: &[[i32; 4]]) -> bool {
 
 /// Generates clean macOS-style desktop grid cells ordered RIGHT-TO-LEFT, top-to-bottom!
 fn build_macos_grid_cells(mon: RECT, w_px: i32, h_px: i32, dpi_scale: f32) -> Vec<(i32, i32)> {
-    let step_x = (96.0 * dpi_scale).round() as i32;
-    let step_y = (110.0 * dpi_scale).round() as i32;
+    let step_x = (w_px + (8.0 * dpi_scale).round() as i32).max((96.0 * dpi_scale).round() as i32);
+    let step_y = (h_px + (6.0 * dpi_scale).round() as i32).max((106.0 * dpi_scale).round() as i32);
     let margin_x = (20.0 * dpi_scale).round() as i32;
     let top_y = mon.top + (50.0 * dpi_scale).round() as i32;
     let max_y = mon.bottom - h_px - (88.0 * dpi_scale).round() as i32;
@@ -1447,8 +1467,8 @@ fn compute_desktop_dir_signature() -> (usize, u64) {
     let mut count = 0usize;
     let mut hash = 0u64;
     let dirs = [
-        std::env::var_os("USERPROFILE").map(|p| std::path::PathBuf::from(p).join("Desktop")),
-        std::env::var_os("PUBLIC").map(|p| std::path::PathBuf::from(p).join("Desktop")),
+        known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop),
+        known_folder(&windows::Win32::UI::Shell::FOLDERID_PublicDesktop),
     ];
     for dir in dirs.into_iter().flatten() {
         if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -1768,11 +1788,33 @@ mod tests {
     #[test]
     fn macos_grid_cells_respect_top_bar_and_bottom_dock_margins() {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let grid = build_macos_grid_cells(mon, 90, 106, 1.0);
+        let grid = build_macos_grid_cells(mon, 96, 107, 1.0);
         assert!(!grid.is_empty());
         for &(x, y) in &grid {
-            assert!(x >= mon.left && x + 90 <= mon.right);
-            assert!(y >= 30 && y + 106 <= mon.bottom - 70);
+            assert!(x >= mon.left && x + 96 <= mon.right);
+            assert!(y >= 30 && y + 107 <= mon.bottom - 70);
+        }
+    }
+
+    #[test]
+    fn desktop_icon_box_always_reserves_full_two_line_label_height_at_all_scales() {
+        for &sc in &[0.80f32, 0.84, 0.90, 1.00, 1.15, 1.25] {
+            let (w, h) = desktop_icon_box_dip(sc);
+            let icon_t = (8.0 * sc).round();
+            let icon_sz = (56.0 * sc).round();
+            let lbl_h = (h - 2.0) - (icon_t + icon_sz + ICON_LABEL_GAP_DIP);
+            assert!(
+                w >= 88.0,
+                "Width too narrow for 2-line wrap at scale {}: {}",
+                sc,
+                w
+            );
+            assert!(
+                lbl_h >= 35.5,
+                "Label height {} too short for 2 wrapped lines at scale {}!",
+                lbl_h,
+                sc
+            );
         }
     }
 }

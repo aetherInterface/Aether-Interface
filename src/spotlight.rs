@@ -39,7 +39,7 @@ use crate::shared::{AppAction, PowerPlan};
 use crate::shell::{
     clipboard_sequence_number, collect_open_windows, copy_text_to_clipboard, focus_window_hwnd,
     get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect, get_system_uptime_secs,
-    index_installed_apps, launch_path, open_file_location, query_disk_c_usage, read_clipboard_text,
+    index_installed_apps, launch_path, open_file_location, query_disk_c_usage,
     IndexedApp, OpenWindowInfo,
 };
 
@@ -188,8 +188,7 @@ impl SpotlightWindow {
         let seq = clipboard_sequence_number();
         if seq != self.last_clip_seq {
             self.last_clip_seq = seq;
-            if let Some(txt) = read_clipboard_text() {
-                let clean: String = txt.chars().take(240).collect();
+            if let Some(clean) = crate::shell::read_clipboard_text_for_history(true) {
                 if !clean.is_empty() {
                     self.clipboard_history.retain(|x| x != &clean);
                     self.clipboard_history.insert(0, clean);
@@ -637,7 +636,7 @@ impl SpotlightWindow {
                 if !filter.is_empty() && !item.to_lowercase().contains(filter) {
                     continue;
                 }
-                let one_line = item.replace('\r', "").replace('\n', " ⏎ ");
+                let one_line = item.replace('\r', "").replace('\n', " ⏎ ").chars().take(240).collect::<String>();
                 self.results.push(SpotlightResult {
                     title: format!("★ {}", one_line),
                     subtitle: tr(lang, "Fijado permanentemente · Enter copiar · Ctrl+P desfijar", "Pinned favorite · Enter copy · Ctrl+P unpin").to_string(),
@@ -2436,16 +2435,15 @@ fn eval_date_or_countdown(q_low: &str, lang: crate::config::Language) -> Option<
 
 /// Scans top-level recent files in Downloads, Desktop & Documents (~1 ms, freed on Spotlight close).
 fn index_recent_user_files() -> Vec<(String, String, String)> {
-    let Ok(profile) = std::env::var("USERPROFILE") else {
-        return Vec::new();
-    };
+    use windows::Win32::UI::Shell::{FOLDERID_Downloads, FOLDERID_Desktop, FOLDERID_Documents};
     let roots = [
-        (std::path::PathBuf::from(&profile).join("Downloads"), "Descargas"),
-        (std::path::PathBuf::from(&profile).join("Desktop"), "Escritorio"),
-        (std::path::PathBuf::from(&profile).join("Documents"), "Documentos"),
+        (crate::shell::known_folder(&FOLDERID_Downloads), "Descargas"),
+        (crate::shell::known_folder(&FOLDERID_Desktop), "Escritorio"),
+        (crate::shell::known_folder(&FOLDERID_Documents), "Documentos"),
     ];
     let mut out = Vec::new();
     for (dir, label) in roots {
+        let Some(dir) = dir else { continue; };
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for entry in rd.flatten().take(45) {
                 let p = entry.path();

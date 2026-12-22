@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -167,6 +168,8 @@ pub fn parse_update_payload(json_str: &str) -> Result<UpdateRelease, String> {
 
         // Prefer `.msi` x64 installer asset
         let mut msi_url: Option<String> = None;
+        let mut msi_name: Option<String> = None;
+        let mut asset_digest: Option<String> = None;
         let mut sha_asset_url: Option<String> = None;
         for a in assets {
             let name = a
@@ -184,6 +187,8 @@ pub fn parse_update_payload(json_str: &str) -> Result<UpdateRelease, String> {
             if name.ends_with(".msi") {
                 if msi_url.is_none() || name.contains("x64") {
                     msi_url = Some(dl.to_string());
+                    msi_name = Some(name.clone());
+                    asset_digest = a.get("digest").and_then(|v| v.as_str()).and_then(extract_sha256_from_text);
                 }
             } else if name.ends_with(".sha256") || name.contains("sha256") {
                 sha_asset_url = Some(dl.to_string());
@@ -198,14 +203,16 @@ pub fn parse_update_payload(json_str: &str) -> Result<UpdateRelease, String> {
             .unwrap_or("")
             .trim()
             .to_string();
-        let mut sha256 = extract_sha256_from_text(&body);
-        if sha256.is_none() {
-            if let Some(s_url) = sha_asset_url {
-                if let Ok(raw_sha) = fetch_text_from_url(&s_url) {
-                    sha256 = extract_sha256_from_text(&raw_sha);
-                }
-            }
-        }
+        let matching_checksum = msi_name.as_ref().and_then(|name| {
+            let checksum_name = format!("{name}.sha256");
+            assets.iter().find(|a| a.get("name").and_then(|v| v.as_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case(&checksum_name)))
+                .and_then(|a| a.get("browser_download_url")).and_then(|v| v.as_str())
+        });
+        let sha256 = asset_digest.or_else(|| matching_checksum
+            .and_then(|url| fetch_text_from_url(url).ok())
+            .and_then(|s| extract_sha256_from_text(&s)))
+            .or_else(|| if sha_asset_url.is_none() { extract_sha256_from_text(&body) } else { None });
         let published_at = v
             .get("published_at")
             .and_then(|x| x.as_str())
@@ -325,8 +332,13 @@ pub fn spawn_download_and_install(
     }
 
     std::thread::spawn(move || {
-        let upd_dir = std::env::temp_dir().join("AetherUpdate");
-        let _ = std::fs::create_dir_all(&upd_dir);
+        let upd_dir = std::env::temp_dir().join(format!("AetherUpdate-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()));
+        if std::fs::create_dir(&upd_dir).is_err() {
+            if let Ok(mut st) = state.lock() { st.status = UpdateStatus::Error("No se pudo crear el directorio de actualización".into()); }
+            unsafe { let _ = PostMessageW(HWND(hwnd_raw as *mut _), notify_msg, WPARAM(1), LPARAM(0)); }
+            return;
+        }
         let safe_ver: String = release
             .version
             .chars()
@@ -338,7 +350,7 @@ pub fn spawn_download_and_install(
         let ver_cb = release.version.clone();
         let last_pct = std::sync::atomic::AtomicU8::new(0);
 
-        let dl_res = download_url_to_file(&release.msi_url, &msi_path, |pct| {
+        let dl_res = if !release.msi_url.starts_with("https://") || release.sha256.as_ref().and_then(|s| extract_sha256_from_text(s)).is_none() { Err("La actualización requiere HTTPS y SHA-256".to_string()) } else { download_url_to_file(&release.msi_url, &msi_path, |pct| {
             let prev = last_pct.swap(pct, std::sync::atomic::Ordering::Relaxed);
             if pct != prev {
                 if let Ok(mut st) = state_cb.lock() {
@@ -351,9 +363,9 @@ pub fn spawn_download_and_install(
                     let _ = PostMessageW(HWND(hwnd_raw as *mut _), notify_msg, WPARAM(0), LPARAM(0));
                 }
             }
-        });
+        }) };
 
-        match dl_res {
+match dl_res {
             Ok(()) => {
                 // Verify cryptographic SHA-256 digest when published in the release manifest!
                 if let Some(expected) = &release.sha256 {
@@ -401,6 +413,17 @@ pub fn spawn_download_and_install(
                 }
 
                 // Launch passive MSI self-upgrade runner & notify coordinator to exit cleanly (`wparam = 2`)!
+                let signature_ok = std::process::Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", "if ((Get-AuthenticodeSignature -LiteralPath $env:AETHER_MSI).Status -ne 'Valid') { exit 1 }"])
+                    .env("AETHER_MSI", &msi_path)
+                    .creation_flags(0x0800_0000)
+                    .status().is_ok_and(|s| s.success());
+                if !signature_ok {
+                    let _ = std::fs::remove_file(&msi_path);
+                    if let Ok(mut st) = state.lock() { st.status = UpdateStatus::Error("Firma MSI no válida".into()); }
+                    unsafe { let _ = PostMessageW(HWND(hwnd_raw as *mut _), notify_msg, WPARAM(1), LPARAM(0)); }
+                    return;
+                }
                 match launch_msi_upgrade_helper(&msi_path) {
                     Ok(()) => {
                         if let Ok(mut st) = state.lock() {
@@ -447,51 +470,33 @@ pub fn spawn_download_and_install(
 /// Spawns a hidden self-deleting Windows Installer helper that waits for Aether to close,
 /// installs the `.msi` cleanly with `/passive /norestart`, and relaunches the updated Aether!
 fn launch_msi_upgrade_helper(msi_path: &Path) -> Result<(), String> {
-    let upd_dir = msi_path
-        .parent()
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let script_path = upd_dir.join("aether_apply_update.cmd");
-    let msi_str = msi_path.to_string_lossy();
-    let cur_exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-
-    let script = format!(
-        "@echo off\r\n\
-         for /L %%i in (1,1,12) do (\r\n\
-             tasklist /FI \"IMAGENAME eq aether-interface.exe\" 2>nul | find /I \"aether-interface.exe\" >nul || goto :do_install\r\n\
-             timeout /t 1 /nobreak >nul\r\n\
-         )\r\n\
-         taskkill /F /IM aether-interface.exe /T >nul 2>&1\r\n\
-         :do_install\r\n\
-         taskkill /F /IM aether-siri.exe >nul 2>&1\r\n\
-         msiexec /i \"{msi}\" /passive /norestart\r\n\
-         if exist \"%LOCALAPPDATA%\\Programs\\Aether Interface Pro\\aether-interface.exe\" (\r\n\
-             start \"\" \"%LOCALAPPDATA%\\Programs\\Aether Interface Pro\\aether-interface.exe\"\r\n\
-         ) else if exist \"%ProgramFiles%\\Aether Interface Pro\\aether-interface.exe\" (\r\n\
-             start \"\" \"%ProgramFiles%\\Aether Interface Pro\\aether-interface.exe\"\r\n\
-         ) else if exist \"{cur}\" (\r\n\
-             start \"\" \"{cur}\"\r\n\
-         )\r\n\
-         del \"{msi}\" >nul 2>&1\r\n\
-         del \"%~f0\" >nul 2>&1\r\n",
-        msi = msi_str,
-        cur = cur_exe
-    );
-    std::fs::write(&script_path, script)
-        .map_err(|e| format!("No se pudo crear el asistente de actualización: {}", e))?;
-
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    std::process::Command::new("cmd.exe")
-        .args(["/c", &script_path.to_string_lossy()])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Error iniciando msiexec: {}", e))?;
+    let script_path = msi_path.with_extension("ps1");
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+try {
+    Wait-Process -Id ([int]$env:AETHER_PID) -ErrorAction SilentlyContinue
+    $p = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $env:AETHER_MSI + '"'), '/passive', '/norestart') -Wait -PassThru
+    if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {
+        Start-Process -FilePath $env:AETHER_EXE
+    }
+} finally {
+    Remove-Item -LiteralPath $env:AETHER_MSI -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue
+}
+"#;
+    std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script_path)
+        .env("AETHER_PID", std::process::id().to_string())
+        .env("AETHER_MSI", msi_path)
+        .env("AETHER_EXE", exe)
+        .creation_flags(0x0800_0000)
+        .spawn().map_err(|e| e.to_string())?;
+    drop(status);
     Ok(())
 }
-
 /// Parses `https://host[:port]/path` or `http://host[:port]/path`.
 fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (secure, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -562,7 +567,7 @@ fn download_url_to_file<F: Fn(u8)>(url: &str, dest: &Path, on_progress: F) -> Re
         }
         Ok(())
     })?;
-    let _ = file.flush();
+    file.flush().map_err(|e| e.to_string())?;
     on_progress(100);
     Ok(())
 }
@@ -633,15 +638,15 @@ where
         // Check HTTP status code
         let mut status_code: u32 = 0;
         let mut status_len = std::mem::size_of::<u32>() as u32;
-        let _ = WinHttpQueryHeaders(
+        let status_ok = WinHttpQueryHeaders(
             h_req,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             PCWSTR::null(),
             Some(&mut status_code as *mut _ as *mut _),
             &mut status_len,
             std::ptr::null_mut(),
-        );
-        if status_code >= 400 {
+        ).is_ok();
+        if !status_ok || !(200..300).contains(&status_code) {
             let _ = WinHttpCloseHandle(h_req);
             let _ = WinHttpCloseHandle(h_connect);
             let _ = WinHttpCloseHandle(h_session);
@@ -667,10 +672,12 @@ where
             None
         };
 
+        let mut received: u64 = 0;
         let mut err_out: Option<String> = None;
         loop {
             let mut avail: u32 = 0;
-            if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() || avail == 0 {
+            if WinHttpQueryDataAvailable(h_req, &mut avail).is_err() { err_out = Some("Descarga interrumpida".into()); break; }
+            if avail == 0 {
                 break;
             }
             let to_read = avail.min(65536) as usize;
@@ -679,14 +686,19 @@ where
             if WinHttpReadData(h_req, buf.as_mut_ptr() as *mut _, to_read as u32, &mut read).is_err()
                 || read == 0
             {
+                err_out = Some("Descarga interrumpida".into());
                 break;
             }
+            received += read as u64;
             if let Err(e) = on_chunk(&buf[..read as usize], total_opt) {
                 err_out = Some(e);
                 break;
             }
         }
 
+        if total_opt.is_some_and(|n| n != received) {
+            err_out = Some("Descarga incompleta".into());
+        }
         let _ = WinHttpCloseHandle(h_req);
         let _ = WinHttpCloseHandle(h_connect);
         let _ = WinHttpCloseHandle(h_session);

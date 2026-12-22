@@ -1,6 +1,20 @@
-# 🚀 Aether Interface Pro — v3.0.0 (*Liquid Glass Studio · iOS 27 / macOS 27 Edition*)
+# 🚀 Aether Interface Pro — v3.0.2 (*Liquid Glass Studio · iOS 27 / macOS 27 Edition*)
 
-Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–20 MB` de RAM en reposo, `0.00%` CPU idle, **152+ tests unitarios**, 0 warnings).
+## Seguridad y recuperación en 3.0.2
+
+Se admiten carpetas redirigidas de Windows, se conserva una copia de la configuración y el bloqueo usa Windows. La actualización exige HTTPS, SHA-256 y una firma Authenticode válida. El vigilante recupera la interfaz tras un cierre forzado.
+
+## Publicar una actualización
+
+El flujo de GitHub compila con Rust GNU de 64 bits, ejecuta las pruebas y Clippy y publica el MSI firmado al crear una etiqueta `v<versión>` que coincida con Cargo.toml. Configure los secretos de Actions `SIGNING_PFX_BASE64` y `SIGNING_PFX_PASSWORD` con un certificado de firma de código de confianza y su contraseña. El flujo detiene la publicación si falta la firma. El manifiesto y su hash se generan después de firmar.
+
+Para compartir el código de la última revisión, ejecute `tools-source-archive.ps1`. El archivo se crea desde Git y excluye `target/`.
+
+Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado al 100% en **Rust + Win32 + Direct2D** (`~11–20 MB` de RAM en reposo, `0.00%` CPU idle, **153+ tests unitarios**, 0 warnings).
+
+## ✨ Novedades v3.0.1 (*Hotfix Fondo de Pantalla + Etiquetas de 2 Líneas*)
+- **🖼️ Fondo de pantalla 100% visible en Windows 11 (estático Y Wallpaper Engine):** la ocultación de iconos nativos ahora se adapta automáticamente en tiempo real: con fondos estáticos de Windows mantiene `SHELLDLL_DefView` completamente opaco y sin `WS_EX_LAYERED` (corrigiendo el fondo blanco en Windows 11 24H2–26H2) ocultando solo `SysListView32`; si inicias **Wallpaper Engine / Lively**, cambia al instante a `LWA_ALPHA = 0` sobre `SHELLDLL_DefView` para mantener los fondos animados a FPS completos.
+- **🔤 Etiquetas de 2 líneas en iconos del escritorio sin cortes:** reservado un alto fijo de `36 DIPs` y ancho mínimo de `88 DIPs` para la zona de texto en cualquier escala (`S / M / L`, incluyendo `84%`), con doble sombra suave estilo macOS para legibilidad total en nombres largos como *Rocket League®*, *Epic Games Launcher* o *Aether Interface Pro*.
 
 ## ✨ Novedades v3.0.0 (*Major Release · iOS 27 / macOS 27 Studio*)
 - **🌡️ Telemetría Hardware GPU NVIDIA en vivo (NVML nativo · 0 dependencias):** lectura directa de uso **GPU %**, **temperatura °C** y **VRAM (GB)** vía `nvml.dll` (con fallback limpio a `0 MB` en equipos sin NVIDIA), integrada en **Dynamic Island**, **Control Center 4.0**, **Barra de Menú**, **Monitor PC**, **Gaming Hub** y **Ajustes Studio**.
@@ -47,9 +61,9 @@ Entorno de escritorio nativo a **240 Hz** para **Windows 10 / 11** desarrollado 
 - **🧩 13 Widgets iOS 26 (`S · M · L`) + Fluid Dock 4.0 + Menús Contextuales 2.0:** selector nativo de **Plan de Energía** en Batería/Energía, relojes mundiales con día relativo (`Ayer / Hoy / Mañ.`), limpieza 1-clic en Recordatorios, vistas previas GPU en el Dock con `L / R / — / ×`, Downloads Stack 2.0 con ordenación y Quick Look, **Tray Capsule 3.0** con filtro al teclear, **Esquinas Activas macOS** configurables, **Color Picker 2.0** (`HEX / RGB / HSL / CSS` con `Tab`) y OSD HUD 2.0 a 240 Hz para Brillo, Bloq Mayús, Modo Juego, Focus, Luz Nocturna, Micrófono y Plan de Energía.
 
 ## 📦 Instalación y actualización rápida
-1. Descarga **`AetherInterface-3.0.0-x64.msi`** desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
-2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v2.x conservando tus ajustes).
-3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para descargar e instalar `v3.0.0` automáticamente con verificación SHA-256.
+1. Descarga el MSI firmado desde [GitHub Releases](https://github.com/aetherInterface/Aether-Interface/releases/latest).
+2. Ábrelo y sigue el asistente (no requiere permisos de administrador; actualiza limpiamente desde v3.0.0 / v2.x conservando tus ajustes).
+3. Si ya tienes Aether Interface Pro instalado, abre **Ajustes (`Ctrl+Alt+S`) → Actualizaciones → Buscar actualizaciones** para instalar la versión disponible.
 
 ## ⌨️ Atajos globales
 | Atajo | Acción |

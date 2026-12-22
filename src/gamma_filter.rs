@@ -3,7 +3,7 @@ use std::ffi::c_void;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateDCW, DeleteDC, EnumDisplayMonitors, GetDC, GetMonitorInfoW, ReleaseDC, HDC, HMONITOR,
+    CreateDCW, DeleteDC, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFOEXW,
 };
 
@@ -12,6 +12,7 @@ use crate::gfx::wide;
 #[link(name = "gdi32")]
 extern "system" {
     fn SetDeviceGammaRamp(hdc: HDC, lp_ramp: *const c_void) -> i32;
+    fn GetDeviceGammaRamp(hdc: HDC, lp_ramp: *mut c_void) -> i32;
 }
 
 /// Computes a smooth hardware 256-entry RGB gamma ramp (`[[u16; 256]; 3]`) for Apple Night Shift / True Tone!
@@ -39,57 +40,82 @@ pub fn build_gamma_ramp(enabled: bool, strength: f32) -> [[u16; 256]; 3] {
 
 /// Applies Night Shift hardware gamma ramp instantaneously across ALL connected display monitors (0% CPU, 0 MB RAM).
 pub fn apply_night_shift(enabled: bool, strength: f32) {
-    let ramp = build_gamma_ramp(enabled, strength);
-
-    unsafe extern "system" fn mon_cb(hm: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
-        let state = &mut *(lp.0 as *mut (*const [[u16; 256]; 3], bool));
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hm, &mut info.monitorInfo).as_bool() {
-            let hdc = CreateDCW(
-                PCWSTR::null(),
-                PCWSTR(info.szDevice.as_ptr()),
-                PCWSTR::null(),
-                None,
-            );
-            if !hdc.is_invalid() {
-                if SetDeviceGammaRamp(hdc, state.0 as *const c_void) != 0 {
-                    state.1 = true;
-                }
-                let _ = DeleteDC(hdc);
-            }
-        }
-        BOOL(1)
+    if !enabled {
+        restore_neutral_gamma();
+        return;
     }
-
-    let mut ctx: (*const [[u16; 256]; 3], bool) = (&ramp as *const _, false);
-    unsafe {
-        let _ = EnumDisplayMonitors(
-            HDC::default(),
-            None,
-            Some(mon_cb),
-            LPARAM(&mut ctx as *mut _ as isize),
-        );
-        if !ctx.1 {
-            let disp = wide("DISPLAY");
-            let hdc = CreateDCW(PCWSTR(disp.as_ptr()), PCWSTR::null(), PCWSTR::null(), None);
-            if !hdc.is_invalid() {
-                let _ = SetDeviceGammaRamp(hdc, &ramp as *const _ as *const c_void);
-                let _ = DeleteDC(hdc);
-            } else {
-                let sdc = GetDC(None);
-                if !sdc.is_invalid() {
-                    let _ = SetDeviceGammaRamp(sdc, &ramp as *const _ as *const c_void);
-                    let _ = ReleaseDC(None, sdc);
+    let ramp = build_gamma_ramp(enabled, strength);
+    let path = crate::config::app_data_dir().join("gamma_backup.json");
+    let mut backup: std::collections::BTreeMap<String, Vec<u16>> = std::fs::read(&path)
+        .ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    for device in display_devices() {
+        let dc = open_display(&device);
+        if dc.is_invalid() { continue; }
+        unsafe {
+            if !backup.contains_key(&device) {
+                let mut original = vec![0u16; 768];
+                if GetDeviceGammaRamp(dc, original.as_mut_ptr() as *mut c_void) != 0 {
+                    backup.insert(device.clone(), original);
+                    let saved = serde_json::to_vec(&backup).ok().is_some_and(|b| {
+                        let tmp = path.with_extension("tmp");
+                        std::fs::write(&tmp, b).is_ok() && std::fs::rename(tmp, &path).is_ok()
+                    });
+                    if !saved { backup.remove(&device); }
                 }
             }
+            if backup.contains_key(&device) {
+                let _ = SetDeviceGammaRamp(dc, &ramp as *const _ as *const c_void);
+            }
+            let _ = DeleteDC(dc);
         }
     }
 }
 
-/// Immediately restores 100% neutral hardware gamma across all displays (invoked on exit & `RestoreGuard`).
+fn open_display(device: &str) -> HDC {
+    let name = wide(device);
+    unsafe { CreateDCW(PCWSTR::null(), PCWSTR(name.as_ptr()), PCWSTR::null(), None) }
+}
+
+fn display_devices() -> Vec<String> {
+    unsafe extern "system" fn callback(hm: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+        let devices = &mut *(lp.0 as *mut Vec<String>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hm, &mut info.monitorInfo).as_bool() {
+            let n = info.szDevice.iter().position(|&x| x == 0).unwrap_or(info.szDevice.len());
+            devices.push(String::from_utf16_lossy(&info.szDevice[..n]));
+        }
+        BOOL(1)
+    }
+    let mut devices: Vec<String> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(HDC::default(), None, Some(callback), LPARAM(&mut devices as *mut _ as isize));
+    }
+    devices
+}
+
+/// Restore the captured calibration, if Night Shift changed it.
 pub fn restore_neutral_gamma() {
-    apply_night_shift(false, 0.0);
+    let path = crate::config::app_data_dir().join("gamma_backup.json");
+    let Some(backup): Option<std::collections::BTreeMap<String, Vec<u16>>> =
+        std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()) else { return; };
+    let mut remaining = backup.clone();
+    for (device, ramp) in backup {
+        if ramp.len() != 768 { continue; }
+        let dc = open_display(&device);
+        if dc.is_invalid() { continue; }
+        unsafe {
+            if SetDeviceGammaRamp(dc, ramp.as_ptr() as *const c_void) != 0 {
+                remaining.remove(&device);
+            }
+            let _ = DeleteDC(dc);
+        }
+    }
+    if remaining.is_empty() {
+        let _ = std::fs::remove_file(path);
+    } else if let Ok(bytes) = serde_json::to_vec(&remaining) {
+        let _ = std::fs::write(path, bytes);
+    }
 }
 
 #[cfg(test)]

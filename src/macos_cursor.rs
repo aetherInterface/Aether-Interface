@@ -53,12 +53,14 @@ pub fn apply_macos_cursors(scale: f32) -> bool {
     // 1. Snapshot user's original Windows cursor paths ONCE before modifying anything
     let bk_path = backup_file();
     if !bk_path.exists() {
-        let mut orig: HashMap<String, String> = HashMap::new();
+        let mut orig: HashMap<String, (String, u32)> = HashMap::new();
         for &(role, _) in CURSOR_ROLES {
-            orig.insert(role.to_string(), read_reg_cursor(role).unwrap_or_default());
+            orig.insert(role.to_string(), read_reg_cursor_typed(role).unwrap_or_default());
         }
         if let Ok(json) = serde_json::to_string_pretty(&orig) {
-            let _ = fs::write(&bk_path, json);
+            if fs::write(&bk_path, json).is_err() { return false; }
+        } else {
+            return false;
         }
     }
 
@@ -86,10 +88,22 @@ pub fn apply_macos_cursors(scale: f32) -> bool {
 pub fn restore_windows_cursors() {
     let bk_path = backup_file();
     if let Ok(raw) = fs::read_to_string(&bk_path) {
+        if let Ok(orig) = serde_json::from_str::<HashMap<String, (String, u32)>>(&raw) {
+            let mut ok = true;
+            for &(role, _) in CURSOR_ROLES {
+                if let Some((val, ty)) = orig.get(role) {
+                    ok &= write_reg_cursor_typed(role, val, REG_VALUE_TYPE(*ty));
+                }
+            }
+            if ok { let _ = fs::remove_file(&bk_path); }
+            reload_system_cursors();
+            return;
+        }
         if let Ok(orig) = serde_json::from_str::<HashMap<String, String>>(&raw) {
             for &(role, _) in CURSOR_ROLES {
                 let val = orig.get(role).map(|s| s.as_str()).unwrap_or("");
-                let _ = write_reg_cursor(role, val);
+                let ty = if val.contains('%') { windows::Win32::System::Registry::REG_EXPAND_SZ } else { REG_SZ };
+                let _ = write_reg_cursor_typed(role, val, ty);
             }
             let _ = fs::remove_file(&bk_path);
             reload_system_cursors();
@@ -119,6 +133,10 @@ fn reload_system_cursors() {
 }
 
 fn read_reg_cursor(name: &str) -> Option<String> {
+    read_reg_cursor_typed(name).map(|(value, _)| value)
+}
+
+fn read_reg_cursor_typed(name: &str) -> Option<(String, u32)> {
     unsafe {
         let sub = wide(CURSOR_REG_SUBKEY);
         let mut hkey = HKEY::default();
@@ -150,7 +168,7 @@ fn read_reg_cursor(name: &str) -> Option<String> {
         if ok && bytes >= 2 {
             let n = ((bytes as usize) / 2).min(buf.len());
             let nul = buf[..n].iter().position(|&c| c == 0).unwrap_or(n);
-            Some(String::from_utf16_lossy(&buf[..nul]))
+            Some((String::from_utf16_lossy(&buf[..nul]), ty.0))
         } else {
             None
         }
@@ -158,6 +176,10 @@ fn read_reg_cursor(name: &str) -> Option<String> {
 }
 
 fn write_reg_cursor(name: &str, value: &str) -> bool {
+    write_reg_cursor_typed(name, value, REG_SZ)
+}
+
+fn write_reg_cursor_typed(name: &str, value: &str, ty: REG_VALUE_TYPE) -> bool {
     unsafe {
         let sub = wide(CURSOR_REG_SUBKEY);
         let mut hkey = HKEY::default();
@@ -179,7 +201,7 @@ fn write_reg_cursor(name: &str, value: &str) -> bool {
         let wn = wide(name);
         let wv = wide(value);
         let bytes = std::slice::from_raw_parts(wv.as_ptr() as *const u8, wv.len() * 2);
-        let ok = RegSetValueExW(hkey, PCWSTR(wn.as_ptr()), 0, REG_SZ, Some(bytes)).is_ok();
+        let ok = RegSetValueExW(hkey, PCWSTR(wn.as_ptr()), 0, ty, Some(bytes)).is_ok();
         let _ = RegCloseKey(hkey);
         ok
     }

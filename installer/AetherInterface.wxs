@@ -33,6 +33,7 @@
 
     <!-- Directory layout inside %LOCALAPPDATA%\Programs\Aether Interface Pro (no UAC needed!) -->
     <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="SystemFolder" />
       <Directory Id="LocalAppDataFolder">
         <Directory Id="LocalProgramsFolder" Name="Programs">
           <Directory Id="INSTALLFOLDER" Name="Aether Interface Pro">
@@ -134,9 +135,17 @@
       Execute="immediate"
       Return="ignore" />
 
+    <CustomAction
+      Id="RemoveAetherStartup"
+      Directory="SystemFolder"
+      ExeCommand='reg.exe delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v AetherInterface /f'
+      Execute="immediate"
+      Return="ignore" />
+
     <InstallExecuteSequence>
-      <Custom Action="StopRunningAether" Before="InstallValidate">Installed OR UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="StopRunningAether" Before="InstallValidate">Installed OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="RestoreWindowsOnUninstall" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="RemoveAetherStartup" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
     </InstallExecuteSequence>
   </Product>
 </Wix>

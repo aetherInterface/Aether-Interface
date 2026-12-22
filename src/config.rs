@@ -578,15 +578,55 @@ impl AppConfig {
                 return cfg;
             }
         }
-        let cfg = Self::default();
-        cfg.save();
+        let mut cfg = fs::read_to_string(path.with_extension("json.bak")).ok()
+            .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok()).unwrap_or_default();
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Some(recovered) = Self::recover_fields(&content, &cfg) { cfg = recovered; }
+        }
         cfg
+    }
+
+    // Recover independently valid fields when a newer version contains an unknown enum.
+    fn recover_fields(content: &str, base: &Self) -> Option<Self> {
+        let input: serde_json::Value = serde_json::from_str(content).ok()?;
+        let fields = input.as_object()?;
+        let mut value = serde_json::to_value(base).ok()?;
+        for (key, field) in fields {
+            if value.get(key).is_none() { continue; }
+            let mut candidate = value.clone();
+            candidate[key] = field.clone();
+            if serde_json::from_value::<Self>(candidate.clone()).is_ok() { value = candidate; }
+        }
+        serde_json::from_value(value).ok()
     }
 
     pub fn save(&self) {
         let path = config_path();
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(path, json);
+            // Preserve a valid previous configuration and retain damaged input for recovery.
+            if let Ok(old) = fs::read_to_string(&path) {
+                if serde_json::from_str::<AppConfig>(&old).is_ok() {
+                    if fs::copy(&path, path.with_extension("json.bak")).is_err() {
+                        return;
+                    }
+                } else {
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default().as_nanos();
+                    if fs::copy(&path, path.with_extension(format!("json.corrupt-{stamp}"))).is_err() {
+                        return;
+                    }
+                }
+            }
+            let tmp = path.with_extension("json.tmp");
+            let result = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut file = fs::File::create(&tmp)?;
+                file.write_all(json.as_bytes())?;
+                file.sync_all()?;
+                drop(file);
+                fs::rename(tmp, path)
+            })();
+            if let Err(e) = result { crate::diagnostics::log(&format!("config save failed: {e}")); }
         }
     }
 
@@ -657,6 +697,18 @@ pub fn tr<'a>(lang: Language, es: &'a str, en: &'a str) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_preserves_valid_fields_with_unknown_enum() {
+        let base = AppConfig::default();
+        let recovered = AppConfig::recover_fields(
+            r#"{"language":"UnknownLanguage","note_text":"Keep this note"}"#,
+            &base,
+        ).unwrap();
+        assert_eq!(recovered.note_text, "Keep this note");
+        assert_eq!(serde_json::to_string(&recovered.language).unwrap(), serde_json::to_string(&base.language).unwrap());
+        assert!(AppConfig::recover_fields("{truncated", &base).is_none());
+    }
 
     #[test]
     fn config_roundtrip_and_temperature_units() {

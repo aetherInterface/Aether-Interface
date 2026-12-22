@@ -3,9 +3,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WinHttpQueryHeaders, WINHTTP_QUERY_STATUS_CODE, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE,
 };
-use windows::Win32::System::SystemInformation::GetLocalTime;
 
 use crate::config::Language;
 use crate::gfx::wide;
@@ -47,33 +47,20 @@ pub struct WeatherData {
 impl Default for WeatherData {
     fn default() -> Self {
         Self {
-            city: "Madrid".into(),
-            temp_c: 14.0,
-            feels_like_c: 13.0,
-            humidity_pct: 58,
-            wind_kmh: 11.0,
-            high_c: 18.0,
-            low_c: 8.0,
-            wmo_code: 2,
+            city: String::new(),
+            temp_c: 0.0,
+            feels_like_c: 0.0,
+            humidity_pct: 0,
+            wind_kmh: 0.0,
+            high_c: 0.0,
+            low_c: 0.0,
+            wmo_code: -1,
             is_day: true,
-            condition: "Intervalos nubosos".into(),
-            sunrise: "07:55".into(),
-            sunset: "18:10".into(),
-            hourly: vec![
-                HourlyForecast { hour_label: "Ahora".into(), temp_c: 14.0, wmo_code: 2, is_day: true },
-                HourlyForecast { hour_label: "15h".into(), temp_c: 16.0, wmo_code: 1, is_day: true },
-                HourlyForecast { hour_label: "16h".into(), temp_c: 17.0, wmo_code: 0, is_day: true },
-                HourlyForecast { hour_label: "17h".into(), temp_c: 16.0, wmo_code: 1, is_day: true },
-                HourlyForecast { hour_label: "18h".into(), temp_c: 14.0, wmo_code: 2, is_day: true },
-                HourlyForecast { hour_label: "19h".into(), temp_c: 12.0, wmo_code: 2, is_day: false },
-            ],
-            daily: vec![
-                DailyForecast { day_label: "Hoy".into(), low_c: 8.0, high_c: 18.0, wmo_code: 2 },
-                DailyForecast { day_label: "Dom".into(), low_c: 9.0, high_c: 19.0, wmo_code: 0 },
-                DailyForecast { day_label: "Lun".into(), low_c: 7.0, high_c: 16.0, wmo_code: 3 },
-                DailyForecast { day_label: "Mar".into(), low_c: 6.0, high_c: 15.0, wmo_code: 61 },
-                DailyForecast { day_label: "Mié".into(), low_c: 8.0, high_c: 17.0, wmo_code: 1 },
-            ],
+            condition: String::new(),
+            sunrise: String::new(),
+            sunset: String::new(),
+            hourly: Vec::new(),
+            daily: Vec::new(),
         }
     }
 }
@@ -86,31 +73,20 @@ pub struct StockQuote {
     pub sparkline: Vec<f32>,
 }
 
-pub fn default_stocks(tickers: &[String]) -> Vec<StockQuote> {
-    tickers
-        .iter()
-        .enumerate()
-        .map(|(i, s)| {
-            let up = i % 2 == 0;
-            let sym = s.trim().to_uppercase();
-            let price = match sym.as_str() {
-                "NVDA" => 136.40,
-                "AAPL" => 242.15,
-                "MSFT" => 448.80,
-                _ => 124.50,
-            };
-            StockQuote {
-                symbol: sym,
-                price,
-                change_pct: if up { 1.56 } else { -0.37 },
-                sparkline: if up {
-                    vec![100.0, 99.7, 100.3, 100.1, 100.9, 100.7, 101.2, 101.56]
-                } else {
-                    vec![100.5, 100.2, 100.4, 99.9, 100.1, 99.8, 99.63]
-                },
-            }
-        })
-        .collect()
+pub fn default_stocks(_tickers: &[String]) -> Vec<StockQuote> {
+    Vec::new()
+}
+
+// Gregorian weekday, Sunday = 0.
+fn date_weekday(date: &str) -> Option<usize> {
+    let mut parts = date.split('-');
+    let mut y: i32 = parts.next()?.parse().ok()?;
+    let m: i32 = parts.next()?.parse().ok()?;
+    let d: i32 = parts.next()?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) { return None; }
+    let offsets = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    if m < 3 { y -= 1; }
+    Some((y + y / 4 - y / 100 + y / 400 + offsets[(m - 1) as usize] + d).rem_euclid(7) as usize)
 }
 
 pub(crate) fn winhttp_get(host: &str, path: &str) -> Option<String> {
@@ -156,10 +132,20 @@ pub(crate) fn winhttp_get(host: &str, path: &str) -> Option<String> {
         let sent = WinHttpSendRequest(h_request, None, None, 0, 0, 0).is_ok()
             && WinHttpReceiveResponse(h_request, std::ptr::null_mut()).is_ok();
 
-        if sent {
+        let mut status = 0u32;
+        let mut status_len = 4u32;
+        let success = sent && WinHttpQueryHeaders(h_request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(), Some(&mut status as *mut _ as *mut _), &mut status_len, std::ptr::null_mut()).is_ok()
+            && (200..300).contains(&status);
+        let mut complete = success;
+        if success {
             loop {
                 let mut avail = 0u32;
-                if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() || avail == 0 {
+                if WinHttpQueryDataAvailable(h_request, &mut avail).is_err() {
+                    complete = false;
+                    break;
+                }
+                if avail == 0 {
                     break;
                 }
                 let to_read = avail.min(16384) as usize;
@@ -174,10 +160,12 @@ pub(crate) fn winhttp_get(host: &str, path: &str) -> Option<String> {
                 .is_err()
                     || read == 0
                 {
+                    complete = false;
                     break;
                 }
                 body.extend_from_slice(&chunk[..read as usize]);
                 if body.len() > 262_144 {
+                    complete = false;
                     break;
                 }
             }
@@ -187,7 +175,7 @@ pub(crate) fn winhttp_get(host: &str, path: &str) -> Option<String> {
         let _ = WinHttpCloseHandle(h_connect);
         let _ = WinHttpCloseHandle(h_session);
 
-        if body.is_empty() {
+        if !complete || body.is_empty() {
             None
         } else {
             String::from_utf8(body).ok()
@@ -263,18 +251,21 @@ pub fn fetch_weather(city: &str, lang: Language) -> Option<WeatherData> {
     let is_day = cur.get("is_day").and_then(|v| v.as_i64()).unwrap_or(1) == 1;
 
     // Parse 6 hourly points starting from current local hour
-    let lt = unsafe { GetLocalTime() };
-    let cur_hour_idx = (lt.wHour as usize).min(23);
+    let current_time = cur.get("time")?.as_str()?;
+    let current_hour = current_time.get(..13)?;
     let mut hourly = Vec::new();
     if let Some(h_obj) = wx.get("hourly") {
         let temps = h_obj.get("temperature_2m").and_then(|v| v.as_array());
         let codes = h_obj.get("weather_code").and_then(|v| v.as_array());
         let days = h_obj.get("is_day").and_then(|v| v.as_array());
+        let times = h_obj.get("time").and_then(|v| v.as_array())?;
+        let cur_hour_idx = times.iter().position(|t| t.as_str().is_some_and(|s| s.starts_with(current_hour)))?;
         if let (Some(ts), Some(cs)) = (temps, codes) {
             for offset in 0..6 {
                 let idx = cur_hour_idx + offset;
                 if let (Some(tv), Some(cv)) = (ts.get(idx).and_then(|v| v.as_f64()), cs.get(idx).and_then(|v| v.as_i64())) {
-                    let hr = ((lt.wHour as usize + offset) % 24) as u16;
+                    let hr = times.get(idx).and_then(|v| v.as_str())
+                        .and_then(|s| s.get(11..13)).and_then(|s| s.parse::<u16>().ok())?;
                     let label = if offset == 0 {
                         match lang {
                             Language::Es => "Ahora".into(),
@@ -303,9 +294,9 @@ pub fn fetch_weather(city: &str, lang: Language) -> Option<WeatherData> {
     let days_es = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
     let days_en = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     let mut daily = Vec::new();
-    let (mut high, mut low) = (temp + 3.0, temp - 3.0);
-    let mut sunrise = "07:55".to_string();
-    let mut sunset = "18:10".to_string();
+    let (mut high, mut low) = (temp, temp);
+    let mut sunrise = String::new();
+    let mut sunset = String::new();
 
     if let Some(d_obj) = wx.get("daily") {
         if let Some(sr) = d_obj.get("sunrise").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_str()) {
@@ -335,7 +326,9 @@ pub fn fetch_weather(city: &str, lang: Language) -> Option<WeatherData> {
                         Language::En => "Today".into(),
                     }
                 } else {
-                    let dow = ((lt.wDayOfWeek as usize) + i) % 7;
+                    let date = d_obj.get("time").and_then(|v| v.as_array())
+                        .and_then(|a| a.get(i)).and_then(|v| v.as_str())?;
+                    let dow = date_weekday(date)?;
                     match lang {
                         Language::Es => days_es[dow].into(),
                         Language::En => days_en[dow].into(),
@@ -431,17 +424,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_weather_and_stocks_have_valid_baselines() {
+    fn default_weather_and_stocks_are_unavailable() {
         let w = WeatherData::default();
-        assert_eq!(w.hourly.len(), 6);
-        assert_eq!(w.daily.len(), 5);
-        assert_eq!(w.sunrise.len(), 5);
-        assert_eq!(w.sunset.len(), 5);
+        assert!(w.city.is_empty());
+        assert!(w.hourly.is_empty());
+        assert!(w.daily.is_empty());
 
         let st = default_stocks(&["nvda".to_string(), "aapl".to_string()]);
-        assert_eq!(st.len(), 2);
-        assert_eq!(st[0].symbol, "NVDA");
-        assert!(st[0].sparkline.len() >= 2);
+        assert!(st.is_empty());
+        assert_eq!(date_weekday("2026-12-22"), Some(2));
     }
 
     #[test]

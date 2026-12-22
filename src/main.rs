@@ -3,6 +3,7 @@
 mod alt_tab;
 mod color_picker;
 mod config;
+mod diagnostics;
 mod context_menu;
 mod control_center;
 mod desktop_icons;
@@ -14,6 +15,8 @@ mod hooks;
 mod icons_vec;
 mod island;
 mod launchpad;
+// Retained for the lock-screen animation tests and compatibility with existing UI state.
+#[allow(dead_code)]
 mod lock_screen;
 mod macos_cursor;
 mod media_audio;
@@ -131,6 +134,34 @@ const WM_OPEN_SETTINGS: u32 = WM_APP + 10;
 const WM_NET_UPDATED: u32 = WM_APP + 11;
 const WM_CLI_CMD: u32 = WM_APP + 12;
 const WM_UPDATE_STATE: u32 = WM_APP + 13;
+const WM_WORK_DONE: u32 = WM_APP + 14;
+static WORK_RESULTS: std::sync::OnceLock<Mutex<Vec<WorkResult>>> = std::sync::OnceLock::new();
+enum WorkResult {
+    Screenshot(Result<String, String>),
+    Trash(bool),
+    File(bool),
+}
+
+fn run_desktop_work(hwnd: HWND, work: impl FnOnce() -> WorkResult + Send + 'static) {
+    let raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let result = work();
+        if com_initialized { unsafe { CoUninitialize(); } }
+        WORK_RESULTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).push(result);
+        unsafe { let _ = PostMessageW(HWND(raw as *mut _), WM_WORK_DONE, WPARAM(0), LPARAM(0)); }
+    });
+}
+
+pub fn queue_recycle_file(path: String) -> bool {
+    let name = wide(HOST_CLASS);
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(name.as_ptr()), PCWSTR::null()) } {
+        run_desktop_work(hwnd, move || WorkResult::File(crate::shell::delete_path_to_recycle_bin_sync(&path)));
+        true
+    } else {
+        false
+    }
+}
 
 static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
@@ -155,8 +186,8 @@ struct RestoreGuard;
 impl Drop for RestoreGuard {
     fn drop(&mut self) {
         set_keep_awake(false);
-        gamma_filter::restore_neutral_gamma();
         restore_all_windows_ui();
+        let _ = std::fs::remove_file(config::app_data_dir().join("watchdog.pid"));
     }
 }
 
@@ -569,6 +600,8 @@ fn spawn_net_fetch(
     tickers: Vec<String>,
     lang: config::Language,
 ) {
+    static FETCHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if FETCHING.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
     let hwnd_val = host_hwnd.0 as isize;
     std::thread::spawn(move || {
         let wx = fetch_weather(&city, lang);
@@ -578,6 +611,7 @@ fn spawn_net_fetch(
                 quotes.push(q);
             }
         }
+        let complete = wx.is_some() && (tickers.is_empty() || quotes.len() == tickers.len());
         if let Ok(mut st) = net.lock() {
             if let Some(w) = wx {
                 st.weather = w;
@@ -586,881 +620,20 @@ fn spawn_net_fetch(
                 st.stocks = quotes;
             }
         }
+        FETCHING.store(false, std::sync::atomic::Ordering::Release);
         unsafe {
             let _ = PostMessageW(
                 HWND(hwnd_val as *mut _),
                 WM_NET_UPDATED,
-                WPARAM(0),
+                WPARAM(complete as usize),
                 LPARAM(0),
             );
         }
     });
 }
 
-fn process_actions_inner(app: &mut AppState) {
-    let actions = std::mem::take(&mut app.pending_actions);
-    for act in actions {
-        match act {
-            AppAction::OpenSettings => {
-                if app.lock_screen.is_open() { continue; }
-                app.power_dialog.close();
-                app.control_center.close();
-                app.mission_control.close();
-                app.launchpad.close();
-                app.dock_preview.close();
-                app.settings.open(&app.cfg, None);
-            }
-            AppAction::OpenSettingsTab(idx) => {
-                if app.lock_screen.is_open() { continue; }
-                app.power_dialog.close();
-                app.control_center.close();
-                app.mission_control.close();
-                app.launchpad.close();
-                app.dock_preview.close();
-                let tab = match idx {
-                    1 => SettingsTab::Dock,
-                    2 => SettingsTab::Island,
-                    3 => SettingsTab::Widgets,
-                    4 => SettingsTab::Wallpapers,
-                    5 => SettingsTab::Updates,
-                    _ => SettingsTab::General,
-                };
-                app.settings.open(&app.cfg, Some(tab));
-            }
-            AppAction::OpenSpotlight => {
-                if app.lock_screen.is_open() { continue; }
-                app.power_dialog.close();
-                app.control_center.close();
-                app.mission_control.close();
-                app.launchpad.close();
-                app.dock_preview.close();
-                app.spotlight.toggle(&app.cfg, app.own_pid);
-            }
-            AppAction::OpenSpotlightClipboard => {
-                if app.lock_screen.is_open() { continue; }
-                app.power_dialog.close();
-                app.control_center.close();
-                app.mission_control.close();
-                app.launchpad.close();
-                app.dock_preview.close();
-                app.spotlight.open_with_query(&app.cfg, app.own_pid, "clip ");
-            }
-            AppAction::ToggleControlCenter => {
-                if app.lock_screen.is_open() { continue; }
-                app.launchpad.close();
-                app.mission_control.close();
-                app.power_dialog.close();
-                app.dock_preview.close();
-                app.tray_capsule.close_popover();
-                app.control_center.toggle(&app.cfg);
-            }
-            AppAction::ToggleTrayPopover => {
-                if app.lock_screen.is_open() { continue; }
-                app.control_center.close();
-                app.spotlight.close();
-                app.tray_capsule.toggle_popover(app.own_pid);
-            }
-            AppAction::SetPowerPlan(plan) => {
-                set_windows_power_plan(plan);
-                app.widgets.set_active_power_plan(plan);
-                app.island.active_power_plan = plan;
-                app.island.mark_dirty();
-                app.osd_hud.trigger(OsdKind::PowerPlan(plan), &app.cfg, false);
-                app.island.show_toast(
-                    format!("{}: {}", tr(app.cfg.language, "Plan", "Power"), plan.label(app.cfg.language)),
-                    plan.accent_rgb(),
-                );
-            }
-            AppAction::ResetAllDefaults => {
-                let lang_keep = app.cfg.language;
-                app.cfg = AppConfig::default();
-                app.cfg.language = lang_keep;
-                app.cfg.save();
-                app.pending_actions.push(AppAction::ApplyConfigChanges);
-                app.pending_actions.push(AppAction::SyncWidgetsVisibility);
-                app.pending_actions.push(AppAction::ApplyNightShiftStrength);
-                app.pending_actions.push(AppAction::ApplyMacosCursorScale);
-                app.pending_actions.push(AppAction::SyncSiriConfig);
-                app.settings.dirty = true;
-                app.island.show_toast(
-                    tr(app.cfg.language, "Ajustes restablecidos de fábrica", "All defaults restored").into(),
-                    [48, 209, 88],
-                );
-            }
-            AppAction::ToggleMissionControl => {
-                if app.lock_screen.is_open() { continue; }
-                app.launchpad.close();
-                app.spotlight.close();
-                app.alt_tab.cancel();
-                app.control_center.close();
-                app.power_dialog.close();
-                app.dock_preview.close();
-                app.tray_capsule.close_popover();
-                app.mission_control.toggle(app.own_pid);
-            }
-            AppAction::OpenPowerDialog => {
-                app.launchpad.close();
-                app.mission_control.close();
-                app.control_center.close();
-                app.dock_preview.close();
-                app.tray_capsule.close_popover();
-                app.power_dialog.open();
-            }
-            AppAction::PowerSleep => {
-                launch_path("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0");
-            }
-            AppAction::PowerRestart => {
-                restore_all_windows_ui();
-                launch_path("shutdown.exe", "/r /t 0");
-            }
-            AppAction::PowerShutdown => {
-                restore_all_windows_ui();
-                launch_path("shutdown.exe", "/s /t 0");
-            }
-            AppAction::ToggleDoNotDisturb => {
-                app.cfg.dnd_enabled = !app.cfg.dnd_enabled;
-                app.cfg.save();
-                app.control_center.dirty = true;
-                app.menu_bar.mark_dirty();
-                app.osd_hud
-                    .trigger(OsdKind::FocusDnd(app.cfg.dnd_enabled), &app.cfg, app.is_true_fullscreen);
-                app.island.show_toast(
-                    if app.cfg.dnd_enabled {
-                        tr(app.cfg.language, "No Molestar activado", "Do Not Disturb ON").into()
-                    } else {
-                        tr(app.cfg.language, "No Molestar desactivado", "Do Not Disturb OFF").into()
-                    },
-                    [138, 92, 255],
-                );
-            }
-            AppAction::ToggleNightShift => {
-                app.cfg.night_shift_enabled = !app.cfg.night_shift_enabled;
-                app.cfg.save();
-                gamma_filter::apply_night_shift(app.cfg.night_shift_enabled, app.cfg.night_shift_strength);
-                app.control_center.dirty = true;
-                app.settings.dirty = true;
-                app.menu_bar.mark_dirty();
-                app.widgets.mark_dirty(WidgetKind::GamingHub);
-                app.osd_hud.trigger(
-                    OsdKind::NightShift(app.cfg.night_shift_enabled),
-                    &app.cfg,
-                    app.is_true_fullscreen,
-                );
-                app.island.show_toast(
-                    if app.cfg.night_shift_enabled {
-                        tr(app.cfg.language, "Luz Nocturna activada (filtro cálido)", "Night Shift enabled (warm filter)").into()
-                    } else {
-                        tr(app.cfg.language, "Luz Nocturna desactivada", "Night Shift OFF").into()
-                    },
-                    [255, 168, 48],
-                );
-            }
-            AppAction::ToggleTempUnit => {
-                app.cfg.use_fahrenheit = !app.cfg.use_fahrenheit;
-                app.cfg.save();
-                app.widgets.mark_dirty(WidgetKind::Weather);
-                app.island.mark_dirty();
-                app.island.show_toast(
-                    if app.cfg.use_fahrenheit {
-                        tr(app.cfg.language, "Temperatura en Fahrenheit (°F)", "Temperature in Fahrenheit (°F)").into()
-                    } else {
-                        tr(app.cfg.language, "Temperatura en Celsius (°C)", "Temperature in Celsius (°C)").into()
-                    },
-                    [56, 189, 248],
-                );
-            }
-            AppAction::ApplyNightShiftStrength => {
-                if app.cfg.night_shift_enabled {
-                    gamma_filter::apply_night_shift(true, app.cfg.night_shift_strength);
-                }
-                app.control_center.dirty = true;
-                app.settings.dirty = true;
-                app.menu_bar.mark_dirty();
-                app.widgets.mark_dirty(WidgetKind::GamingHub);
-            }
-            AppAction::ToggleGameModeWinLock => {
-                app.cfg.block_win_key_in_games = !app.cfg.block_win_key_in_games;
-                app.cfg.save();
-                ShellHooks::update_flags(
-                    app.cfg.macos_start_menu,
-                    app.cfg.block_win_key_in_games,
-                    app.cfg.custom_desktop_menu,
-                    app.cfg.macos_alt_tab,
-                    app.is_true_fullscreen,
-                );
-                app.widgets.mark_dirty(WidgetKind::GamingHub);
-                app.control_center.dirty = true;
-                app.menu_bar.mark_dirty();
-                app.settings.dirty = true;
-                app.osd_hud.trigger(
-                    OsdKind::GameMode(app.cfg.block_win_key_in_games),
-                    &app.cfg,
-                    app.is_true_fullscreen,
-                );
-                app.island.show_toast(
-                    if app.cfg.block_win_key_in_games {
-                        tr(app.cfg.language, "Modo Juego ON (Win bloqueada)", "Game Mode ON (Win Locked)").into()
-                    } else {
-                        tr(app.cfg.language, "Modo Juego desactivado", "Game Mode OFF").into()
-                    },
-                    if app.cfg.block_win_key_in_games { [48, 209, 88] } else { [142, 152, 174] },
-                );
-            }
-            AppAction::ExecuteSiriText(cmd) => {
-                execute_siri_command(app, &cmd);
-            }
-            AppAction::RecordLaunchpadRecent(name) => {
-                app.cfg
-                    .recent_launchpad_apps
-                    .retain(|x| !x.eq_ignore_ascii_case(&name));
-                app.cfg.recent_launchpad_apps.insert(0, name);
-                app.cfg.recent_launchpad_apps.truncate(12);
-                app.cfg.save();
-            }
-            AppAction::ApplyQuickProfile(pid) => {
-                match pid {
-                    0 => {
-                        // Gaming 0% Impacto
-                        app.cfg.block_win_key_in_games = true;
-                        app.cfg.dock_auto_hide_fullscreen = true;
-                        app.cfg.dock_dodge_windows = true;
-                        app.cfg.show_widgets = false;
-                        app.cfg.show_menu_bar = false;
-                        app.cfg.show_osd_hud = false;
-                        app.cfg.alttab_live_previews = true;
-                        app.island.show_toast(
-                            tr(app.cfg.language, "Perfil Gaming 0% aplicado", "Gaming 0% profile applied").into(),
-                            [48, 209, 88],
-                        );
-                    }
-                    1 => {
-                        // macOS 26 Completo
-                        app.cfg.hide_taskbar = true;
-                        app.cfg.hide_desktop_icons = false;
-                        app.cfg.macos_desktop_icons = true;
-                        app.cfg.show_dock = true;
-                        app.cfg.dock_always_auto_hide = false;
-                        app.cfg.dock_hover_previews = true;
-                        app.cfg.show_island = true;
-                        app.cfg.show_menu_bar = true;
-                        app.cfg.show_osd_hud = true;
-                        app.cfg.show_widgets = true;
-                        app.cfg.macos_start_menu = true;
-                        app.cfg.macos_alt_tab = true;
-                        app.cfg.alttab_live_previews = true;
-                        app.cfg.custom_desktop_menu = true;
-                        app.cfg.show_tray_capsule = true;
-                        app.cfg.iphone_lock_screen = true;
-                        app.cfg.lock_clock_style = LockClockStyle::LiquidGlass;
-                        app.cfg.dock_material = DockMaterial::LiquidGlass;
-                        app.island.show_toast(
-                            tr(app.cfg.language, "Perfil ❖ macOS 27 Studio aplicado", "❖ macOS 27 Studio profile applied").into(),
-                            app.cfg.accent_rgb(),
-                        );
-                    }
-                    _ => {
-                        // Minimal Zen
-                        app.cfg.hide_taskbar = true;
-                        app.cfg.hide_desktop_icons = true;
-                        app.cfg.show_widgets = false;
-                        app.cfg.show_dock = true;
-                        app.cfg.dock_always_auto_hide = true;
-                        app.cfg.show_island = true;
-                        app.island.show_toast(
-                            tr(app.cfg.language, "Perfil ◌ Minimal Zen aplicado", "◌ Minimal Zen profile applied").into(),
-                            [162, 118, 255],
-                        );
-                    }
-                }
-                app.cfg.save();
-                let show_win_icons = !app.cfg.hide_desktop_icons && !app.cfg.macos_desktop_icons;
-                set_desktop_icons_visible(show_win_icons);
-                app.widgets.sync_with_config(&app.gfx, &app.cfg);
-                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                app.dock.set_visible(app.cfg.show_dock);
-                app.island.set_visible(app.cfg.show_island);
-                app.pending_actions.push(AppAction::ApplyConfigChanges);
-            }
-            AppAction::StartColorPicker => {
-                app.color_picker.start();
-            }
-            AppAction::ToggleKeepAwake => {
-                app.keep_awake = !app.keep_awake;
-                set_keep_awake(app.keep_awake);
-                app.island.keep_awake = app.keep_awake;
-                app.island.show_toast(
-                    if app.keep_awake {
-                        tr(app.cfg.language, "Modo Café: PC siempre despierto", "Caffeine: Keep PC Awake ON").into()
-                    } else {
-                        tr(app.cfg.language, "Modo Café desactivado", "Caffeine: Keep Awake OFF").into()
-                    },
-                    if app.keep_awake { [255, 159, 10] } else { [142, 152, 174] },
-                );
-            }
-            AppAction::SnapWindow(mode) => {
-                if let Some(target_rc) = snap_foreground_window(app.own_pid, mode) {
-                    let msg = snap_mode_label(app.cfg.language, mode);
-                    app.snap_ghost.flash(&mut app.gfx, target_rc, app.cfg.accent_rgb(), msg);
-                    app.island.show_toast(msg.into(), app.cfg.accent_rgb());
-                }
-            }
-            AppAction::ToggleDownloadsStack(anchor_x) => {
-                let top_px = app.dock.dock_zone_top_px(&app.cfg);
-                app.downloads_stack.toggle_at(anchor_x, top_px);
-            }
-            AppAction::ToggleTaskbar => {
-                app.cfg.hide_taskbar = !app.cfg.hide_taskbar;
-                app.cfg.save();
-                if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area);
-                    app.island.show_toast(
-                        tr(app.cfg.language, "Barra de Windows oculta", "Windows Taskbar hidden").into(),
-                        [56, 189, 248],
-                    );
-                } else {
-                    restore_windows_taskbar();
-                    app.island.show_toast(
-                        tr(app.cfg.language, "Barra de Windows visible", "Windows Taskbar restored").into(),
-                        [48, 209, 88],
-                    );
-                }
-                app.settings.dirty = true;
-            }
-            AppAction::ToggleDesktopIcons => {
-                app.cfg.hide_desktop_icons = !app.cfg.hide_desktop_icons;
-                app.cfg.save();
-                let show_win_icons = !app.cfg.hide_desktop_icons && !app.cfg.macos_desktop_icons;
-                set_desktop_icons_visible(show_win_icons);
-                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                app.island.show_toast(
-                    if app.cfg.hide_desktop_icons {
-                        tr(app.cfg.language, "Iconos ocultos", "Desktop icons hidden").into()
-                    } else {
-                        tr(app.cfg.language, "Iconos visibles", "Desktop icons visible").into()
-                    },
-                    [175, 82, 222],
-                );
-                app.settings.dirty = true;
-            }
-            AppAction::ToggleMacDesktopIcons => {
-                app.cfg.macos_desktop_icons = !app.cfg.macos_desktop_icons;
-                app.cfg.save();
-                let show_win_icons = !app.cfg.hide_desktop_icons && !app.cfg.macos_desktop_icons;
-                set_desktop_icons_visible(show_win_icons);
-                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                app.island.show_toast(
-                    if app.cfg.macos_desktop_icons {
-                        tr(app.cfg.language, "Iconos de escritorio macOS activados", "macOS Desktop Icons enabled").into()
-                    } else {
-                        tr(app.cfg.language, "Iconos nativos de Windows restaurados", "Native Windows Icons restored").into()
-                    },
-                    app.cfg.accent_rgb(),
-                );
-                app.settings.dirty = true;
-            }
-            AppAction::SyncDesktopIcons => {
-                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-            }
-            AppAction::ArrangeDesktopIcons => {
-                app.desktop_icons.auto_arrange(&mut app.cfg);
-                app.island.show_toast(
-                    tr(app.cfg.language, "Iconos ordenados (estilo macOS)", "Icons arranged (macOS)").into(),
-                    app.cfg.accent_rgb(),
-                );
-            }
-            AppAction::SetDesktopIconScale(scale) => {
-                app.cfg.desktop_icon_scale = scale.clamp(0.80, 1.25);
-                app.cfg.save();
-                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                app.island.show_toast(
-                    format!(
-                        "{}: {:.0}%",
-                        tr(app.cfg.language, "Tamaño de iconos", "Icon size"),
-                        app.cfg.desktop_icon_scale * 100.0
-                    ),
-                    app.cfg.accent_rgb(),
-                );
-            }
-            AppAction::OpenQuickLook(path) => {
-                app.power_dialog.close();
-                app.control_center.close();
-                app.mission_control.close();
-                app.launchpad.close();
-                app.spotlight.close();
-                app.quick_look.toggle_path(&path);
-            }
-            AppAction::PinDesktopAppToDock { name, target_path, args } => {
-                app.cfg
-                    .hidden_pin_paths
-                    .retain(|p| !p.eq_ignore_ascii_case(&target_path));
-                if !app
-                    .cfg
-                    .custom_pins
-                    .iter()
-                    .any(|p| p.target_path.eq_ignore_ascii_case(&target_path))
-                {
-                    app.cfg.custom_pins.push(CustomPin {
-                        name: name.clone(),
-                        target_path,
-                        args,
-                    });
-                    app.cfg.save();
-                    app.dock.clear_icon_cache();
-                    app.dock.refresh_apps(&app.gfx, &app.cfg);
-                    app.island.show_toast(
-                        format!("{}: {}", tr(app.cfg.language, "Anclado al Dock", "Pinned to Dock"), name),
-                        [48, 209, 88],
-                    );
-                }
-            }
-            AppAction::ToggleWidgets => {
-                app.cfg.show_widgets = !app.cfg.show_widgets;
-                app.cfg.save();
-                app.widgets.sync_with_config(&app.gfx, &app.cfg);
-                app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
-                app.island.show_toast(
-                    if app.cfg.show_widgets {
-                        tr(app.cfg.language, "Widgets activados", "Widgets enabled").into()
-                    } else {
-                        tr(app.cfg.language, "Widgets ocultos", "Widgets hidden").into()
-                    },
-                    [48, 209, 88],
-                );
-                app.settings.dirty = true;
-            }
-            AppAction::ToggleIsland => {
-                app.cfg.show_island = !app.cfg.show_island;
-                app.cfg.save();
-                app.island.set_visible(app.cfg.show_island);
-                app.settings.dirty = true;
-            }
-            AppAction::ToggleExpandIsland => {
-                if app.lock_screen.is_open() { continue; }
-                app.power_dialog.close();
-                app.spotlight.close();
-                app.control_center.close();
-                app.island.toggle_expanded();
-            }
-            AppAction::ToggleMacosCursor => {
-                app.cfg.macos_cursor = !app.cfg.macos_cursor;
-                app.cfg.save();
-                if app.cfg.macos_cursor {
-                    macos_cursor::apply_macos_cursors(app.cfg.cursor_scale);
-                    app.island.show_toast(
-                        tr(app.cfg.language, "Cursor macOS activado (0% CPU)", "macOS Cursor enabled (0% CPU)").into(),
-                        [48, 209, 88],
-                    );
-                } else {
-                    macos_cursor::restore_windows_cursors();
-                    app.island.show_toast(
-                        tr(app.cfg.language, "Cursor de Windows restaurado", "Windows cursor restored").into(),
-                        [142, 142, 147],
-                    );
-                }
-                app.settings.dirty = true;
-            }
-            AppAction::ApplyMacosCursorScale => {
-                if app.cfg.macos_cursor {
-                    macos_cursor::apply_macos_cursors(app.cfg.cursor_scale);
-                    app.island.show_toast(
-                        format!(
-                            "{}: {:.0}%",
-                            tr(app.cfg.language, "Tamaño cursor", "Cursor size"),
-                            app.cfg.cursor_scale * 100.0
-                        ),
-                        app.cfg.accent_rgb(),
-                    );
-                }
-                app.settings.dirty = true;
-            }
-            AppAction::ToggleDock => {
-                app.cfg.show_dock = !app.cfg.show_dock;
-                app.cfg.save();
-                app.dock.set_visible(app.cfg.show_dock);
-                app.settings.dirty = true;
-            }
-            AppAction::RefreshDockIcons => {
-                app.dock.clear_icon_cache();
-                app.dock.refresh_apps(&app.gfx, &app.cfg);
-                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-            }
-            AppAction::RefreshNetData => {
-                app.last_net_refresh = Instant::now();
-                spawn_net_fetch(
-                    app.host_hwnd,
-                    Arc::clone(&app.net),
-                    app.cfg.weather_city.clone(),
-                    app.cfg.stock_tickers.clone(),
-                    app.cfg.language,
-                );
-            }
-            AppAction::SyncWidgetsVisibility => {
-                app.widgets.sync_with_config(&app.gfx, &app.cfg);
-                app.widgets.mark_all_dirty();
-                app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
-                app.settings.dirty = true;
-            }
-            AppAction::ApplyConfigChanges => {
-                if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area);
-                } else {
-                    restore_windows_taskbar();
-                }
-                app.island.reposition(&app.cfg);
-                app.island.mark_dirty();
-                app.menu_bar.sync_config(&app.cfg);
-                set_start_with_windows(app.cfg.start_with_windows);
-                app.dock.sync_layout(&app.cfg);
-                app.dock.refresh_apps(&app.gfx, &app.cfg);
-                app.widgets.mark_all_dirty();
-                app.settings.dirty = true;
-                app.tray_capsule.sync_config(&app.cfg);
-                ShellHooks::update_flags(
-                    app.cfg.macos_start_menu,
-                    app.cfg.block_win_key_in_games,
-                    app.cfg.custom_desktop_menu,
-                    app.cfg.macos_alt_tab,
-                    app.is_true_fullscreen,
-                );
-                app.siri.sync_config(
-                    app.cfg.siri_enabled,
-                    app.cfg.siri_wake_word,
-                    app.cfg.siri_sensitivity,
-                    app.cfg.siri_voice_reply,
-                    app.cfg.language,
-                );
-            }
-            AppAction::ApplyWallpaperPreset(idx) => {
-                if let Some(accent) = apply_preset_wallpaper_async(idx) {
-                    app.cfg.active_wallpaper_preset = idx;
-                    app.cfg.custom_wallpaper_path.clear();
-                    app.cfg.wallpaper_accent_rgb = accent;
-                    app.cfg.save();
-                    app.dock.refresh_apps(&app.gfx, &app.cfg);
-                    app.dock.sync_layout(&app.cfg);
-                    app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                    app.widgets.mark_all_dirty();
-                    app.island.mark_dirty();
-                    app.menu_bar.mark_dirty();
-                    app.tray_capsule.mark_dirty();
-                    app.island.show_toast(
-                        tr(app.cfg.language, "Fondo 4K aplicado", "4K Wallpaper applied").into(),
-                        accent,
-                    );
-                    app.settings.dirty = true;
-                }
-            }
-            AppAction::ImportCustomWallpaper => {
-                if let Some(path) = open_file_dialog(
-                    app.settings.hwnd,
-                    "Imágenes (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp",
-                    tr(app.cfg.language, "Seleccionar fondo de pantalla", "Select wallpaper"),
-                ) {
-                    if apply_wallpaper_file(&path) {
-                        app.cfg.custom_wallpaper_path = path;
-                        app.cfg.save();
-                        app.settings.dirty = true;
-                    }
-                }
-            }
-            AppAction::PickPhotoWidgetImage => {
-                if let Some(path) = open_file_dialog(
-                    app.settings.hwnd,
-                    "Imágenes (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp",
-                    tr(app.cfg.language, "Seleccionar foto para widget", "Select photo for widget"),
-                ) {
-                    app.cfg.photo_path = path;
-                    app.cfg.save();
-                    app.widgets.mark_dirty(WidgetKind::Photos);
-                }
-            }
-            AppAction::StartQuickTimer(mins) => {
-                app.timer.start_minutes(mins);
-                app.widgets.mark_dirty(WidgetKind::Timer);
-                app.island.show_toast(format!("Timer: {} min", mins), [255, 159, 10]);
-            }
-            AppAction::OpenWidgetEditor(_kind) => {
-                app.settings.open(&app.cfg, Some(SettingsTab::Widgets));
-            }
-            AppAction::ApplyWidgetLayoutPreset(pid) => {
-                app.cfg.show_widgets = true;
-                for &k in WidgetKind::all() {
-                    app.cfg.widget_placement_mut(k).enabled = false;
-                }
-                let specs: &[(WidgetKind, WidgetSize, i32, i32)] = match pid {
-                    // 0: Minimal clean top-left iPhone cluster (S + M)
-                    0 => &[
-                        (WidgetKind::Weather, WidgetSize::Small, 24, 24),
-                        (WidgetKind::Calendar, WidgetSize::Medium, 212, 24),
-                    ],
-                    // 1: Productivity Studio (Weather M + Calendar M + Notes S + Timer S + Reminders M)
-                    1 => &[
-                        (WidgetKind::Weather, WidgetSize::Medium, 24, 24),
-                        (WidgetKind::Calendar, WidgetSize::Medium, 24, 212),
-                        (WidgetKind::Reminders, WidgetSize::Medium, 24, 400),
-                        (WidgetKind::Notes, WidgetSize::Small, 400, 24),
-                        (WidgetKind::Timer, WidgetSize::Small, 400, 212),
-                    ],
-                    // 2: Full Dashboard Pro with Large iOS 18 hero widgets!
-                    2 => &[
-                        (WidgetKind::Weather, WidgetSize::Large, 24, 24),
-                        (WidgetKind::Stocks, WidgetSize::Medium, 24, 400),
-                        (WidgetKind::Calendar, WidgetSize::Large, 400, 24),
-                        (WidgetKind::SystemMonitor, WidgetSize::Medium, 400, 400),
-                    ],
-                    // 3: Music & PC Studio (Apple Music M + SystemMonitor M + Weather S + Calendar S)
-                    3 => &[
-                        (WidgetKind::Weather, WidgetSize::Small, 24, 24),
-                        (WidgetKind::Calendar, WidgetSize::Small, 212, 24),
-                        (WidgetKind::NowPlaying, WidgetSize::Medium, 24, 212),
-                        (WidgetKind::SystemMonitor, WidgetSize::Medium, 24, 400),
-                    ],
-                    // 4: Gaming Esports Hub (GamingHub M + NowPlaying M + Weather S + Timer S)
-                    _ => &[
-                        (WidgetKind::GamingHub, WidgetSize::Medium, 24, 24),
-                        (WidgetKind::NowPlaying, WidgetSize::Medium, 24, 212),
-                        (WidgetKind::Weather, WidgetSize::Small, 24, 400),
-                        (WidgetKind::Timer, WidgetSize::Small, 212, 400),
-                    ],
-                };
-                for &(k, sz, x, y) in specs {
-                    let p = app.cfg.widget_placement_mut(k);
-                    p.enabled = true;
-                    p.size = sz;
-                    p.x = x;
-                    p.y = y;
-                }
-                app.cfg.save();
-                app.widgets.sync_with_config(&app.gfx, &app.cfg);
-                app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
-                app.settings.dirty = true;
-            }
-            AppAction::ResetWidgetPositions => {
-                let defaults = default_widget_placements();
-                for d in defaults {
-                    let p = app.cfg.widget_placement_mut(d.kind);
-                    p.x = d.x;
-                    p.y = d.y;
-                    p.size = d.size;
-                }
-                app.cfg.save();
-                app.widgets.sync_with_config(&app.gfx, &app.cfg);
-                app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
-                app.settings.dirty = true;
-            }
-            AppAction::ShowIslandToast(msg, rgb) => {
-                app.island.show_toast(msg, rgb);
-            }
-            AppAction::MediaCommand(code) => match code {
-                0 => app.media_svc.send(AudioCommand::MediaPlayPause),
-                1 => app.media_svc.send(AudioCommand::MediaNext),
-                2 => app.media_svc.send(AudioCommand::MediaPrev),
-                3 => app.media_svc.send(AudioCommand::ToggleMasterMute),
-                4 => app.media_svc.send(AudioCommand::MediaNextSession),
-                _ => {}
-            },
-            AppAction::SetMasterVolumePct(pct) => {
-                let v = (pct.min(100) as f32) / 100.0;
-                app.media_svc.send(AudioCommand::SetMasterVolume(v));
-                app.island.show_toast(format!("Volumen: {}%", pct.min(100)), app.cfg.accent_rgb());
-            }
-            AppAction::LockPc => {
-                if app.cfg.iphone_lock_screen {
-                    if app.lock_screen.is_open() {
-                        app.lock_screen.begin_unlock();
-                    } else {
-                        app.settings.close();
-                        app.spotlight.close();
-                        app.launchpad.close();
-                        app.mission_control.close();
-                        app.alt_tab.cancel();
-                        app.control_center.close();
-                        app.power_dialog.close();
-                        app.dock_preview.close();
-                        app.tray_capsule.close_popover();
-                        app.downloads_stack.close();
-                        app.osd_hud.hide();
-                        app.lock_screen.lock(&app.gfx, &app.cfg);
-                    }
-                } else {
-                    lock_workstation();
-                }
-            }
-            AppAction::TriggerSiri => {
-                app.siri.trigger_listen(app.cfg.language);
-                app.island.mark_dirty();
-            }
-            AppAction::CancelSiri => {
-                app.siri.cancel();
-                app.island.mark_dirty();
-            }
-            AppAction::SyncSiriConfig => {
-                app.siri.sync_config(
-                    app.cfg.siri_enabled,
-                    app.cfg.siri_wake_word,
-                    app.cfg.siri_sensitivity,
-                    app.cfg.siri_voice_reply,
-                    app.cfg.language,
-                );
-                app.island.mark_dirty();
-            }
-            AppAction::Screenshot => launch_snipping_tool(),
-            AppAction::CaptureStudioScreenshot => {
-                app.control_center.close();
-                app.spotlight.close();
-                app.launchpad.close();
-                match capture_primary_screen_png_and_clipboard() {
-                    Ok(path) => {
-                        let fname = std::path::Path::new(&path)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "PNG".to_string());
-                        app.island.show_toast(
-                            format!(
-                                "{}: {}",
-                                tr(app.cfg.language, "Captura PNG + Portapapeles", "Saved PNG + Clipboard"),
-                                fname
-                            ),
-                            [48, 209, 88],
-                        );
-                    }
-                    Err(_) => {
-                        launch_snipping_tool();
-                    }
-                }
-            }
-            AppAction::OpenTrash => open_recycle_bin(),
-            AppAction::EmptyTrash => {
-                empty_recycle_bin(app.host_hwnd);
-                app.dock.sync_layout(&app.cfg);
-                app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                app.island.show_toast(
-                    tr(app.cfg.language, "Papelera vaciada", "Trash emptied").into(),
-                    [255, 105, 97],
-                );
-            }
-            AppAction::OpenConfigFolder => {
-                launch_path(&config::app_data_dir().to_string_lossy(), "");
-            }
-            AppAction::ExportConfig => {
-                if let Some(path) = save_file_dialog(
-                    app.settings.hwnd,
-                    "Aether Config (*.json)|*.json",
-                    tr(app.cfg.language, "Exportar ajustes de Aether", "Export Aether settings"),
-                    "aether-backup.json",
-                ) {
-                    if let Ok(json) = serde_json::to_string_pretty(&app.cfg) {
-                        if std::fs::write(&path, json).is_ok() {
-                            app.island.show_toast(
-                                tr(app.cfg.language, "Ajustes exportados", "Settings exported").into(),
-                                [48, 209, 88],
-                            );
-                        }
-                    }
-                }
-            }
-            AppAction::ImportConfig => {
-                if let Some(path) = open_file_dialog(
-                    app.settings.hwnd,
-                    "Aether Config (*.json)|*.json",
-                    tr(app.cfg.language, "Importar ajustes de Aether", "Import Aether settings"),
-                ) {
-                    if let Ok(raw) = std::fs::read_to_string(&path) {
-                        if let Ok(loaded) = serde_json::from_str::<AppConfig>(&raw) {
-                            app.cfg = loaded;
-                            app.cfg.save();
-                            let show_win_icons = !app.cfg.hide_desktop_icons && !app.cfg.macos_desktop_icons;
-                            set_desktop_icons_visible(show_win_icons);
-                            app.widgets.sync_with_config(&app.gfx, &app.cfg);
-                            app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                            app.dock.clear_icon_cache();
-                            app.dock.sync_layout(&app.cfg);
-                            app.dock.refresh_apps(&app.gfx, &app.cfg);
-                            app.island.reposition(&app.cfg);
-                            app.island.mark_dirty();
-                            app.menu_bar.sync_config(&app.cfg);
-                            app.tray_capsule.sync_config(&app.cfg);
-                            app.tray_capsule.mark_dirty();
-                            app.settings.dirty = true;
-                            app.island.show_toast(
-                                tr(app.cfg.language, "Ajustes importados", "Settings imported").into(),
-                                [10, 132, 255],
-                            );
-                        }
-                    }
-                }
-            }
-            AppAction::CopyDiagnostics => {
-                let mon = get_primary_monitor_rect();
-                let (ram_mb, cpu_pct, gpu_str) = app
-                    .media_svc
-                    .state
-                    .lock()
-                    .map(|s| {
-                        let g = crate::media_audio::format_gpu_badge(
-                            s.telemetry.gpu_util_pct,
-                            s.telemetry.gpu_temp_c,
-                        )
-                        .unwrap_or_else(|| "GPU N/A".to_string());
-                        (s.telemetry.own_ram_mb, s.telemetry.own_cpu_pct, g)
-                    })
-                    .unwrap_or((0.0, 0.0, "GPU N/A".to_string()));
-                let (slots, loaded) = app.dock.icon_counts();
-                let diag = format!(
-                    "Aether Interface Pro v{} | Direct2D 240Hz | RAM: {:.2} MB | CPU: {:.2}% | {} | Display: {}x{} | Dock: {}/{} icons | Desktop Icons: {} | Active Widgets: {} | Taskbar Hidden: {} | Caffeine: {}",
-                    CURRENT_VERSION,
-                    ram_mb,
-                    cpu_pct,
-                    gpu_str,
-                    mon.right - mon.left,
-                    mon.bottom - mon.top,
-                    loaded,
-                    slots,
-                    app.desktop_icons.active_count(),
-                    app.widgets.active_count(),
-                    app.cfg.hide_taskbar,
-                    app.keep_awake,
-                );
-                copy_text_to_clipboard(&diag);
-                app.island.show_toast(
-                    tr(app.cfg.language, "Diagnóstico copiado", "Diagnostics copied").into(),
-                    [48, 209, 88],
-                );
-            }
-            AppAction::CheckForUpdates { silent } => {
-                spawn_update_check(
-                    app.host_hwnd,
-                    WM_UPDATE_STATE,
-                    Arc::clone(&app.updater),
-                    app.cfg.update_feed_url.clone(),
-                    app.cfg.language,
-                    silent,
-                );
-            }
-            AppAction::DownloadAndInstallUpdate => {
-                let rel_opt = app.updater.lock().ok().and_then(|s| match &s.status {
-                    UpdateStatus::Available(r) => Some(r.clone()),
-                    _ => None,
-                });
-                if let Some(rel) = rel_opt {
-                    spawn_download_and_install(
-                        app.host_hwnd,
-                        WM_UPDATE_STATE,
-                        Arc::clone(&app.updater),
-                        rel,
-                        app.cfg.language,
-                    );
-                }
-            }
-            AppAction::QuitAndRestore => {
-                app.media_svc.send(AudioCommand::Shutdown);
-                restore_all_windows_ui();
-                unsafe { PostQuitMessage(0); }
-            }
-        }
-    }
-}
-
+mod actions;
+use actions::*;
 fn tick_frame(app: &mut AppState) -> bool {
     let now = Instant::now();
 
@@ -1577,7 +750,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         if app.settings.visible {
             app.settings.dirty = true;
         }
-        // Optional idle auto-lock into iPhone Lock Screen (NEVER triggers during fullscreen games or Keep-Awake!)
+        // Optional idle lock through Windows.
         if app.cfg.iphone_lock_screen
             && app.cfg.lock_idle_minutes > 0
             && !app.is_true_fullscreen
@@ -1586,7 +759,7 @@ fn tick_frame(app: &mut AppState) -> bool {
             && app.benchmark_until.is_none()
             && idle_time_secs() >= (app.cfg.lock_idle_minutes as u64) * 60
         {
-            app.lock_screen.lock(&app.gfx, &app.cfg);
+            lock_workstation();
         }
     }
 
@@ -1605,8 +778,8 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    let net_interval = if !app.net_loaded && app.net_retry_count < 4 {
-        Duration::from_secs(12)
+    let net_interval = if !app.net_loaded {
+        Duration::from_secs((12u64 << app.net_retry_count.min(3)).min(90))
     } else {
         Duration::from_secs(15 * 60)
     };
@@ -2037,11 +1210,35 @@ unsafe extern "system" fn host_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_WORK_DONE => {
+            let results = WORK_RESULTS.get().map(|r| std::mem::take(&mut *r.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        for result in results {
+                            let message = match result {
+                                WorkResult::Screenshot(Ok(path)) => Some(format!("{}: {}", tr(app.cfg.language, "Captura guardada", "Screenshot saved"), path)),
+                                WorkResult::Screenshot(Err(e)) => Some(e),
+                                WorkResult::Trash(true) => Some(tr(app.cfg.language, "Papelera vaciada", "Trash emptied").into()),
+                                WorkResult::Trash(false) => None,
+                                WorkResult::File(true) => None,
+                                WorkResult::File(false) => Some(tr(app.cfg.language, "No se pudo mover el archivo", "Could not move file").into()),
+                            };
+                            if let Some(message) = message { app.island.show_toast(message, app.cfg.accent_rgb()); }
+                        }
+                        app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
+                        app.dock.sync_layout(&app.cfg);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_NET_UPDATED => {
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
-                        app.net_loaded = true;
+                        app.net_loaded = wparam.0 == 1;
+                        if app.net_loaded { app.net_retry_count = 0; }
                         app.widgets.mark_dirty(WidgetKind::Weather);
                         app.widgets.mark_dirty(WidgetKind::Stocks);
                         app.island.mark_dirty();
@@ -2183,6 +1380,7 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
+            crate::shell::rebase_work_area();
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
@@ -2200,7 +1398,9 @@ unsafe extern "system" fn host_wnd_proc(
             });
             LRESULT(0)
         }
-        WM_QUERYENDSESSION | WM_ENDSESSION | WM_CLOSE => {
+        WM_QUERYENDSESSION => LRESULT(1),
+        WM_ENDSESSION if wparam.0 == 0 => LRESULT(0),
+        WM_ENDSESSION | WM_CLOSE => {
             restore_all_windows_ui();
             if msg == WM_CLOSE {
                 PostQuitMessage(0);
@@ -2218,6 +1418,23 @@ unsafe extern "system" fn host_wnd_proc(
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    if let Some(pid) = args.iter().position(|a| a == "--watchdog")
+        .and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<u32>().ok()) {
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, INFINITE};
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(handle, INFINITE);
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
+            }
+        }
+        let marker = config::app_data_dir().join("watchdog.pid");
+        if std::fs::read_to_string(&marker).ok().as_deref() == Some(&pid.to_string()) {
+            crate::shell::restore_after_crash();
+            let _ = std::fs::remove_file(marker);
+        }
+        return;
+    }
 
     if args.iter().any(|a| a == "--restore") {
         restore_all_windows_ui();
@@ -2294,6 +1511,18 @@ fn main() {
         }
         return;
     }
+
+    if !benchmark_mode {
+        use std::os::windows::process::CommandExt;
+        let pid = std::process::id().to_string();
+        let marker = config::app_data_dir().join("watchdog.pid");
+        if std::fs::write(&marker, &pid).is_ok() {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).args(["--watchdog", &pid])
+                    .creation_flags(0x0800_0000).spawn();
+            }
+        }
+    }
     // If `--quit` was passed when no instance is running, exit cleanly instead of launching a new instance!
     if args.iter().any(|a| a == "--quit") {
         return;
@@ -2301,6 +1530,7 @@ fn main() {
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        diagnostics::log(&format!("panic: {info}"));
         restore_all_windows_ui();
         prev_hook(info);
     }));
@@ -2445,10 +1675,7 @@ fn main() {
     }
 
     let net = Arc::new(Mutex::new(SharedNetState {
-        weather: net_data::WeatherData {
-            city: cfg.weather_city.clone(),
-            ..Default::default()
-        },
+        weather: net_data::WeatherData::default(),
         stocks: default_stocks(&cfg.stock_tickers),
     }));
     spawn_net_fetch(
@@ -2618,899 +1845,8 @@ fn main() {
 }
 
 /// Executes ALL 100+ local iPhone/macOS Siri 2.0 voice & text commands (including chained multi-step commands!).
-fn execute_siri_command(app: &mut AppState, raw_text: &str) {
-    let intents = parse_siri_chain(raw_text);
-    let live = app
-        .media_svc
-        .state
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let net = app.net.lock().map(|g| g.clone()).unwrap_or_default();
-
-    let mut replies: Vec<String> = Vec::new();
-    let mut any_speak = false;
-    let mut last_col = app.cfg.accent_rgb();
-
-    for intent in intents {
-        if let Some((reply, speak, col)) = execute_single_siri_intent(app, intent, &live, &net) {
-            if !reply.is_empty() {
-                replies.push(reply);
-            }
-            any_speak |= speak;
-            last_col = col;
-        } else {
-            return;
-        }
-    }
-
-    let combined = replies.join(" · ");
-    app.siri
-        .speak_and_show(raw_text, &combined, last_col, any_speak && !app.cfg.dnd_enabled);
-    app.island.mark_dirty();
-    if !app.pending_actions.is_empty() {
-        process_actions_inner(app);
-    }
-}
-
-fn execute_single_siri_intent(
-    app: &mut AppState,
-    intent: SiriIntent,
-    live: &crate::media_audio::LiveSystemState,
-    net: &SharedNetState,
-) -> Option<(String, bool, [u8; 3])> {
-    let lang = app.cfg.language;
-    let accent = app.cfg.accent_rgb();
-
-    let (reply, speak, col): (String, bool, [u8; 3]) = match intent {
-        // 🎵 Music & Songs
-        SiriIntent::PlaySong { query, force_youtube } => {
-            let platform = play_song_on_pc(&query, force_youtube);
-            let msg = match lang {
-                Language::Es => format!("Poniendo «{}» en {}", query, platform),
-                Language::En => format!("Playing «{}» on {}", query, platform),
-            };
-            (msg, true, [250, 88, 106])
-        }
-        SiriIntent::MediaPlayPause => {
-            app.media_svc.send(AudioCommand::MediaPlayPause);
-            let msg = if live.media.is_playing {
-                tr(lang, "Música en pausa", "Music paused")
-            } else {
-                tr(lang, "Reproduciendo música", "Playing music")
-            };
-            (msg.into(), false, [250, 88, 106])
-        }
-        SiriIntent::MediaNext => {
-            app.media_svc.send(AudioCommand::MediaNext);
-            (tr(lang, "Siguiente canción", "Next track").into(), false, [250, 88, 106])
-        }
-        SiriIntent::MediaPrev => {
-            app.media_svc.send(AudioCommand::MediaPrev);
-            (tr(lang, "Canción anterior", "Previous track").into(), false, [250, 88, 106])
-        }
-        SiriIntent::MediaWhatIsPlaying => {
-            let msg = if live.media.has_session && !live.media.title.is_empty() {
-                if live.media.artist.is_empty() {
-                    match lang {
-                        Language::Es => format!("Está sonando {}", live.media.title),
-                        Language::En => format!("Now playing {}", live.media.title),
-                    }
-                } else {
-                    match lang {
-                        Language::Es => format!("Está sonando {} de {}", live.media.title, live.media.artist),
-                        Language::En => format!("Now playing {} by {}", live.media.title, live.media.artist),
-                    }
-                }
-            } else {
-                tr(lang, "Ahora mismo no hay música reproduciéndose", "Nothing is playing right now").into()
-            };
-            (msg, true, [250, 88, 106])
-        }
-        SiriIntent::MediaSwitchPlayer => {
-            app.media_svc.send(AudioCommand::MediaNextSession);
-            (tr(lang, "Reproductor cambiado", "Switched media player").into(), false, accent)
-        }
-
-        // 🔊 Per-App WASAPI Volume & Mute ("baja el volumen de Spotify", "pon Discord al 30%", "silencia Chrome")
-        SiriIntent::AppVolumeDelta { app_query, delta } => {
-            let q = normalize_voice(&app_query);
-            if let Some(sess) = live.audio_sessions.iter().find(|s| {
-                let n = normalize_voice(&s.name);
-                let ex = normalize_voice(&s.exe_path);
-                n.contains(&q) || q.contains(&n) || ex.contains(&q)
-            }) {
-                let next = (sess.volume + delta).clamp(0.0, 1.0);
-                app.media_svc.send(AudioCommand::SetAppVolume(sess.pids.clone(), next));
-                let pct = (next * 100.0).round() as u32;
-                let msg = match lang {
-                    Language::Es => format!("Volumen de {} al {}%", sess.name, pct),
-                    Language::En => format!("{} volume set to {}%", sess.name, pct),
-                };
-                (msg, true, [56, 189, 248])
-            } else {
-                let msg = match lang {
-                    Language::Es => format!("No encontré «{}» abierto en el mezclador", app_query),
-                    Language::En => format!("Couldn't find «{}» in the audio mixer", app_query),
-                };
-                (msg, true, [255, 159, 10])
-            }
-        }
-        SiriIntent::AppVolumeSet { app_query, pct } => {
-            let q = normalize_voice(&app_query);
-            if let Some(sess) = live.audio_sessions.iter().find(|s| {
-                let n = normalize_voice(&s.name);
-                let ex = normalize_voice(&s.exe_path);
-                n.contains(&q) || q.contains(&n) || ex.contains(&q)
-            }) {
-                let v = pct.clamp(0.0, 1.0);
-                app.media_svc.send(AudioCommand::SetAppVolume(sess.pids.clone(), v));
-                let p = (v * 100.0).round() as u32;
-                let msg = match lang {
-                    Language::Es => format!("{} al {}%", sess.name, p),
-                    Language::En => format!("{} set to {}%", sess.name, p),
-                };
-                (msg, true, [56, 189, 248])
-            } else {
-                let msg = match lang {
-                    Language::Es => format!("No encontré «{}» en el mezclador de audio", app_query),
-                    Language::En => format!("Couldn't find «{}» in audio mixer", app_query),
-                };
-                (msg, true, [255, 159, 10])
-            }
-        }
-        SiriIntent::AppMute { app_query } => {
-            let q = normalize_voice(&app_query);
-            if let Some(sess) = live.audio_sessions.iter().find(|s| {
-                let n = normalize_voice(&s.name);
-                let ex = normalize_voice(&s.exe_path);
-                n.contains(&q) || q.contains(&n) || ex.contains(&q)
-            }) {
-                app.media_svc.send(AudioCommand::ToggleAppMute(sess.pids.clone()));
-                let msg = if sess.muted {
-                    match lang {
-                        Language::Es => format!("Sonido de {} activado", sess.name),
-                        Language::En => format!("Unmuted {}", sess.name),
-                    }
-                } else {
-                    match lang {
-                        Language::Es => format!("{} silenciado", sess.name),
-                        Language::En => format!("Muted {}", sess.name),
-                    }
-                };
-                (msg, true, [56, 189, 248])
-            } else {
-                let msg = match lang {
-                    Language::Es => format!("No encontré «{}» con audio activo", app_query),
-                    Language::En => format!("Couldn't find «{}» with active audio", app_query),
-                };
-                (msg, true, [255, 159, 10])
-            }
-        }
-
-        // Master Volume, Mic & Audio Output Switching
-        SiriIntent::MasterVolumeDelta(delta) => {
-            let next = (live.master_volume + delta).clamp(0.0, 1.0);
-            app.media_svc.send(AudioCommand::SetMasterVolume(next));
-            let pct = (next * 100.0).round() as u32;
-            (format!("{} {}%", tr(lang, "Volumen al", "Volume at"), pct), false, accent)
-        }
-        SiriIntent::MasterVolumeSet(v) => {
-            let nv = v.clamp(0.0, 1.0);
-            app.media_svc.send(AudioCommand::SetMasterVolume(nv));
-            let pct = (nv * 100.0).round() as u32;
-            (format!("{} {}%", tr(lang, "Volumen al", "Volume at"), pct), true, accent)
-        }
-        SiriIntent::MasterMute => {
-            app.media_svc.send(AudioCommand::ToggleMasterMute);
-            let msg = if live.master_muted {
-                tr(lang, "Sonido activado", "Audio unmuted")
-            } else {
-                tr(lang, "PC silenciado", "PC muted")
-            };
-            (msg.into(), false, accent)
-        }
-        SiriIntent::MicVolumeDelta(delta) => {
-            let next = (live.mic_volume + delta).clamp(0.0, 1.0);
-            app.media_svc.send(AudioCommand::SetMicVolume(next));
-            let pct = (next * 100.0).round() as u32;
-            (format!("{} {}%", tr(lang, "Micrófono al", "Mic at"), pct), true, [255, 159, 10])
-        }
-        SiriIntent::MicVolumeSet(v) => {
-            let nv = v.clamp(0.0, 1.0);
-            app.media_svc.send(AudioCommand::SetMicVolume(nv));
-            let pct = (nv * 100.0).round() as u32;
-            (format!("{} {}%", tr(lang, "Micrófono al", "Mic at"), pct), true, [255, 159, 10])
-        }
-        SiriIntent::MicMute => {
-            app.media_svc.send(AudioCommand::ToggleMicMute);
-            let msg = if live.mic_muted {
-                tr(lang, "Micrófono activado", "Microphone unmuted")
-            } else {
-                tr(lang, "Micrófono silenciado", "Microphone muted")
-            };
-            (msg.into(), true, [255, 159, 10])
-        }
-        SiriIntent::SwitchAudioOutput(hint) => {
-            let target = if hint == "head" {
-                live.output_devices.iter().find(|d| {
-                    let n = normalize_voice(&d.name);
-                    n.contains("auricular") || n.contains("head") || n.contains("casco") || n.contains("usb")
-                })
-            } else if hint == "speaker" {
-                live.output_devices.iter().find(|d| {
-                    let n = normalize_voice(&d.name);
-                    n.contains("altavoz") || n.contains("speaker") || n.contains("monitor") || n.contains("nvidia") || n.contains("hdmi")
-                })
-            } else {
-                live.output_devices.iter().find(|d| !d.is_default)
-            };
-            if let Some(dev) = target {
-                app.media_svc.send(AudioCommand::SetDefaultAudioDevice(dev.id.clone()));
-                let msg = match lang {
-                    Language::Es => format!("Audio cambiado a {}", dev.name),
-                    Language::En => format!("Audio switched to {}", dev.name),
-                };
-                (msg, true, [48, 209, 88])
-            } else {
-                (tr(lang, "No encontré otra salida de audio conectada", "No matching audio output found").into(), true, [255, 159, 10])
-            }
-        }
-
-        // 🚀 Open / Close ANY Installed App
-        SiriIntent::OpenApp(query) => {
-            if let Some((name, path, args)) = resolve_builtin_app_alias(&query) {
-                launch_path(path, args);
-                let msg = match lang {
-                    Language::Es => format!("Abriendo {}", name),
-                    Language::En => format!("Opening {}", name),
-                };
-                (msg, true, accent)
-            } else if let Some((name, path, args)) = app.spotlight.find_installed_app(&query) {
-                launch_path(&path, &args);
-                let msg = match lang {
-                    Language::Es => format!("Abriendo {}", name),
-                    Language::En => format!("Opening {}", name),
-                };
-                (msg, true, accent)
-            } else {
-                let msg = match lang {
-                    Language::Es => format!("No encontré la aplicación «{}»", query),
-                    Language::En => format!("Couldn't find app «{}»", query),
-                };
-                (msg, true, [255, 159, 10])
-            }
-        }
-        SiriIntent::CloseApp(query) => {
-            let q = normalize_voice(&query);
-            let wins = collect_open_windows(app.own_pid);
-            let mut closed_name = None;
-            for w in wins {
-                let t = normalize_voice(&w.title);
-                let p = normalize_voice(&w.exe_path);
-                if t.contains(&q) || p.contains(&q) {
-                    unsafe {
-                        let _ = PostMessageW(
-                            HWND(w.hwnd as *mut _),
-                            WM_CLOSE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                    if closed_name.is_none() {
-                        closed_name = Some(w.title);
-                    }
-                }
-            }
-            if let Some(name) = closed_name {
-                let short: String = name.chars().take(28).collect();
-                let msg = match lang {
-                    Language::Es => format!("Cerrando {}", short),
-                    Language::En => format!("Closing {}", short),
-                };
-                (msg, true, [255, 105, 97])
-            } else {
-                let msg = match lang {
-                    Language::Es => format!("No encontré «{}» abierto", query),
-                    Language::En => format!("«{}» doesn't seem to be open", query),
-                };
-                (msg, true, [255, 159, 10])
-            }
-        }
-        SiriIntent::SnapWindow(dir) => {
-            app.pending_actions.push(AppAction::SnapWindow(dir));
-            (tr(lang, "Ventana encajada", "Window snapped").into(), false, accent)
-        }
-        SiriIntent::MinimizeActiveWindow => {
-            unsafe {
-                let fg = windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow();
-                if !fg.0.is_null() {
-                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                        fg,
-                        windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE,
-                    );
-                }
-            }
-            (tr(lang, "Ventana minimizada", "Window minimized").into(), false, accent)
-        }
-        SiriIntent::ShowDesktop => {
-            launch_path("powershell.exe", "-NoProfile -WindowStyle Hidden -Command \"(New-Object -ComObject Shell.Application).MinimizeAll()\"");
-            (tr(lang, "Mostrando el escritorio", "Showing desktop").into(), false, accent)
-        }
-
-        // ⏱️ Timers, Clock & Date
-        SiriIntent::StartTimer(secs) => {
-            app.timer.start_seconds(secs);
-            app.widgets.mark_dirty(WidgetKind::Timer);
-            let msg = if secs >= 3600 {
-                let h = secs / 3600;
-                match lang {
-                    Language::Es => format!("Temporizador de {} h iniciado", h),
-                    Language::En => format!("Timer set for {} hour(s)", h),
-                }
-            } else if secs >= 60 {
-                let m = secs / 60;
-                match lang {
-                    Language::Es => format!("Temporizador de {} minutos iniciado", m),
-                    Language::En => format!("Timer set for {} minutes", m),
-                }
-            } else {
-                match lang {
-                    Language::Es => format!("Temporizador de {} segundos iniciado", secs),
-                    Language::En => format!("Timer set for {} seconds", secs),
-                }
-            };
-            (msg, true, [255, 159, 10])
-        }
-        SiriIntent::PauseTimer => {
-            app.timer.toggle_pause();
-            app.widgets.mark_dirty(WidgetKind::Timer);
-            let msg = if app.timer.running {
-                tr(lang, "Temporizador reanudado", "Timer resumed")
-            } else {
-                tr(lang, "Temporizador en pausa", "Timer paused")
-            };
-            (msg.into(), true, [255, 159, 10])
-        }
-        SiriIntent::CancelTimer => {
-            app.timer.reset();
-            app.widgets.mark_dirty(WidgetKind::Timer);
-            (tr(lang, "Temporizador cancelado", "Timer cancelled").into(), true, [255, 159, 10])
-        }
-        SiriIntent::QueryTimer => {
-            let msg = if app.timer.is_active() {
-                match lang {
-                    Language::Es => format!("Quedan {}", app.timer.formatted_mm_ss()),
-                    Language::En => format!("{} remaining", app.timer.formatted_mm_ss()),
-                }
-            } else {
-                tr(lang, "No hay ningún temporizador activo", "No active timer").into()
-            };
-            (msg, true, [255, 159, 10])
-        }
-        SiriIntent::StopwatchStart => {
-            app.timer.sw_start();
-            app.widgets.mark_dirty(WidgetKind::Timer);
-            app.island.mark_dirty();
-            (tr(lang, "Cronómetro iniciado", "Stopwatch started").into(), true, [56, 189, 248])
-        }
-        SiriIntent::StopwatchStop => {
-            app.timer.sw_stop();
-            app.widgets.mark_dirty(WidgetKind::Timer);
-            app.island.mark_dirty();
-            let msg = match lang {
-                Language::Es => format!("Cronómetro en pausa ({})", app.timer.formatted_stopwatch()),
-                Language::En => format!("Stopwatch paused ({})", app.timer.formatted_stopwatch()),
-            };
-            (msg, true, [56, 189, 248])
-        }
-        SiriIntent::StopwatchLap => {
-            app.timer.sw_record_lap();
-            app.widgets.mark_dirty(WidgetKind::Timer);
-            app.island.mark_dirty();
-            let msg = match lang {
-                Language::Es => format!("Vuelta {} registrada ({})", app.timer.sw_laps.len(), app.timer.formatted_stopwatch()),
-                Language::En => format!("Lap {} recorded ({})", app.timer.sw_laps.len(), app.timer.formatted_stopwatch()),
-            };
-            (msg, true, [56, 189, 248])
-        }
-        SiriIntent::StopwatchReset => {
-            app.timer.sw_reset();
-            app.widgets.mark_dirty(WidgetKind::Timer);
-            app.island.mark_dirty();
-            (tr(lang, "Cronómetro reiniciado", "Stopwatch reset").into(), true, [56, 189, 248])
-        }
-        SiriIntent::TellTime => {
-            let lt = unsafe { GetLocalTime() };
-            let msg = match lang {
-                Language::Es => format!("Son las {:02}:{:02}", lt.wHour, lt.wMinute),
-                Language::En => format!("It's {:02}:{:02}", lt.wHour, lt.wMinute),
-            };
-            (msg, true, accent)
-        }
-        SiriIntent::TellDate => {
-            let lt = unsafe { GetLocalTime() };
-            let d = format_iphone_date(lt.wDayOfWeek, lt.wDay, lt.wMonth, lang);
-            let msg = match lang {
-                Language::Es => format!("Hoy es {}", d),
-                Language::En => format!("Today is {}", d),
-            };
-            (msg, true, accent)
-        }
-
-        // 🌤️ Weather, Stocks, Notes & Reminders
-        SiriIntent::TellWeather => {
-            let w = &net.weather;
-            let msg = match lang {
-                Language::Es => format!(
-                    "En {} hay {:.0}°, {} (Máx {:.0}° · Mín {:.0}°)",
-                    w.city,
-                    app.cfg.display_temp(w.temp_c),
-                    w.condition,
-                    app.cfg.display_temp(w.high_c),
-                    app.cfg.display_temp(w.low_c)
-                ),
-                Language::En => format!(
-                    "In {} it's {:.0}°, {} (H:{:.0}° L:{:.0}°)",
-                    w.city,
-                    app.cfg.display_temp(w.temp_c),
-                    w.condition,
-                    app.cfg.display_temp(w.high_c),
-                    app.cfg.display_temp(w.low_c)
-                ),
-            };
-            (msg, true, [56, 189, 248])
-        }
-        SiriIntent::TellStocks => {
-            let summary: Vec<String> = net
-                .stocks
-                .iter()
-                .take(3)
-                .map(|s| format!("{} ${:.1} ({:+.1}%)", s.symbol, s.price, s.change_pct))
-                .collect();
-            let msg = if summary.is_empty() {
-                tr(lang, "Sin acciones configuradas", "No stock tickers configured").into()
-            } else {
-                summary.join(" · ")
-            };
-            (msg, true, [48, 209, 88])
-        }
-        SiriIntent::AddReminder(txt) => {
-            app.cfg.reminders.insert(0, ReminderItem { text: txt.clone(), done: false });
-            app.cfg.save();
-            app.widgets.mark_dirty(WidgetKind::Reminders);
-            app.widgets.mark_dirty(WidgetKind::Calendar);
-            let msg = match lang {
-                Language::Es => format!("Recordatorio añadido: {}", txt),
-                Language::En => format!("Added reminder: {}", txt),
-            };
-            (msg, true, [10, 132, 255])
-        }
-        SiriIntent::ListReminders => {
-            let pending: Vec<&str> = app
-                .cfg
-                .reminders
-                .iter()
-                .filter(|r| !r.done)
-                .take(3)
-                .map(|r| r.text.as_str())
-                .collect();
-            let msg = if pending.is_empty() {
-                tr(lang, "No tienes recordatorios pendientes", "You have no pending reminders").into()
-            } else {
-                match lang {
-                    Language::Es => format!("Pendientes: {}", pending.join(", ")),
-                    Language::En => format!("Pending: {}", pending.join(", ")),
-                }
-            };
-            (msg, true, [10, 132, 255])
-        }
-        SiriIntent::ClearDoneReminders => {
-            app.cfg.reminders.retain(|r| !r.done);
-            app.cfg.save();
-            app.widgets.mark_dirty(WidgetKind::Reminders);
-            (tr(lang, "Recordatorios completados limpiados", "Cleared completed reminders").into(), true, [48, 209, 88])
-        }
-        SiriIntent::AddNote(txt) => {
-            if !app.cfg.note_text.is_empty() && !app.cfg.note_text.ends_with('\n') {
-                app.cfg.note_text.push('\n');
-            }
-            app.cfg.note_text.push_str(&format!("• {}", txt));
-            app.cfg.save();
-            app.widgets.mark_dirty(WidgetKind::Notes);
-            let msg = match lang {
-                Language::Es => format!("Anotado: {}", txt),
-                Language::En => format!("Noted: {}", txt),
-            };
-            (msg, true, [246, 192, 34])
-        }
-
-        // 💻 Aether Shell & PC System Control
-        SiriIntent::LockPc => {
-            app.siri.cancel();
-            app.pending_actions.push(AppAction::LockPc);
-            process_actions_inner(app);
-            return None;
-        }
-        SiriIntent::ChangeWallpaper(hint) => {
-            let next_idx = if let Some(h) = hint {
-                WALLPAPER_PRESETS
-                    .iter()
-                    .position(|p| {
-                        normalize_voice(p.name_es).contains(&h) || normalize_voice(p.name_en).contains(&h)
-                    })
-                    .unwrap_or((app.cfg.active_wallpaper_preset + 1) % WALLPAPER_PRESETS.len())
-            } else {
-                (app.cfg.active_wallpaper_preset + 1) % 8
-            };
-            let name = match lang {
-                Language::Es => WALLPAPER_PRESETS[next_idx].name_es,
-                Language::En => WALLPAPER_PRESETS[next_idx].name_en,
-            };
-            app.pending_actions.push(AppAction::ApplyWallpaperPreset(next_idx));
-            let msg = match lang {
-                Language::Es => format!("Fondo 4K cambiado a {}", name),
-                Language::En => format!("4K wallpaper changed to {}", name),
-            };
-            (msg, true, WALLPAPER_PRESETS[next_idx].accent_rgb)
-        }
-        SiriIntent::ToggleWidgets(target) => {
-            let next = target.unwrap_or(!app.cfg.show_widgets);
-            if next != app.cfg.show_widgets {
-                app.pending_actions.push(AppAction::ToggleWidgets);
-            }
-            let msg = if next {
-                tr(lang, "Widgets visibles", "Widgets shown")
-            } else {
-                tr(lang, "Widgets ocultos", "Widgets hidden")
-            };
-            (msg.into(), true, accent)
-        }
-        SiriIntent::ToggleDock(target) => {
-            let next = target.unwrap_or(!app.cfg.show_dock);
-            if next != app.cfg.show_dock {
-                app.pending_actions.push(AppAction::ToggleDock);
-            }
-            let msg = if next {
-                tr(lang, "Dock visible", "Dock shown")
-            } else {
-                tr(lang, "Dock oculto", "Dock hidden")
-            };
-            (msg.into(), true, accent)
-        }
-        SiriIntent::ToggleTaskbar(hide_opt) => {
-            let next_hide = hide_opt.unwrap_or(!app.cfg.hide_taskbar);
-            if next_hide != app.cfg.hide_taskbar {
-                app.pending_actions.push(AppAction::ToggleTaskbar);
-            }
-            let msg = if next_hide {
-                tr(lang, "Barra de tareas oculta", "Windows taskbar hidden")
-            } else {
-                tr(lang, "Barra de tareas visible", "Windows taskbar shown")
-            };
-            (msg.into(), true, accent)
-        }
-        SiriIntent::ToggleZenMode(hide_opt) => {
-            let next_hide = hide_opt.unwrap_or(!app.cfg.hide_desktop_icons);
-            if next_hide != app.cfg.hide_desktop_icons {
-                app.pending_actions.push(AppAction::ToggleDesktopIcons);
-            }
-            let msg = if next_hide {
-                tr(lang, "Modo Zen activado", "Zen mode enabled")
-            } else {
-                tr(lang, "Iconos del escritorio visibles", "Desktop icons shown")
-            };
-            (msg.into(), true, accent)
-        }
-        SiriIntent::ToggleCaffeine(on_opt) => {
-            let next = on_opt.unwrap_or(!app.keep_awake);
-            if next != app.keep_awake {
-                app.pending_actions.push(AppAction::ToggleKeepAwake);
-            }
-            let msg = if next {
-                tr(lang, "Modo Café activado", "Caffeine mode on")
-            } else {
-                tr(lang, "Modo Café desactivado", "Caffeine mode off")
-            };
-            (msg.into(), true, [255, 159, 10])
-        }
-        SiriIntent::ToggleDoNotDisturb(on_opt) => {
-            let next = on_opt.unwrap_or(!app.cfg.dnd_enabled);
-            if next != app.cfg.dnd_enabled {
-                app.pending_actions.push(AppAction::ToggleDoNotDisturb);
-            }
-            let msg = if next {
-                tr(lang, "Modo No Molestar activado", "Do Not Disturb enabled")
-            } else {
-                tr(lang, "Modo No Molestar desactivado", "Do Not Disturb disabled")
-            };
-            (msg.into(), true, [138, 92, 255])
-        }
-        SiriIntent::ToggleNightShift(on_opt) => {
-            let next = on_opt.unwrap_or(!app.cfg.night_shift_enabled);
-            if next != app.cfg.night_shift_enabled {
-                app.pending_actions.push(AppAction::ToggleNightShift);
-            }
-            let msg = if next {
-                tr(lang, "Luz Nocturna activada", "Night Shift enabled")
-            } else {
-                tr(lang, "Luz Nocturna desactivada", "Night Shift disabled")
-            };
-            (msg.into(), true, [255, 168, 52])
-        }
-        SiriIntent::ToggleGameMode(on_opt) => {
-            let next = on_opt.unwrap_or(!app.cfg.block_win_key_in_games);
-            if next != app.cfg.block_win_key_in_games {
-                app.pending_actions.push(AppAction::ToggleGameModeWinLock);
-            }
-            let msg = if next {
-                tr(lang, "Modo Juego activado", "Game Mode enabled")
-            } else {
-                tr(lang, "Modo Juego desactivado", "Game Mode disabled")
-            };
-            (msg.into(), true, [48, 209, 88])
-        }
-        SiriIntent::OpenControlCenter => {
-            app.siri.cancel();
-            app.pending_actions.push(AppAction::ToggleControlCenter);
-            process_actions_inner(app);
-            return None;
-        }
-        SiriIntent::OpenMissionControl => {
-            app.siri.cancel();
-            app.pending_actions.push(AppAction::ToggleMissionControl);
-            process_actions_inner(app);
-            return None;
-        }
-        SiriIntent::BrightnessSet(pct) => {
-            let clamped = pct.clamp(5, 100);
-            app.control_center.set_brightness_pct(clamped);
-            app.osd_hud
-                .trigger(OsdKind::Brightness(clamped), &app.cfg, app.is_true_fullscreen);
-            let msg = match lang {
-                Language::Es => format!("Brillo al {}%", clamped),
-                Language::En => format!("Brightness set to {}%", clamped),
-            };
-            (msg, true, [255, 204, 0])
-        }
-        SiriIntent::BrightnessDelta(delta) => {
-            let cur = app.control_center.current_brightness_pct() as i32;
-            let next = (cur + delta as i32).clamp(5, 100) as u8;
-            app.control_center.set_brightness_pct(next);
-            app.osd_hud
-                .trigger(OsdKind::Brightness(next), &app.cfg, app.is_true_fullscreen);
-            let msg = match lang {
-                Language::Es => format!("Brillo al {}%", next),
-                Language::En => format!("Brightness at {}%", next),
-            };
-            (msg, true, [255, 204, 0])
-        }
-        SiriIntent::TakeScreenshot => {
-            app.siri.cancel();
-            app.pending_actions.push(AppAction::CaptureStudioScreenshot);
-            process_actions_inner(app);
-            return None;
-        }
-        SiriIntent::OpenSpotlight => {
-            app.siri.cancel();
-            app.pending_actions.push(AppAction::OpenSpotlight);
-            process_actions_inner(app);
-            return None;
-        }
-        SiriIntent::OpenLaunchpad => {
-            app.siri.cancel();
-            if !app.lock_screen.is_open() {
-                app.launchpad.open(&app.cfg);
-            }
-            return None;
-        }
-        SiriIntent::ToggleTempUnit(f_opt) => {
-            let want_f = f_opt.unwrap_or(!app.cfg.use_fahrenheit);
-            if want_f != app.cfg.use_fahrenheit {
-                app.pending_actions.push(AppAction::ToggleTempUnit);
-            }
-            let msg = if want_f {
-                tr(lang, "Temperatura en Fahrenheit", "Switched to Fahrenheit")
-            } else {
-                tr(lang, "Temperatura en Celsius", "Switched to Celsius")
-            };
-            (msg.into(), true, [56, 189, 248])
-        }
-        SiriIntent::TileSideBySide => {
-            let wins = collect_open_windows(app.own_pid);
-            if wins.len() >= 2 {
-                let h0 = wins[0].hwnd;
-                let h1 = wins[1].hwnd;
-                focus_window_hwnd(h1);
-                let _ = snap_window_hwnd(HWND(h1 as *mut _), app.own_pid, 1, None);
-                focus_window_hwnd(h0);
-                let _ = snap_window_hwnd(HWND(h0 as *mut _), app.own_pid, 0, None);
-                (tr(lang, "Ventanas divididas 50/50", "Tiled two windows side-by-side").into(), true, [48, 209, 88])
-            } else {
-                (tr(lang, "Necesitas al menos dos ventanas abiertas", "Open at least two windows to tile").into(), true, [255, 159, 10])
-            }
-        }
-        SiriIntent::ToggleHotCorners(on_opt) => {
-            let next = on_opt.unwrap_or(!app.cfg.hot_corners_enabled);
-            app.cfg.hot_corners_enabled = next;
-            app.cfg.save();
-            app.settings.dirty = true;
-            let msg = if next {
-                tr(lang, "Esquinas activas macOS activadas", "macOS Hot Corners enabled")
-            } else {
-                tr(lang, "Esquinas activas macOS desactivadas", "macOS Hot Corners disabled")
-            };
-            (msg.into(), true, [48, 209, 88])
-        }
-        SiriIntent::OpenSettings => {
-            app.pending_actions.push(AppAction::OpenSettings);
-            (tr(lang, "Abriendo Ajustes de Aether", "Opening Aether Settings").into(), false, accent)
-        }
-        SiriIntent::ToggleTrayPopover => {
-            app.pending_actions.push(AppAction::ToggleTrayPopover);
-            (tr(lang, "Mostrando procesos en segundo plano", "Showing background processes").into(), false, accent)
-        }
-        SiriIntent::SetPowerPlan(plan) => {
-            app.pending_actions.push(AppAction::SetPowerPlan(plan));
-            (
-                format!("{}: {}", tr(lang, "Plan de energía", "Power plan"), plan.label(lang)),
-                true,
-                plan.accent_rgb(),
-            )
-        }
-        SiriIntent::OpenColorPicker => {
-            app.siri.cancel();
-            app.pending_actions.push(AppAction::StartColorPicker);
-            process_actions_inner(app);
-            return None;
-        }
-        SiriIntent::OpenClipboard => {
-            app.siri.cancel();
-            app.pending_actions.push(AppAction::OpenSpotlightClipboard);
-            process_actions_inner(app);
-            return None;
-        }
-        SiriIntent::SystemStatus => {
-            let t = &live.telemetry;
-            let msg = format!(
-                "CPU {:.0}% · RAM {}% · ↓ {} · Aether {:.0} MB",
-                t.sys_cpu_pct,
-                t.sys_ram_pct,
-                format_net_speed(t.net_down_kbps),
-                t.own_ram_mb
-            );
-            (msg, true, [48, 209, 88])
-        }
-        SiriIntent::BatteryStatus => {
-            let t = &live.telemetry;
-            let msg = if t.has_battery {
-                match lang {
-                    Language::Es => format!(
-                        "Batería al {}%{}",
-                        t.battery_pct,
-                        if t.is_charging { " (cargando)" } else { "" }
-                    ),
-                    Language::En => format!(
-                        "Battery at {}%{}",
-                        t.battery_pct,
-                        if t.is_charging { " (charging)" } else { "" }
-                    ),
-                }
-            } else {
-                tr(lang, "Tu PC está conectado a corriente sin batería", "PC is running on AC power").into()
-            };
-            (msg, true, [48, 209, 88])
-        }
-        SiriIntent::EmptyRecycleBin => {
-            app.pending_actions.push(AppAction::EmptyTrash);
-            (tr(lang, "Vaciando la papelera", "Emptying recycle bin").into(), true, [255, 105, 97])
-        }
-        SiriIntent::SleepPc => {
-            launch_path("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0");
-            (tr(lang, "Suspendiendo el PC...", "Putting PC to sleep...").into(), true, accent)
-        }
-
-        // 🧮 Math, Web Search & Classic iPhone Siri Fun
-        SiriIntent::MathCalc(val, expr) => {
-            let res_str = if (val - val.round()).abs() < 1e-6 {
-                format!("{:.0}", val.round())
-            } else {
-                format!("{:.2}", val)
-            };
-            copy_text_to_clipboard(&res_str);
-            (format!("{} = {}", expr, res_str), true, accent)
-        }
-        SiriIntent::WebSearch { query, engine } => {
-            let enc = url_encode_simple(&query);
-            let (url, eng_name) = match engine {
-                SearchEngine::Google => (format!("https://www.google.com/search?q={}", enc), "Google"),
-                SearchEngine::YouTube => (format!("https://www.youtube.com/results?search_query={}", enc), "YouTube"),
-                SearchEngine::Wikipedia => (
-                    format!(
-                        "https://{}.wikipedia.org/wiki/Special:Search?search={}",
-                        if lang == Language::Es { "es" } else { "en" },
-                        enc
-                    ),
-                    "Wikipedia",
-                ),
-                SearchEngine::Spotify => (format!("spotify:search:{}", enc), "Spotify"),
-            };
-            launch_path(&url, "");
-            let msg = match lang {
-                Language::Es => format!("Buscando «{}» en {}", query, eng_name),
-                Language::En => format!("Searching «{}» on {}", query, eng_name),
-            };
-            (msg, true, accent)
-        }
-        SiriIntent::FlipCoin => {
-            let ticks = unsafe { GetTickCount64() };
-            let heads = (ticks / 7) % 2 == 0;
-            let msg = if heads {
-                tr(lang, "Ha salido Cara", "It's Heads")
-            } else {
-                tr(lang, "Ha salido Cruz", "It's Tails")
-            };
-            (msg.into(), true, [246, 192, 34])
-        }
-        SiriIntent::RollDice => {
-            let ticks = unsafe { GetTickCount64() };
-            let n = ((ticks.wrapping_mul(2654435761) >> 16) % 6) + 1;
-            let msg = match lang {
-                Language::Es => format!("Has sacado un {}", n),
-                Language::En => format!("You rolled a {}", n),
-            };
-            (msg, true, [176, 108, 255])
-        }
-        SiriIntent::RandomNumber(lo, hi) => {
-            let ticks = unsafe { GetTickCount64() };
-            let span = (hi - lo + 1).max(1) as u64;
-            let n = lo + ((ticks.wrapping_mul(1103515245) >> 12) % span) as i32;
-            let msg = match lang {
-                Language::Es => format!("Tu número es el {}", n),
-                Language::En => format!("Your number is {}", n),
-            };
-            (msg, true, [176, 108, 255])
-        }
-        SiriIntent::TellJoke => (app.siri.next_joke(lang).to_string(), true, [255, 168, 52]),
-        SiriIntent::Greeting => (
-            tr(lang, "¡Hola! ¿En qué te ayudo hoy?", "Hey! How can I help you?").into(),
-            true,
-            accent,
-        ),
-        SiriIntent::Thanks => (
-            tr(lang, "¡Para eso estoy!", "You're welcome!").into(),
-            true,
-            [48, 209, 88],
-        ),
-        SiriIntent::HelpCapabilities => (
-            tr(
-                lang,
-                "Puedo abrir apps, controlar volumen por app, cambiar canciones, poner timers, clima y bloquear tu PC.",
-                "I can open apps, adjust per-app volume, change songs, set timers, check weather and lock your PC.",
-            )
-            .into(),
-            true,
-            accent,
-        ),
-        SiriIntent::Cancel => {
-            app.siri.cancel();
-            app.island.mark_dirty();
-            return None;
-        }
-        SiriIntent::Unknown(orig) => {
-            let msg = match lang {
-                Language::Es => format!("No entendí «{}». Prueba «abre Spotify» o «baja el volumen de...»", orig),
-                Language::En => format!("Didn't catch «{}». Try «open Spotify» or «volume down»", orig),
-            };
-            (msg, true, [255, 159, 10])
-        }
-    };
-
-    Some((reply, speak, col))
-}
-
-/// Custom Apple macOS Sequoia Liquid Glass right-click menu for the Windows Desktop!
-/// (Hold Shift + Right-Click anytime if you want the native Windows 11 desktop menu.)
+mod siri_commands;
+use siri_commands::*;
 fn show_desktop_glass_context_menu(app: &mut AppState, pt: POINT) {
     let lang = app.cfg.language;
     let items = vec![
@@ -3553,9 +1889,7 @@ fn show_desktop_glass_context_menu(app: &mut AppState, pt: POINT) {
     let Some(cmd) = show_glass_context_menu(&mut app.gfx, pt, app.cfg.accent_rgb(), &items) else {
         return;
     };
-    let desktop_dir = std::env::var_os("USERPROFILE")
-        .map(std::path::PathBuf::from)
-        .map(|p| p.join("Desktop"));
+    let desktop_dir = crate::shell::known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop);
 
     match cmd {
         1 => {

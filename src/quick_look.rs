@@ -243,7 +243,7 @@ impl QuickLookWindow {
             self.size_label = format_file_size(bytes);
             self.kind = classify_quick_look_ext(&self.ext);
             if self.kind == QuickLookKind::Text {
-                if let Ok(raw) = std::fs::read(p) {
+                if let Ok(raw) = (|| -> std::io::Result<Vec<u8>> { use std::io::Read; let mut buf = Vec::new(); std::fs::File::open(p)?.take(32768).read_to_end(&mut buf)?; Ok(buf) })() {
                     let slice = &raw[..raw.len().min(32768)];
                     let s = String::from_utf8_lossy(slice).to_string();
                     self.text_lines = s.lines().take(240).map(|l| l.replace('\t', "    ")).collect();

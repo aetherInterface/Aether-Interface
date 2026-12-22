@@ -676,7 +676,9 @@ impl LockScreenWindow {
         // Inline iOS 26 Lock Screen Liquid Glass Widgets Row (Weather + Live Timer / Interactive Reminder!)
         let pills_y = clock_bottom + 14.0;
         let w_data = &net.weather;
-        let weather_lbl = match lang {
+        let weather_lbl = if w_data.city.is_empty() {
+            match lang { Language::Es => "Clima no disponible", Language::En => "Weather unavailable" }.to_string()
+        } else { match lang {
             Language::Es => format!(
                 "{:.0}°  ·  {}  ·  Máx {:.0}° Mín {:.0}°",
                 cfg.display_temp(w_data.temp_c),
@@ -691,7 +693,7 @@ impl LockScreenWindow {
                 cfg.display_temp(w_data.high_c),
                 cfg.display_temp(w_data.low_c)
             ),
-        };
+        } };
         let has_timer = timer.is_active();
         let has_sw = !has_timer && timer.sw_is_active();
         let next_rem = cfg

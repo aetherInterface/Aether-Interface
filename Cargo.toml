@@ -1,6 +1,6 @@
 [package]
 name = "aether-interface"
-version = "3.0.0"
+version = "3.0.2"
 edition = "2021"
 description = "Ultra-lightweight native 240Hz Windows 10/11 iOS 27 / macOS 27 Liquid Glass Studio shell with NVML GPU Telemetry, Studio Screenshot Engine, Control Center 4.0, Mission Control 3.0, Fluid Dock 5.0, Dynamic Island 7.0, Siri 4.5, Spotlight 6.0 & 13 Widgets"
 
@@ -47,6 +47,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
+    "Win32_System_Time",
     "Win32_System_Threading",
     "Win32_System_WinRT",
     "Win32_UI_Controls",

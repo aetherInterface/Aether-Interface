@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
     GetDC, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow, ReleaseDC,
     SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
     HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA,
@@ -52,7 +52,7 @@ use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHFileOperationW, SHGetKnownFolderItem, SHQueryRecycleBinW,
     SHQueryUserNotificationState, ShellExecuteW, ShellLink, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
     FOF_SILENT, FO_DELETE, KF_FLAG_DEFAULT, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
     SHFILEOPSTRUCTW, SHQUERYRBINFO, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -69,13 +69,39 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AppConfig, RecoveryState};
+
+/// Resolves Windows known folders, including redirected OneDrive locations.
+pub fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, HANDLE::default()).ok()?;
+        let path = p.to_string().ok().map(std::path::PathBuf::from);
+        CoTaskMemFree(Some(p.0 as *const _));
+        path
+    }
+}
 use crate::gfx::wide;
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static DESKTOP_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
-static DEFVIEW_ADDED_LAYERED: AtomicBool = AtomicBool::new(false);
 static TOPLEVEL_WW_CACHE: Mutex<Option<(Instant, Option<isize>)>> = Mutex::new(None);
 static ORIGINAL_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
+static WORK_AREA_MARGINS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+/// Rebase the saved work area on the new primary display after a resolution change.
+pub fn rebase_work_area() {
+    let margins = *WORK_AREA_MARGINS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some([l, t, r, b]) = margins {
+        let mon = get_primary_monitor_rect();
+        let area = RECT { left: mon.left + l, top: mon.top + t, right: mon.right - r, bottom: mon.bottom - b };
+        if area.right > area.left && area.bottom > area.top {
+            *ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner()) = Some(area);
+            save_recovery_snapshot(TASKBAR_HIDDEN.load(Ordering::SeqCst), DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst), area);
+        }
+    }
+}
 /// Caches resolved Windows Taskbar `.lnk` shortcuts by folder signature `(count, max_mtime)` so
 /// 900ms Dock refreshes do ZERO COM `ShellLink` disk I/O on the main UI thread!
 static TASKBAR_PIN_CACHE: Mutex<Option<((usize, u64), Vec<(String, String, String)>)>> =
@@ -483,6 +509,14 @@ pub fn hide_windows_taskbar(reclaim_work_area: bool) {
         }
     }
     let orig = orig_guard.unwrap_or_else(get_primary_work_area);
+    {
+        let mut margins = WORK_AREA_MARGINS.lock().unwrap_or_else(|e| e.into_inner());
+        if margins.is_none() {
+            let mon = get_primary_monitor_rect();
+            *margins = Some([(orig.left - mon.left).max(0), (orig.top - mon.top).max(0),
+                (mon.right - orig.right).max(0), (mon.bottom - orig.bottom).max(0)]);
+        }
+    }
     drop(orig_guard);
 
     save_recovery_snapshot(true, DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst), orig);
@@ -537,6 +571,8 @@ pub fn restore_windows_taskbar() {
         }
     }
     TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+    *ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *WORK_AREA_MARGINS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if !DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst) {
         RecoveryState::clear();
     } else if let Some(o) = orig {
@@ -626,44 +662,122 @@ fn find_desktop_defview_and_listview() -> Option<(HWND, HWND)> {
     None
 }
 
-/// Hides or restores native Windows desktop icons using `SHELLDLL_DefView`'s native `LWA_ALPHA` opacity
-/// (`0` = fully transparent, `255` = opaque) — the EXACT mechanism Wallpaper Engine itself uses for
-/// "Desktop Icon Opacity: 0%"!
-/// `SysListView32` stays 100% untouched (`WS_VISIBLE`, full rect, no `SW_HIDE`, no `SetWindowRgn`),
-/// guaranteeing Wallpaper Engine & Lively animated wallpapers render at full FPS on Windows 10 & Windows 11 24H2–26H2!
+/// Detects whether a live animated wallpaper engine (Wallpaper Engine, Lively, Sucrose) currently owns
+/// a `WorkerW` canvas (either top-level on Win10/Win11 23H2 or as a child of `Progman` on Win11 24H2–26H2).
+pub fn has_active_live_wallpaper() -> bool {
+    if find_toplevel_wallpaper_workerw_cached().is_some() {
+        return true;
+    }
+    unsafe {
+        let prog_cls = wide("Progman");
+        let Ok(progman) = FindWindowW(PCWSTR(prog_cls.as_ptr()), PCWSTR::null()) else {
+            return false;
+        };
+        if progman.0.is_null() {
+            return false;
+        }
+        unsafe extern "system" fn check_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            let found = &mut *(lparam.0 as *mut bool);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut cls_buf = [0u16; 48];
+            let n = GetClassNameW(hwnd, &mut cls_buf) as usize;
+            let cls = String::from_utf16_lossy(&cls_buf[..n]);
+            if cls == "WorkerW" || cls == "WPWorkerW" || cls.starts_with("WPEDesktop") {
+                *found = true;
+                return BOOL(0);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid != 0 && is_live_wallpaper_window(hwnd, pid) {
+                *found = true;
+                return BOOL(0);
+            }
+            BOOL(1)
+        }
+        let mut found = false;
+        let _ = EnumChildWindows(
+            progman,
+            Some(check_child),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+        found
+    }
+}
+
+/// Restores `SHELLDLL_DefView` to fully opaque non-layered state so Windows 11 Build 24H2–26H2
+/// static wallpapers NEVER turn solid white!
+unsafe fn strip_defview_layered(defview: HWND) {
+    let cur_ex = GetWindowLongPtrW(defview, GWL_EXSTYLE);
+    if (cur_ex as u32 & WS_EX_LAYERED.0) != 0 {
+        let _ = SetLayeredWindowAttributes(defview, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetWindowLongPtrW(defview, GWL_EXSTYLE, cur_ex & !(WS_EX_LAYERED.0 as isize));
+    }
+    let _ = RedrawWindow(
+        defview,
+        None,
+        None,
+        RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+    );
+    let prog_cls = wide("Progman");
+    if let Ok(progman) = FindWindowW(PCWSTR(prog_cls.as_ptr()), PCWSTR::null()) {
+        if !progman.0.is_null() {
+            let _ = RedrawWindow(
+                progman,
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
+
+/// Hides or restores native Windows desktop icons cleanly for BOTH:
+/// 1) Static Windows wallpapers (4K presets, custom photos, Spotlight): keeps `SHELLDLL_DefView`
+///    non-layered & opaque (preventing Windows 11 24H2–26H2 white-desktop bug!) and hides ONLY `SysListView32`
+///    (matching Explorer's own native `View -> Show desktop icons = OFF` state!).
+/// 2) Live animated wallpapers (Wallpaper Engine / Lively / Sucrose): keeps `SysListView32` `SW_SHOW`
+///    untouched and applies `LWA_ALPHA = 0` on `SHELLDLL_DefView` so the `WorkerW` canvas behind it animates at full FPS!
 fn apply_desktop_icon_opacity(defview: HWND, lv: HWND, visible: bool) {
     unsafe {
-        // Always heal any legacy SW_HIDE or SetWindowRgn from earlier Aether versions first!
+        // Always clear any legacy SetWindowRgn clipping on SysListView32
         let _ = SetWindowRgn(lv, HRGN::default(), true);
-        if !IsWindowVisible(lv).as_bool() {
-            let _ = ShowWindow(lv, SW_SHOW);
-        }
         if !IsWindowVisible(defview).as_bool() {
             let _ = ShowWindow(defview, SW_SHOW);
         }
 
-        let cur_ex = GetWindowLongPtrW(defview, GWL_EXSTYLE);
-        let has_layered = (cur_ex as u32 & WS_EX_LAYERED.0) != 0;
-
         if visible {
-            if has_layered {
-                let _ = SetLayeredWindowAttributes(defview, COLORREF(0), 255, LWA_ALPHA);
-                if DEFVIEW_ADDED_LAYERED.swap(false, Ordering::SeqCst) {
-                    let _ = SetWindowLongPtrW(defview, GWL_EXSTYLE, cur_ex & !(WS_EX_LAYERED.0 as isize));
-                }
+            strip_defview_layered(defview);
+            if !IsWindowVisible(lv).as_bool() {
+                let _ = ShowWindow(lv, SW_SHOW);
             }
             let _ = RedrawWindow(
-                defview,
+                lv,
                 None,
                 None,
-                RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN,
+                RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW,
             );
-        } else {
-            if !has_layered {
+            return;
+        }
+
+        if has_active_live_wallpaper() {
+            // Animated wallpaper active behind SHELLDLL_DefView -> LWA_ALPHA=0 on DefView, keep ListView shown!
+            if !IsWindowVisible(lv).as_bool() {
+                let _ = ShowWindow(lv, SW_SHOW);
+            }
+            let cur_ex = GetWindowLongPtrW(defview, GWL_EXSTYLE);
+            if (cur_ex as u32 & WS_EX_LAYERED.0) == 0 {
                 let _ = SetWindowLongPtrW(defview, GWL_EXSTYLE, cur_ex | (WS_EX_LAYERED.0 as isize));
-                DEFVIEW_ADDED_LAYERED.store(true, Ordering::SeqCst);
             }
             let _ = SetLayeredWindowAttributes(defview, COLORREF(0), 0, LWA_ALPHA);
+        } else {
+            // Standard static Windows wallpaper -> strip WS_EX_LAYERED from DefView so wallpaper stays 100% visible,
+            // and hide ONLY SysListView32 (identical to Explorer's own "Show desktop icons = Off")!
+            strip_defview_layered(defview);
+            if IsWindowVisible(lv).as_bool() {
+                let _ = ShowWindow(lv, SW_HIDE);
+            }
         }
     }
 }
@@ -684,8 +798,9 @@ pub fn set_desktop_icons_visible(visible: bool) {
     }
 }
 
-/// Lightweight 900ms guard: re-applies `SHELLDLL_DefView` `LWA_ALPHA = 0` ONLY if Explorer reset it
-/// (e.g. after display change or Explorer restart), while keeping `SysListView32` 100% visible & unclipped!
+/// Lightweight 900ms adaptive guard: keeps native icons hidden while dynamically adapting
+/// between static Windows wallpapers (non-layered DefView + hidden ListView) and live
+/// Wallpaper Engine/Lively canvases (DefView `LWA_ALPHA = 0` + visible ListView)!
 pub fn enforce_desktop_icons_hidden_if_enabled(hide_native: bool) {
     if !hide_native {
         return;
@@ -693,12 +808,24 @@ pub fn enforce_desktop_icons_hidden_if_enabled(hide_native: bool) {
     if let Some((defview, lv)) = find_desktop_defview_and_listview() {
         unsafe {
             let lv_vis = IsWindowVisible(lv).as_bool();
-            let mut ck = COLORREF(0);
-            let mut alpha = 255u8;
-            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-            let got = GetLayeredWindowAttributes(defview, Some(&mut ck), Some(&mut alpha), Some(&mut flags)).is_ok();
-            let already_transparent = got && (flags.0 & LWA_ALPHA.0) != 0 && alpha == 0;
-            if !lv_vis || !already_transparent {
+            let cur_ex = GetWindowLongPtrW(defview, GWL_EXSTYLE) as u32;
+            let has_layered = (cur_ex & WS_EX_LAYERED.0) != 0;
+            if has_active_live_wallpaper() {
+                let mut ck = COLORREF(0);
+                let mut alpha = 255u8;
+                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+                let got = GetLayeredWindowAttributes(
+                    defview,
+                    Some(&mut ck),
+                    Some(&mut alpha),
+                    Some(&mut flags),
+                )
+                .is_ok();
+                let already_transparent = got && (flags.0 & LWA_ALPHA.0) != 0 && alpha == 0;
+                if !lv_vis || !already_transparent {
+                    apply_desktop_icon_opacity(defview, lv, false);
+                }
+            } else if lv_vis || has_layered {
                 apply_desktop_icon_opacity(defview, lv, false);
             }
         }
@@ -754,6 +881,17 @@ pub fn restore_all_windows_ui() {
     restore_windows_taskbar();
     set_desktop_icons_visible(true);
     crate::macos_cursor::restore_windows_cursors();
+    crate::gamma_filter::restore_neutral_gamma();
+    RecoveryState::clear();
+}
+
+pub fn restore_after_crash() {
+    if let Some(state) = RecoveryState::load() {
+        if state.taskbar_was_hidden { restore_windows_taskbar(); }
+        if state.desktop_icons_were_hidden { set_desktop_icons_visible(true); }
+    }
+    crate::macos_cursor::restore_windows_cursors();
+    crate::gamma_filter::restore_neutral_gamma();
     RecoveryState::clear();
 }
 
@@ -1658,8 +1796,8 @@ pub fn index_installed_apps() -> Vec<IndexedApp> {
             &mut out,
         );
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        scan_lnk_dir(&Path::new(&profile).join("Desktop"), 2, &mut seen, &mut out);
+    if let Some(desktop) = known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop) {
+        scan_lnk_dir(&desktop, 2, &mut seen, &mut out);
     }
 
     // 2. Scan Windows `FOLDERID_AppsFolder` (`shell:AppsFolder`) to capture ALL UWP / MSIX / Store / Driver apps!
@@ -1732,13 +1870,13 @@ pub fn open_recycle_bin() {
     launch_path("shell:RecycleBinFolder", "");
 }
 
-pub fn empty_recycle_bin(hwnd: HWND) {
+pub fn empty_recycle_bin(hwnd: HWND) -> bool {
     unsafe {
-        let _ = SHEmptyRecycleBinW(
+        SHEmptyRecycleBinW(
             hwnd,
             PCWSTR::null(),
-            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-        );
+            SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        ).is_ok()
     }
 }
 
@@ -1778,16 +1916,20 @@ pub fn resolve_url_shortcut(url_path: &Path) -> (String, String, i32) {
 
 /// Safely moves a file or shortcut to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
 pub fn delete_path_to_recycle_bin(path: &str) -> bool {
+    crate::queue_recycle_file(path.to_string())
+}
+
+pub fn delete_path_to_recycle_bin_sync(path: &str) -> bool {
     let mut dbl_null: Vec<u16> = path.encode_utf16().collect();
     dbl_null.push(0);
     dbl_null.push(0);
     let mut op = SHFILEOPSTRUCTW {
         wFunc: FO_DELETE,
         pFrom: PCWSTR(dbl_null.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
+        fFlags: (FOF_ALLOWUNDO | windows::Win32::UI::Shell::FOF_WANTNUKEWARNING | FOF_NOCONFIRMATION | FOF_SILENT).0 as u16,
         ..Default::default()
     };
-    unsafe { SHFileOperationW(&mut op) == 0 }
+    unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
 }
 
 /// Frees a stale small mouse-clip box (`ClipCursor`) if a fullscreen game left the cursor trapped after pause/alt-tab.
@@ -1827,7 +1969,9 @@ pub fn idle_time_secs() -> u64 {
 
 pub fn lock_workstation() {
     unsafe {
-        let _ = LockWorkStation();
+        if let Err(e) = LockWorkStation() {
+            crate::diagnostics::log(&format!("Windows lock failed: {e}"));
+        }
     }
 }
 
@@ -1869,9 +2013,33 @@ pub fn clipboard_sequence_number() -> u32 {
 }
 
 pub fn read_clipboard_text() -> Option<String> {
+    read_clipboard_text_for_history(false)
+}
+
+pub fn read_clipboard_text_for_history(history: bool) -> Option<String> {
     unsafe {
         if OpenClipboard(HWND::default()).is_err() {
             return None;
+        }
+        if history {
+            use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+            let excluded = RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"));
+            let included = RegisterClipboardFormatW(windows::core::w!("CanIncludeInClipboardHistory"));
+            let mut skip = excluded != 0 && IsClipboardFormatAvailable(excluded).is_ok();
+            if included != 0 && IsClipboardFormatAvailable(included).is_ok() {
+                if let Ok(h) = GetClipboardData(included) {
+                    let mem = windows::Win32::Foundation::HGLOBAL(h.0);
+                    let ptr = GlobalLock(mem) as *const u32;
+                    if !ptr.is_null() {
+                        skip |= *ptr == 0;
+                        let _ = GlobalUnlock(mem);
+                    }
+                }
+            }
+            if skip {
+                let _ = CloseClipboard();
+                return None;
+            }
         }
         let mut result = None;
         // CF_UNICODETEXT = 13
@@ -1880,13 +2048,14 @@ pub fn read_clipboard_text() -> Option<String> {
                 let hglob = windows::Win32::Foundation::HGLOBAL(handle.0);
                 let ptr = GlobalLock(hglob) as *const u16;
                 if !ptr.is_null() {
+                    let capacity = windows::Win32::System::Memory::GlobalSize(hglob) / 2;
                     let mut len = 0usize;
-                    while len < 512 && *ptr.add(len) != 0 {
+                    while len < capacity && *ptr.add(len) != 0 {
                         len += 1;
                     }
                     if len > 0 {
                         let slice = std::slice::from_raw_parts(ptr, len);
-                        let text = String::from_utf16_lossy(slice).trim().to_string();
+                        let text = String::from_utf16_lossy(slice);
                         if !text.is_empty() {
                             result = Some(text);
                         }
@@ -2505,9 +2674,7 @@ pub fn capture_primary_screen_png_and_clipboard() -> Result<String, String> {
     // 2. Encode lossless PNG via native Windows WIC to Desktop\Aether_Capture_YYYYMMDD_HHMMSS.png
     let lt = unsafe { GetLocalTime() };
     let fname = format_studio_capture_filename(&lt);
-    let target_dir = std::env::var("USERPROFILE")
-        .map(|u| std::path::PathBuf::from(u).join("Desktop"))
-        .ok()
+    let target_dir = known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop)
         .filter(|p| p.is_dir())
         .unwrap_or_else(crate::config::app_data_dir);
     let out_path = target_dir.join(fname);

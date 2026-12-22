@@ -1,68 +1,116 @@
-name: Release Windows MSI Installer
+name: Release Windows MSI
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-msi:
+  windows:
     runs-on: windows-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-gnu
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust (GNU toolchain)
-        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: mingw-w64-x86_64-gcc
+          path-type: inherit
+      - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
-
-      - name: Run unit tests
-        run: cargo test --release
-
-      - name: Build release binary & offline Siri worker
+          components: clippy
+      - name: Install GNU host toolchain
+        run: rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal --component clippy
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --locked --all-targets
+      - name: Tests
+        run: cargo test --locked
+      - name: Build application and speech worker
         shell: pwsh
         run: |
-          cargo build --release
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --release
+          if ($LASTEXITCODE) { throw 'Cargo build failed' }
           $csc = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-          $speechDll = (Get-ChildItem 'C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System.Speech' -Recurse -Filter 'System.Speech.dll' | Select-Object -First 1).FullName
-          & $csc /nologo /optimize+ /platform:x64 /target:exe "/reference:$speechDll" /out:target\release\aether-siri.exe siri_engine\AetherSiri.cs
-
-      - name: Extract version from Cargo.toml
+          $speech = (Get-ChildItem 'C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System.Speech' -Recurse -Filter System.Speech.dll | Select-Object -First 1).FullName
+          & $csc /nologo /optimize+ /platform:x64 /target:exe "/reference:$speech" /out:target\release\aether-siri.exe siri_engine\AetherSiri.cs
+          if ($LASTEXITCODE) { throw 'Speech worker build failed' }
+      - name: Read version
         id: meta
         shell: pwsh
         run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
-
-      - name: Build .MSI installer with WiX
-        id: wixbuild
+          $ver = (Select-String Cargo.toml '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$ver") { throw 'Tag and Cargo version differ' }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+      - name: Build MSI
         shell: pwsh
         run: |
-          $wix = "$env:WIX\bin"
+          $ErrorActionPreference = 'Stop'
+          $wix = Join-Path ${env:ProgramFiles(x86)} 'WiX Toolset v3.14\bin'
+          if (!(Test-Path "$wix\candle.exe") -and $env:WIX) {
+            $wix = Join-Path $env:WIX 'bin'
+          }
+          if (!(Test-Path "$wix\candle.exe")) {
+            choco install wixtoolset --version=3.14.1 -y --no-progress
+            if ($LASTEXITCODE) { throw 'WiX installation failed' }
+            $wix = Join-Path ${env:ProgramFiles(x86)} 'WiX Toolset v3.14\bin'
+          }
+          if (!(Test-Path "$wix\candle.exe")) { throw 'WiX 3.14 is required' }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $ver = "${{ steps.meta.outputs.version }}"
-          & "$wix\candle.exe" -nologo -arch x64 "-dProductVersion=$ver" -out "dist\AetherInterface.wixobj" "installer\AetherInterface.wxs"
-          & "$wix\light.exe" -nologo -ext WixUIExtension -spdb -sice:ICE61 -sice:ICE91 -out "dist\AetherInterface-$ver-x64.msi" "dist\AetherInterface.wixobj"
-          $hash = (Get-FileHash "dist\AetherInterface-$ver-x64.msi" -Algorithm SHA256).Hash.ToLower()
-          Set-Content "dist\AetherInterface-$ver-x64.msi.sha256" "$hash  AetherInterface-$ver-x64.msi"
-          $manifest = [ordered]@{
-              version      = $ver
-              msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
-              sha256       = $hash
-              published_at = (Get-Date).ToString('yyyy-MM-dd')
-              notes        = "Aether Interface Pro v$ver"
+          & "$wix\candle.exe" -nologo -arch x64 "-dProductVersion=$ver" -out dist\AetherInterface.wixobj installer\AetherInterface.wxs
+          if ($LASTEXITCODE) { throw 'candle failed' }
+          & "$wix\light.exe" -nologo -ext WixUIExtension -spdb -sice:ICE61 -sice:ICE91 -out "dist\AetherInterface-$ver-x64.msi" dist\AetherInterface.wixobj
+          if ($LASTEXITCODE) { throw 'light failed' }
+      - name: Sign release MSI
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+          SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!$env:SIGNING_PFX_BASE64 -or !$env:SIGNING_PFX_PASSWORD) { throw 'Code-signing certificate secrets are required for releases' }
+          $pfx = Join-Path $env:RUNNER_TEMP 'aether-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            $signtool = (Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe | Where-Object FullName -Match '\\x64\\signtool.exe$' | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+            if (!$signtool) { throw 'signtool missing' }
+            $msi = (Get-ChildItem dist\*.msi | Select-Object -First 1).FullName
+            & $signtool sign /f $pfx /p $env:SIGNING_PFX_PASSWORD /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $msi
+            if ($LASTEXITCODE) { throw 'MSI signing failed' }
+            if ((Get-AuthenticodeSignature -LiteralPath $msi).Status -ne 'Valid') { throw 'MSI signature verification failed' }
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
           }
-          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist\version.json" -Encoding UTF8
-          echo "sha256=$hash" >> $env:GITHUB_OUTPUT
-
-      - name: Publish GitHub Release
+      - name: Create update manifest
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $name = "AetherInterface-$ver-x64.msi"
+          $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Set-Content "dist\$name.sha256" -Encoding ascii
+          [ordered]@{
+            version = $ver
+            msi_url = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/v$ver/$name"
+            sha256 = $hash
+            published_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd')
+            notes = (Get-Content release-notes.md -Raw)
+          } | ConvertTo-Json | Set-Content dist\version.json -Encoding utf8
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          body_path: release-notes.md
+          fail_on_unmatched_files: true
           files: |
             dist/AetherInterface-${{ steps.meta.outputs.version }}-x64.msi
             dist/AetherInterface-${{ steps.meta.outputs.version }}-x64.msi.sha256
