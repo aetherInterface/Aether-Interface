@@ -535,23 +535,11 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 );
             }
             AppAction::ApplyWallpaperPreset(idx) => {
-                if let Some(accent) = apply_preset_wallpaper_async(idx) {
-                    app.cfg.active_wallpaper_preset = idx;
-                    app.cfg.custom_wallpaper_path.clear();
-                    app.cfg.wallpaper_accent_rgb = accent;
-                    app.cfg.save();
-                    app.dock.refresh_apps(&app.gfx, &app.cfg);
-                    app.dock.sync_layout(&app.cfg);
-                    app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
-                    app.widgets.mark_all_dirty();
-                    app.island.mark_dirty();
-                    app.menu_bar.mark_dirty();
-                    app.tray_capsule.mark_dirty();
+                if !apply_preset_wallpaper_async(idx, app.host_hwnd.0 as isize) {
                     app.island.show_toast(
-                        tr(app.cfg.language, "Fondo 4K aplicado", "4K Wallpaper applied").into(),
-                        accent,
+                        tr(app.cfg.language, "No se encontró el fondo", "Wallpaper not found").into(),
+                        [255, 105, 97],
                     );
-                    app.settings.dirty = true;
                 }
             }
             AppAction::ImportCustomWallpaper => {
@@ -696,8 +684,10 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
             }
             AppAction::OpenTrash => open_recycle_bin(),
             AppAction::EmptyTrash => {
-                let hwnd = app.host_hwnd.0 as isize;
-                run_desktop_work(app.host_hwnd, move || WorkResult::Trash(empty_recycle_bin(HWND(hwnd as *mut _))));
+                if crate::shell::confirm_empty_recycle_bin(app.host_hwnd, matches!(app.cfg.language, config::Language::Es)) {
+                    let hwnd = app.host_hwnd.0 as isize;
+                    run_desktop_work(app.host_hwnd, move || WorkResult::Trash(empty_recycle_bin(HWND(hwnd as *mut _))));
+                }
             }
             AppAction::ExportConfig => {
                 if let Some(path) = save_file_dialog(

@@ -644,7 +644,13 @@ impl RecoveryState {
 
     pub fn save(&self) {
         if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(recovery_path(), json);
+            let path = recovery_path();
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            let result = fs::write(&tmp, json).and_then(|_| fs::rename(&tmp, &path));
+            if let Err(e) = result {
+                let _ = fs::remove_file(tmp);
+                crate::diagnostics::log(&format!("recovery snapshot failed: {e}"));
+            }
         }
     }
 

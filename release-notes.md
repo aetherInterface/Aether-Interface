@@ -1,9 +1,10 @@
-# Aether Interface Pro 3.0.8
+# Aether Interface Pro 3.0.9
 
-## Default Aether Finder
+## Correcciones del escritorio
 
-- Register Aether Finder for filesystem folders and drives for the current Windows user.
-- Win+E opens Finder even when the full Aether interface is closed. A lightweight sign-in process handles the shortcut.
-- Open folders in a standalone Finder window without starting the desktop interface.
-- Restore Windows folder associations and Win+E with --disable-finder or the Restore Windows shortcut. Enable them again with --enable-finder.
-- Windows keeps its desktop shell. Direct explorer.exe calls, native file dialogs and virtual shell locations can still use Windows Explorer.
+- Evita hacer transparente la vista de Explorer al ocultar los iconos nativos, lo que podía impedir que se viera el fondo.
+- Recupera la vista del escritorio cuando detecta la transparencia dejada por versiones anteriores.
+- Prepara fondos en archivos temporales y descarta cachés PNG incompletas.
+- Aplica la última selección de fondo y guarda los ajustes después de que Windows confirme el cambio.
+- Registra el estado de recuperación antes de ocultar los iconos.
+- Pide confirmación antes de vaciar la papelera, también cuando se solicita por voz.

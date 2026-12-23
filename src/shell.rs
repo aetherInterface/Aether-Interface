@@ -15,8 +15,8 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
     GetDC, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow, ReleaseDC,
-    SelectObject, SetWindowRgn, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
-    HMONITOR, HRGN, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
     RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
@@ -662,50 +662,6 @@ fn find_desktop_defview_and_listview() -> Option<(HWND, HWND)> {
     None
 }
 
-/// Detects whether a live animated wallpaper engine (Wallpaper Engine, Lively, Sucrose) currently owns
-/// a `WorkerW` canvas (either top-level on Win10/Win11 23H2 or as a child of `Progman` on Win11 24H2–26H2).
-pub fn has_active_live_wallpaper() -> bool {
-    if find_toplevel_wallpaper_workerw_cached().is_some() {
-        return true;
-    }
-    unsafe {
-        let prog_cls = wide("Progman");
-        let Ok(progman) = FindWindowW(PCWSTR(prog_cls.as_ptr()), PCWSTR::null()) else {
-            return false;
-        };
-        if progman.0.is_null() {
-            return false;
-        }
-        unsafe extern "system" fn check_child(hwnd: HWND, lparam: LPARAM) -> BOOL {
-            let found = &mut *(lparam.0 as *mut bool);
-            if !IsWindowVisible(hwnd).as_bool() {
-                return BOOL(1);
-            }
-            let mut cls_buf = [0u16; 48];
-            let n = GetClassNameW(hwnd, &mut cls_buf) as usize;
-            let cls = String::from_utf16_lossy(&cls_buf[..n]);
-            if cls == "WorkerW" || cls == "WPWorkerW" || cls.starts_with("WPEDesktop") {
-                *found = true;
-                return BOOL(0);
-            }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid != 0 && is_live_wallpaper_window(hwnd, pid) {
-                *found = true;
-                return BOOL(0);
-            }
-            BOOL(1)
-        }
-        let mut found = false;
-        let _ = EnumChildWindows(
-            progman,
-            Some(check_child),
-            LPARAM(&mut found as *mut bool as isize),
-        );
-        found
-    }
-}
-
 /// Restores `SHELLDLL_DefView` to fully opaque non-layered state so Windows 11 Build 24H2–26H2
 /// static wallpapers NEVER turn solid white!
 unsafe fn strip_defview_layered(defview: HWND) {
@@ -733,105 +689,68 @@ unsafe fn strip_defview_layered(defview: HWND) {
     }
 }
 
-/// Hides or restores native Windows desktop icons cleanly for BOTH:
-/// 1) Static Windows wallpapers (4K presets, custom photos, Spotlight): keeps `SHELLDLL_DefView`
-///    non-layered & opaque (preventing Windows 11 24H2–26H2 white-desktop bug!) and hides ONLY `SysListView32`
-///    (matching Explorer's own native `View -> Show desktop icons = OFF` state!).
-/// 2) Live animated wallpapers (Wallpaper Engine / Lively / Sucrose): keeps `SysListView32` `SW_SHOW`
-///    untouched and applies `LWA_ALPHA = 0` on `SHELLDLL_DefView` so the `WorkerW` canvas behind it animates at full FPS!
-fn apply_desktop_icon_opacity(defview: HWND, lv: HWND, visible: bool) {
+// Older Aether versions made the entire Explorer desktop view transparent.
+// Undo that change during recovery, without altering the wallpaper itself.
+pub fn repair_legacy_desktop_view() {
+    if let Some((defview, _)) = find_desktop_defview_and_listview() {
+        unsafe {
+            let ex = GetWindowLongPtrW(defview, GWL_EXSTYLE);
+            let mut color = COLORREF(0);
+            let mut alpha = 255u8;
+            let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+            if ex as u32 & WS_EX_LAYERED.0 != 0
+                && GetLayeredWindowAttributes(defview, Some(&mut color), Some(&mut alpha), Some(&mut flags)).is_ok()
+                && flags.0 & LWA_ALPHA.0 != 0 && alpha == 0
+            {
+                strip_defview_layered(defview);
+            }
+        }
+    }
+}
+
+// Change only the icon list. Making SHELLDLL_DefView transparent can also
+// suppress the wallpaper on some Explorer versions.
+fn apply_desktop_icon_visibility(defview: HWND, lv: HWND, visible: bool) {
     unsafe {
-        // Always clear any legacy SetWindowRgn clipping on SysListView32
-        let _ = SetWindowRgn(lv, HRGN::default(), true);
-        if !IsWindowVisible(defview).as_bool() {
+        if visible && !IsWindowVisible(defview).as_bool() {
             let _ = ShowWindow(defview, SW_SHOW);
         }
-
+        let _ = ShowWindow(lv, if visible { SW_SHOW } else { SW_HIDE });
         if visible {
-            strip_defview_layered(defview);
-            if !IsWindowVisible(lv).as_bool() {
-                let _ = ShowWindow(lv, SW_SHOW);
-            }
-            let _ = RedrawWindow(
-                lv,
-                None,
-                None,
-                RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW,
-            );
-            return;
-        }
-
-        if has_active_live_wallpaper() {
-            // Animated wallpaper active behind SHELLDLL_DefView -> LWA_ALPHA=0 on DefView, keep ListView shown!
-            if !IsWindowVisible(lv).as_bool() {
-                let _ = ShowWindow(lv, SW_SHOW);
-            }
-            let cur_ex = GetWindowLongPtrW(defview, GWL_EXSTYLE);
-            if (cur_ex as u32 & WS_EX_LAYERED.0) == 0 {
-                let _ = SetWindowLongPtrW(defview, GWL_EXSTYLE, cur_ex | (WS_EX_LAYERED.0 as isize));
-            }
-            let _ = SetLayeredWindowAttributes(defview, COLORREF(0), 0, LWA_ALPHA);
-        } else {
-            // Standard static Windows wallpaper -> strip WS_EX_LAYERED from DefView so wallpaper stays 100% visible,
-            // and hide ONLY SysListView32 (identical to Explorer's own "Show desktop icons = Off")!
-            strip_defview_layered(defview);
-            if IsWindowVisible(lv).as_bool() {
-                let _ = ShowWindow(lv, SW_HIDE);
-            }
+            let _ = RedrawWindow(lv, None, None, RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW);
         }
     }
 }
 
 pub fn set_desktop_icons_visible(visible: bool) {
+    let orig = ORIGINAL_WORK_AREA
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(get_primary_work_area);
+    // Record recovery before hiding anything Explorer owns.
+    if !visible {
+        save_recovery_snapshot(TASKBAR_HIDDEN.load(Ordering::SeqCst), true, orig);
+    }
     if let Some((defview, lv)) = find_desktop_defview_and_listview() {
-        apply_desktop_icon_opacity(defview, lv, visible);
+        apply_desktop_icon_visibility(defview, lv, visible);
     }
     DESKTOP_ICONS_HIDDEN.store(!visible, Ordering::SeqCst);
-    let orig = ORIGINAL_WORK_AREA
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or_else(get_primary_work_area);
-    if visible && !TASKBAR_HIDDEN.load(Ordering::SeqCst) {
-        RecoveryState::clear();
-    } else {
-        save_recovery_snapshot(TASKBAR_HIDDEN.load(Ordering::SeqCst), !visible, orig);
-    }
-}
-
-/// Lightweight 900ms adaptive guard: keeps native icons hidden while dynamically adapting
-/// between static Windows wallpapers (non-layered DefView + hidden ListView) and live
-/// Wallpaper Engine/Lively canvases (DefView `LWA_ALPHA = 0` + visible ListView)!
-pub fn enforce_desktop_icons_hidden_if_enabled(hide_native: bool) {
-    if !hide_native {
-        return;
-    }
-    if let Some((defview, lv)) = find_desktop_defview_and_listview() {
-        unsafe {
-            let lv_vis = IsWindowVisible(lv).as_bool();
-            let cur_ex = GetWindowLongPtrW(defview, GWL_EXSTYLE) as u32;
-            let has_layered = (cur_ex & WS_EX_LAYERED.0) != 0;
-            if has_active_live_wallpaper() {
-                let mut ck = COLORREF(0);
-                let mut alpha = 255u8;
-                let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
-                let got = GetLayeredWindowAttributes(
-                    defview,
-                    Some(&mut ck),
-                    Some(&mut alpha),
-                    Some(&mut flags),
-                )
-                .is_ok();
-                let already_transparent = got && (flags.0 & LWA_ALPHA.0) != 0 && alpha == 0;
-                if !lv_vis || !already_transparent {
-                    apply_desktop_icon_opacity(defview, lv, false);
-                }
-            } else if lv_vis || has_layered {
-                apply_desktop_icon_opacity(defview, lv, false);
-            }
+    if visible {
+        if TASKBAR_HIDDEN.load(Ordering::SeqCst) {
+            save_recovery_snapshot(true, false, orig);
+        } else {
+            RecoveryState::clear();
         }
     }
 }
 
+pub fn enforce_desktop_icons_hidden_if_enabled(hide_native: bool) {
+    if !hide_native { return; }
+    if let Some((defview, lv)) = find_desktop_defview_and_listview() {
+        if unsafe { IsWindowVisible(lv).as_bool() } {
+            apply_desktop_icon_visibility(defview, lv, false);
+        }
+    }
+}
 /// If Wallpaper Engine (`wallpaper32.exe` / `wallpaper64.exe`) is already running on this PC,
 /// asynchronously sends `-control play` once after startup so animated wallpapers resume immediately
 /// even after an MSI upgrade or work-area change!
@@ -1900,8 +1819,24 @@ pub fn empty_recycle_bin(hwnd: HWND) -> bool {
         SHEmptyRecycleBinW(
             hwnd,
             PCWSTR::null(),
-            SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+            SHERB_NOPROGRESSUI | SHERB_NOSOUND | windows::Win32::UI::Shell::SHERB_NOCONFIRMATION,
         ).is_ok()
+    }
+}
+
+pub fn confirm_empty_recycle_bin(hwnd: HWND, spanish: bool) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_YESNO,
+    };
+    let message = wide(if spanish {
+        "Se eliminarán permanentemente todos los elementos de la papelera. ¿Continuar?"
+    } else {
+        "All items in the Recycle Bin will be permanently deleted. Continue?"
+    });
+    let title = wide(if spanish { "Vaciar papelera" } else { "Empty Recycle Bin" });
+    unsafe {
+        MessageBoxW(hwnd, PCWSTR(message.as_ptr()), PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
     }
 }
 

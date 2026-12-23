@@ -27,7 +27,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::wallpapers_dir;
 use crate::gfx::{wide, GfxContext};
-use crate::shell::get_primary_monitor_rect;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WallpaperPreset {
@@ -321,61 +320,90 @@ pub fn load_wallpaper_thumb_bitmap(
     }
 }
 
-/// Applies a bundled wallpaper (or generates a procedural 4K silk-wave fallback) on a background thread (0 UI lag!).
-pub fn apply_preset_wallpaper_async(index: usize) -> Option<[u8; 3]> {
-    let preset = *WALLPAPER_PRESETS.get(index)?;
-    if let Some(asset_name) = preset.asset_file {
-        if let Some(src) = resolve_bundled_wallpaper_path(asset_name) {
-            // Cache lossless native 4K UHD PNG copy in AppData so Windows NEVER applies 85% JPEG blur!
-            let stem = Path::new(asset_name)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| format!("nb_{}", index));
-            let old_cache = wallpapers_dir().join(format!("{}_4k_lossless.png", stem));
-            let png_cache = wallpapers_dir().join(format!("{}_4k_uhd_v5.png", stem));
-            std::thread::spawn(move || {
-                let _ = std::fs::remove_file(&old_cache);
-                unsafe {
-                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                }
-                let final_path = if png_cache.exists() || (transcode_to_lossless_png(&src, &png_cache).is_ok() && png_cache.exists()) {
-                    png_cache
-                } else {
-                    src
-                };
-                apply_wallpaper_file(&final_path.to_string_lossy());
-                unsafe {
-                    CoUninitialize();
-                }
-            });
-            return Some(preset.accent_rgb);
-        }
-    }
+static WALLPAPER_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WALLPAPER_APPLY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    let _mon = get_primary_monitor_rect();
-    // Always generate true razor-sharp 4K UHD (3840x2160) lossless PNG!
-    let target_w = 3840u32;
-    let target_h = 2160u32;
-    let path = wallpapers_dir().join(format!("aether_silk_v4_{}_{}x{}.png", index, target_w, target_h));
-
-    if path.exists() {
-        apply_wallpaper_file(&path.to_string_lossy());
-    } else {
-        std::thread::spawn(move || {
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            }
-            if render_silk_preset_png(&preset, &path, target_w, target_h).is_ok() && path.exists() {
-                apply_wallpaper_file(&path.to_string_lossy());
-            }
-            unsafe {
-                CoUninitialize();
-            }
-        });
-    }
-    Some(preset.accent_rgb)
+// A cache is usable only after the PNG encoder has finished writing it.
+fn complete_png(path: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else { return false; };
+    complete_png_stream(file)
 }
 
+fn complete_png_stream(mut file: impl std::io::Read + std::io::Seek) -> bool {
+    use std::io::SeekFrom;
+    let mut header = [0u8; 8];
+    let mut end = [0u8; 12];
+    file.read_exact(&mut header).is_ok() && header == *b"\x89PNG\r\n\x1a\n"
+        && file.seek(SeekFrom::End(-12)).is_ok()
+        && file.read_exact(&mut end).is_ok() && end == *b"\0\0\0\0IEND\xaeB\x60\x82"
+}
+
+pub fn is_current_request(request: u64) -> bool {
+    WALLPAPER_REQUEST.load(std::sync::atomic::Ordering::SeqCst) == request
+}
+
+fn apply_requested_wallpaper(path: &Path, request: u64) -> Option<bool> {
+    let _guard = WALLPAPER_APPLY.lock().unwrap_or_else(|e| e.into_inner());
+    if !is_current_request(request) { return None; }
+    let applied = apply_wallpaper_file_inner(&path.to_string_lossy());
+    if !applied {
+        crate::diagnostics::log(&format!("Wallpaper could not be applied: {}", path.display()));
+    }
+    Some(applied)
+}
+
+/// Prepare wallpapers off the UI thread. Only the newest request may apply.
+pub fn apply_preset_wallpaper_async(index: usize, host: isize) -> bool {
+    let Some(&preset) = WALLPAPER_PRESETS.get(index) else { return false; };
+    let source = match preset.asset_file {
+        Some(name) => match resolve_bundled_wallpaper_path(name) {
+            Some(path) => Some(path),
+            None => return false,
+        },
+        None => None,
+    };
+    let request = WALLPAPER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let cache = if let Some(name) = preset.asset_file {
+        let Some(stem) = Path::new(name).file_stem() else { return false; };
+        let stem = stem.to_string_lossy();
+        wallpapers_dir().join(format!("{stem}_4k_uhd_v5.png"))
+    } else {
+        wallpapers_dir().join(format!("aether_silk_v4_{index}_3840x2160.png"))
+    };
+    std::thread::spawn(move || {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        if !initialized {
+            crate::diagnostics::log("Wallpaper COM initialization failed");
+            crate::publish_work_result(host, crate::WorkResult::Wallpaper { index, request, applied: false });
+            return;
+        }
+        if !complete_png(&cache) {
+            let tmp = cache.with_extension(format!("{request}.{}.tmp", std::process::id()));
+            let generated = if let Some(src) = source.as_ref() {
+                transcode_to_lossless_png(src, &tmp).is_ok()
+            } else {
+                render_silk_preset_png(&preset, &tmp, 3840, 2160).is_ok()
+            };
+            if generated && complete_png(&tmp) {
+                let _ = std::fs::rename(&tmp, &cache);
+            }
+            let _ = std::fs::remove_file(&tmp);
+        }
+        let applied = if complete_png(&cache) {
+            apply_requested_wallpaper(&cache, request)
+        } else if let Some(src) = source {
+            apply_requested_wallpaper(&src, request)
+        } else {
+            crate::diagnostics::log("Wallpaper generation failed");
+            Some(false)
+        };
+        if let Some(applied) = applied {
+            crate::publish_work_result(host, crate::WorkResult::Wallpaper { index, request, applied });
+        }
+        unsafe { CoUninitialize(); }
+    });
+    true
+}
 /// Decodes a high-res JPEG wallpaper via WIC and writes an uncompressed/lossless PNG so Windows applies razor-sharp 4K pixels.
 fn transcode_to_lossless_png(src: &Path, dst: &Path) -> windows::core::Result<()> {
     unsafe {
@@ -462,6 +490,12 @@ fn configure_windows_4k_wallpaper_quality() {
 }
 
 pub fn apply_wallpaper_file(path: &str) -> bool {
+    let _guard = WALLPAPER_APPLY.lock().unwrap_or_else(|e| e.into_inner());
+    WALLPAPER_REQUEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    apply_wallpaper_file_inner(path)
+}
+
+fn apply_wallpaper_file_inner(path: &str) -> bool {
     if path.is_empty() || !Path::new(path).exists() {
         return false;
     }
@@ -575,6 +609,16 @@ fn render_silk_preset_png(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_wallpaper_cache_is_rejected() {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        assert!(!complete_png_stream(std::io::Cursor::new(&bytes)));
+        bytes.extend_from_slice(b"\0\0\0\0IEND\xaeB\x60\x82");
+        assert!(complete_png_stream(std::io::Cursor::new(&bytes)));
+        bytes.pop();
+        assert!(!complete_png_stream(std::io::Cursor::new(&bytes)));
+    }
 
     #[test]
     fn all_16_wallpaper_presets_are_valid() {

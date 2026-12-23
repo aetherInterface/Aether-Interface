@@ -143,6 +143,12 @@ enum WorkResult {
     Screenshot(Result<String, String>),
     Trash(bool),
     File(bool),
+    Wallpaper { index: usize, request: u64, applied: bool },
+}
+
+fn publish_work_result(raw: isize, result: WorkResult) {
+    WORK_RESULTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).push(result);
+    unsafe { let _ = PostMessageW(HWND(raw as *mut _), WM_WORK_DONE, WPARAM(0), LPARAM(0)); }
 }
 
 fn run_desktop_work(hwnd: HWND, work: impl FnOnce() -> WorkResult + Send + 'static) {
@@ -151,8 +157,7 @@ fn run_desktop_work(hwnd: HWND, work: impl FnOnce() -> WorkResult + Send + 'stat
         let com_initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
         let result = work();
         if com_initialized { unsafe { CoUninitialize(); } }
-        WORK_RESULTS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner()).push(result);
-        unsafe { let _ = PostMessageW(HWND(raw as *mut _), WM_WORK_DONE, WPARAM(0), LPARAM(0)); }
+        publish_work_result(raw, result);
     });
 }
 
@@ -1220,6 +1225,25 @@ unsafe extern "system" fn host_wnd_proc(
                                 WorkResult::Trash(false) => None,
                                 WorkResult::File(true) => None,
                                 WorkResult::File(false) => Some(tr(app.cfg.language, "No se pudo mover el archivo", "Could not move file").into()),
+                                WorkResult::Wallpaper { index, request, applied } => {
+                                    if !wallpapers::is_current_request(request) { continue; }
+                                    if applied {
+                                        let accent = WALLPAPER_PRESETS[index].accent_rgb;
+                                        app.cfg.active_wallpaper_preset = index;
+                                        app.cfg.custom_wallpaper_path.clear();
+                                        app.cfg.wallpaper_accent_rgb = accent;
+                                        app.cfg.save();
+                                        app.dock.refresh_apps(&app.gfx, &app.cfg);
+                                        app.widgets.mark_all_dirty();
+                                        app.island.mark_dirty();
+                                        app.menu_bar.mark_dirty();
+                                        app.tray_capsule.mark_dirty();
+                                        app.settings.dirty = true;
+                                        Some(tr(app.cfg.language, "Fondo aplicado", "Wallpaper applied").into())
+                                    } else {
+                                        Some(tr(app.cfg.language, "No se pudo aplicar el fondo", "Could not apply wallpaper").into())
+                                    }
+                                }
                             };
                             if let Some(message) = message { app.island.show_toast(message, app.cfg.accent_rgb()); }
                         }
@@ -1589,6 +1613,9 @@ fn main() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
+    if !benchmark_mode && !no_hide_mode && config::RecoveryState::load().is_some() {
+        crate::shell::repair_legacy_desktop_view();
+    }
     let mut cfg = AppConfig::load();
     if no_hide_mode {
         cfg.hide_taskbar = false;
