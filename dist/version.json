@@ -1,7 +1,7 @@
 {
-  "version": "3.0.8",
-  "msi_url": "https://github.com/aetherInterface/Aether-Interface/releases/download/v3.0.8/AetherInterface-3.0.8-x64.msi",
-  "sha256": "a15b8cb9718f01d66c882e3c72077289d1781e61f0fac044278ce9f095ee4b6e",
+  "version": "3.0.9",
+  "msi_url": "https://github.com/aetherInterface/Aether-Interface/releases/download/v3.0.9/AetherInterface-3.0.9-x64.msi",
+  "sha256": "342cadaa8ce571f2ddda2c5944101a5dacc7ac5266770ecfb986d2c9c28142e6",
   "published_at": "2026-12-23",
-  "notes": "# Aether Interface Pro 3.0.8\r\n\r\n## Default Aether Finder\r\n\r\n- Register Aether Finder for filesystem folders and drives for the current Windows user.\r\n- Win+E opens Finder even when the full Aether interface is closed. A lightweight sign-in process handles the shortcut.\r\n- Open folders in a standalone Finder window without starting the desktop interface.\r\n- Restore Windows folder associations and Win+E with --disable-finder or the Restore Windows shortcut. Enable them again with --enable-finder.\r\n- Windows keeps its desktop shell. Direct explorer.exe calls, native file dialogs and virtual shell locations can still use Windows Explorer.\r\n"
+  "notes": "# Aether Interface Pro 3.0.9\r\n\r\n## Correcciones del escritorio\r\n\r\n- Evita hacer transparente la vista de Explorer al ocultar los iconos nativos, lo que podía impedir que se viera el fondo.\r\n- Recupera la vista del escritorio cuando detecta la transparencia dejada por versiones anteriores.\r\n- Prepara fondos en archivos temporales y descarta cachés PNG incompletas.\r\n- Aplica la última selección de fondo y guarda los ajustes después de que Windows confirme el cambio.\r\n- Registra el estado de recuperación antes de ocultar los iconos.\r\n- Pide confirmación antes de vaciar la papelera, también cuando se solicita por voz.\r\n"
 }
