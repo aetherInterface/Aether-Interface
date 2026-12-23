@@ -1,7 +1,7 @@
 {
-  "version": "3.0.6",
-  "msi_url": "https://github.com/aetherInterface/Aether-Interface/releases/download/v3.0.6/AetherInterface-3.0.6-x64.msi",
-  "sha256": "2aea575ecd5c13ae27ccb61df725e9785450089c287ef181a3be3c514f2c0010",
+  "version": "3.0.7",
+  "msi_url": "https://github.com/aetherInterface/Aether-Interface/releases/download/v3.0.7/AetherInterface-3.0.7-x64.msi",
+  "sha256": "146ed68bbd232ae27aff970c7aaa7660916497c0cb6471c8ff8471afc765e91c",
   "published_at": "2026-12-23",
-  "notes": "# Aether Interface Pro 3.0.6\n\n- Search file names in Desktop, Documents and Downloads, including subfolders with \files name or \u0007rchivos nombre.\n- Find recently modified files with \recent files or \recientes.\n- Open pasted absolute paths directly from Spotlight.\n- Preview files with Shift+Enter, reveal their folder with Ctrl+Enter, or copy their path with Ctrl+Shift+Enter.\n- Spotlight supports Ctrl+V, Ctrl+Backspace and Unicode keyboard input. File searches run in the background.\n"
+  "notes": "# Aether Interface Pro 3.0.7\r\n\r\n## Aether Finder\r\n\r\n- New macOS-inspired file browser with traffic-light window controls, a sidebar, tabs and a path bar.\r\n- Icon, list, column and gallery views, with image thumbnails and file details.\r\n- Browse Windows known folders, including redirected OneDrive locations, and pin custom favorites.\r\n- Search and sort the current folder, show hidden files, and navigate with keyboard shortcuts.\r\n- Create folders, rename, copy, move and recycle selected items. File copy and paste interoperate with the Windows clipboard.\r\n- Open Finder with Win+E while Aether is active, from Spotlight, or with the --finder command-line option.\r\n- Windows file dialogs and Explorer windows opened directly by other applications remain native.\r\n"
 }
