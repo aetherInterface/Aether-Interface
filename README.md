@@ -19,11 +19,17 @@ Si Windows solicita el instalador de una versión anterior, consulta la [versió
 | `Ctrl + Alt + P` | Captura de pantalla |
 | `Ctrl + Alt + L` | Bloquear Windows |
 | `Ctrl + Alt + Space` | Asistente de voz |
-| `Win + E` | Abrir Aether Finder mientras Aether está activo |
+| `Win + E` | Abrir Aether Finder |
 
 ### Aether Finder
 
 Finder ofrece una ventana de archivos con barra lateral, pestañas, rutas navegables y vistas de iconos, lista, columnas y galería. Las carpetas conocidas respetan las ubicaciones configuradas en Windows, incluidas las redirigidas a OneDrive.
+
+El instalador registra Finder para abrir carpetas y unidades del usuario. Un proceso ligero al iniciar sesión atiende `Win + E` cuando Aether no está abierto. Finder puede funcionar sin iniciar la interfaz completa.
+
+- Para recuperar las asociaciones y el atajo de Windows, ejecuta `aether-interface.exe --disable-finder`. Para activarlos de nuevo, usa `--enable-finder`.
+- `Restaurar interfaz de Windows` también restaura las asociaciones de Finder.
+- Windows conserva su escritorio y su barra de tareas. Las aplicaciones que invoquen directamente `explorer.exe`, los cuadros de archivos y las ubicaciones virtuales pueden seguir usando el Explorador de Windows.
 
 - Abre **Explorador de Aether** desde Spotlight o inicia `aether-interface.exe --finder`.
 - Usa `Ctrl + L` para ir a una carpeta, `Ctrl + F` para filtrar la carpeta actual y `Ctrl + T` para abrir una pestaña.

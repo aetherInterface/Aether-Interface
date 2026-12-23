@@ -11,6 +11,8 @@ mod desktop_icons;
 mod dock;
 mod dock_preview;
 mod finder;
+mod finder_agent;
+mod finder_runtime;
 #[cfg(debug_assertions)]
 mod finder_preview;
 mod gamma_filter;
@@ -520,6 +522,7 @@ pub fn dispatch_power_dialog_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
 }
 
 pub fn dispatch_quick_look_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    if finder_runtime::dispatch_quick_look(msg, wparam, lparam) { return; }
     APP.with(|cell| {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(app) = opt.as_deref_mut() {
@@ -533,6 +536,7 @@ pub fn dispatch_quick_look_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
 }
 
 pub fn dispatch_finder_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    if finder_runtime::dispatch_finder(msg, wparam, lparam) { return; }
     #[cfg(debug_assertions)]
     if finder_preview::dispatch(msg, wparam, lparam) { return; }
     APP.with(|cell| {
@@ -1035,6 +1039,13 @@ unsafe extern "system" fn host_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA {
+        return finder::accept_copydata(hwnd, lparam);
+    }
+    if msg == finder::ASSOCIATION_STATE {
+        finder::association::set_active(wparam.0 == 1);
+        return LRESULT(0);
+    }
     let tb_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
     if tb_msg != 0 && msg == tb_msg {
         // Automatic Explorer.exe crash/restart recovery: re-install tray, re-hide taskbar, re-anchor widgets!
@@ -1403,7 +1414,12 @@ unsafe extern "system" fn host_wnd_proc(
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let raw: Vec<_> = std::env::args_os().collect();
+    let args: Vec<String> = raw.iter().map(|s| s.to_string_lossy().into_owned()).collect();
+    if args.iter().any(|a| a == "--finder-agent") {
+        finder_agent::run();
+        return;
+    }
 
     #[cfg(debug_assertions)]
     if args.iter().any(|a| a == "--finder-preview") ||
@@ -1431,7 +1447,37 @@ fn main() {
     }
 
     if args.iter().any(|a| a == "--restore") {
+        if finder::association::disable().is_ok() { finder::notify_association_state(false); }
         restore_all_windows_ui();
+        return;
+    }
+    if args.iter().any(|a| a == "--disable-finder") {
+        match finder::association::disable() {
+            Ok(()) => finder::notify_association_state(false),
+            Err(e) => { diagnostics::log(&format!("Finder: {e}")); std::process::exit(1); }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--enable-finder") {
+        match finder::association::enable(true) {
+            Ok(()) => finder::notify_association_state(true),
+            Err(e) => { diagnostics::log(&format!("Finder: {e}")); std::process::exit(1); }
+        }
+        return;
+    }
+    if args.iter().any(|a| a == "--register-finder") {
+        match finder::association::enable(false) {
+            Ok(()) if finder::association::active() => finder::notify_association_state(true),
+            Ok(()) => {},
+            Err(e) => { diagnostics::log(&format!("Finder: {e}")); std::process::exit(1); }
+        }
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "--finder-path") {
+        if let Some(path) = raw.get(i + 1).map(|p| std::path::PathBuf::from(p).components().collect::<std::path::PathBuf>())
+            .filter(|p| p.is_absolute()) {
+            finder_runtime::start(path);
+        }
         return;
     }
 
@@ -1522,6 +1568,12 @@ fn main() {
     // If `--quit` was passed when no instance is running, exit cleanly instead of launching a new instance!
     if args.iter().any(|a| a == "--quit") {
         return;
+    }
+
+    if !benchmark_mode && !no_hide_mode {
+        if let Err(e) = finder::association::enable(false) { diagnostics::log(&format!("Finder: {e}")); }
+        else if finder::association::active() { finder_agent::ensure_running(); }
+        else { finder_agent::stop(); }
     }
 
     let prev_hook = std::panic::take_hook();

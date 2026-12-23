@@ -1,8 +1,10 @@
 //! Aether's folder browser. Windows shell dialogs and external applications remain native.
+pub mod association;
 mod clipboard;
 mod columns;
 mod data;
 mod input;
+mod ipc;
 mod render;
 
 use data::{Entry, Sort};
@@ -41,6 +43,7 @@ use crate::shell::{get_cursor_monitor_rect, get_dpi_scale, known_folder};
 const CLASS: &str = "AetherFinderWindow";
 const WAKE: u32 = WM_APP + 55;
 pub const OPEN_REQUEST: u32 = WM_APP + 54;
+pub const ASSOCIATION_STATE: u32 = WM_APP + 56;
 const SIDEBAR: f32 = 204.0;
 const CONTENT_TOP: f32 = 120.0;
 const FOOTER: f32 = 43.0;
@@ -50,13 +53,34 @@ const TILE_H: f32 = 105.0;
 
 type OpenRequest = (PathBuf, Option<PathBuf>);
 static OPEN_QUEUE: OnceLock<Mutex<Vec<OpenRequest>>> = OnceLock::new();
+pub use ipc::{accept_copydata, find_host, send_to_host, STANDALONE_HOST};
+
+pub fn notify_association_state(enabled: bool) {
+    association::set_active(enabled);
+    if enabled {
+        crate::finder_agent::ensure_running();
+    } else {
+        crate::finder_agent::stop();
+    }
+    if let Some(host) = find_host() {
+        unsafe {
+            let _ = PostMessageW(host, ASSOCIATION_STATE, WPARAM(enabled as usize), LPARAM(0));
+        }
+    }
+}
 
 /// Queue requests through the host window, including requests made by background threads.
 pub fn request_open(path: PathBuf, selected: Option<PathBuf>) -> bool {
-    let name = wide(crate::HOST_CLASS);
-    let Ok(host) = (unsafe { FindWindowW(PCWSTR(name.as_ptr()), PCWSTR::null()) }) else {
+    let Some(host) = find_host() else {
         return false;
     };
+    if !ipc::is_own_host(host) {
+        return send_to_host(host, &path, selected.as_deref());
+    }
+    enqueue(host, path, selected)
+}
+
+fn enqueue(host: HWND, path: PathBuf, selected: Option<PathBuf>) -> bool {
     let mut queue = OPEN_QUEUE
         .get_or_init(Default::default)
         .lock()
@@ -239,9 +263,11 @@ fn wake(raw: isize) {
 }
 
 impl FinderWindow {
-    #[cfg(debug_assertions)]
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
     pub fn new() -> windows::core::Result<Self> {
         unsafe {

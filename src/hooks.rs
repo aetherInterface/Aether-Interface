@@ -150,6 +150,7 @@ unsafe extern "system" fn low_level_keyboard_proc(
                     || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
                 let host = HOST_HWND_RAW.load(Ordering::Relaxed);
                 if is_down && win_down && !alt_down && !ctrl_down && !shift_down && host != 0
+                    && crate::finder::association::active()
                     && !IN_FULLSCREEN_GAME.load(Ordering::Relaxed) {
                     if !FINDER_KEY_HELD.swap(true, Ordering::SeqCst) {
                         WIN_COMBO_USED.store(true, Ordering::SeqCst);

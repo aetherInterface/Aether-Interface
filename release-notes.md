@@ -1,11 +1,9 @@
-# Aether Interface Pro 3.0.7
+# Aether Interface Pro 3.0.8
 
-## Aether Finder
+## Default Aether Finder
 
-- New macOS-inspired file browser with traffic-light window controls, a sidebar, tabs and a path bar.
-- Icon, list, column and gallery views, with image thumbnails and file details.
-- Browse Windows known folders, including redirected OneDrive locations, and pin custom favorites.
-- Search and sort the current folder, show hidden files, and navigate with keyboard shortcuts.
-- Create folders, rename, copy, move and recycle selected items. File copy and paste interoperate with the Windows clipboard.
-- Open Finder with Win+E while Aether is active, from Spotlight, or with the --finder command-line option.
-- Windows file dialogs and Explorer windows opened directly by other applications remain native.
+- Register Aether Finder for filesystem folders and drives for the current Windows user.
+- Win+E opens Finder even when the full Aether interface is closed. A lightweight sign-in process handles the shortcut.
+- Open folders in a standalone Finder window without starting the desktop interface.
+- Restore Windows folder associations and Win+E with --disable-finder or the Restore Windows shortcut. Enable them again with --enable-finder.
+- Windows keeps its desktop shell. Direct explorer.exe calls, native file dialogs and virtual shell locations can still use Windows Explorer.

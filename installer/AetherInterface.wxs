@@ -135,6 +135,11 @@
       Execute="immediate"
       Return="ignore" />
 
+    <CustomAction Id="EnableAetherFinder" FileKey="AetherExe"
+      ExeCommand="--enable-finder" Execute="immediate" Return="ignore" />
+    <CustomAction Id="RegisterAetherFinder" FileKey="AetherExe"
+      ExeCommand="--register-finder" Execute="immediate" Return="ignore" />
+
     <CustomAction
       Id="RemoveAetherStartup"
       Directory="SystemFolder"
@@ -146,6 +151,8 @@
       <Custom Action="StopRunningAether" Before="InstallValidate">Installed OR UPGRADINGPRODUCTCODE OR WIX_UPGRADE_DETECTED</Custom>
       <Custom Action="RestoreWindowsOnUninstall" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RemoveAetherStartup" Before="RemoveFiles">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="EnableAetherFinder" After="InstallFinalize">NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT REMOVE</Custom>
+      <Custom Action="RegisterAetherFinder" After="EnableAetherFinder">WIX_UPGRADE_DETECTED AND NOT REMOVE</Custom>
     </InstallExecuteSequence>
   </Product>
 </Wix>
