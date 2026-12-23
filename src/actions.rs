@@ -3,6 +3,9 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
     let actions = std::mem::take(&mut app.pending_actions);
     for act in actions {
         match act {
+            AppAction::OpenFinder => {
+                app.finder.open(crate::finder::home(), None);
+            }
             AppAction::OpenSettings => {
                 app.power_dialog.close();
                 app.control_center.close();

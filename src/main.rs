@@ -10,6 +10,9 @@ mod dates;
 mod desktop_icons;
 mod dock;
 mod dock_preview;
+mod finder;
+#[cfg(debug_assertions)]
+mod finder_preview;
 mod gamma_filter;
 mod gfx;
 mod hooks;
@@ -80,6 +83,7 @@ use crate::control_center::ControlCenterWindow;
 use crate::desktop_icons::DesktopIconManager;
 use crate::dock::DockWindow;
 use crate::dock_preview::DockHoverPreview;
+use crate::finder::FinderWindow;
 use crate::gfx::{open_file_dialog, save_file_dialog, wide, GfxContext};
 use crate::hooks::{
     ShellHooks, WM_ALTTAB_CANCEL, WM_ALTTAB_CLOSE_SEL, WM_ALTTAB_COMMIT, WM_ALTTAB_STEP,
@@ -208,6 +212,7 @@ struct AppState {
     control_center: ControlCenterWindow,
     power_dialog: PowerDialogWindow,
     quick_look: QuickLookWindow,
+    finder: FinderWindow,
     snap_ghost: SnapGhostOverlay,
     snap_zones: SnapZonesBar,
     tray_capsule: TrayCapsuleWindow,
@@ -520,6 +525,21 @@ pub fn dispatch_quick_look_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
             if let Some(app) = opt.as_deref_mut() {
                 let mut actions = Vec::new();
                 app.quick_look.handle_message(msg, wparam, lparam, &mut actions);
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
+            }
+        }
+    });
+}
+
+pub fn dispatch_finder_message(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    #[cfg(debug_assertions)]
+    if finder_preview::dispatch(msg, wparam, lparam) { return; }
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                let mut actions = Vec::new();
+                app.finder.handle_message(msg, wparam, lparam, &mut actions);
                 app.pending_actions.extend(actions);
                 process_actions_inner(app);
             }
@@ -851,6 +871,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, app.keep_awake);
     app.power_dialog.tick_and_render(&mut app.gfx, &app.cfg);
     app.quick_look.tick_and_render(&mut app.gfx, &app.cfg);
+    app.finder.tick_and_render(&mut app.gfx, app.cfg.language, matches!(app.cfg.dock_material, DockMaterial::Obsidian));
     app.osd_hud
         .tick_and_render(&mut app.gfx, &app.cfg, app.is_true_fullscreen);
     if let Some((_dst, lbl)) = app.snap_zones.tick_and_render(
@@ -1040,6 +1061,18 @@ unsafe extern "system" fn host_wnd_proc(
     }
 
     match msg {
+        finder::OPEN_REQUEST => {
+            let requests = finder::take_requests();
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        if wparam.0 == 1 { app.finder.open(finder::home(), None); }
+                        for (path, selected) in requests { app.finder.open(path, selected); }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wparam.0 == TIMER_IDLE_ID {
                 APP.with(|cell| {
@@ -1154,6 +1187,7 @@ unsafe extern "system" fn host_wnd_proc(
                                 }
                             }
                             25 => app.pending_actions.push(AppAction::OpenSettingsTab(0)),
+                            26 => app.pending_actions.push(AppAction::OpenFinder),
                             _ => app.pending_actions.push(AppAction::OpenSettings),
                         }
                         process_actions_inner(app);
@@ -1371,6 +1405,14 @@ unsafe extern "system" fn host_wnd_proc(
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
+    #[cfg(debug_assertions)]
+    if args.iter().any(|a| a == "--finder-preview") ||
+        std::env::current_exe().ok().and_then(|p| p.file_stem().map(|s| s.to_owned()))
+            .is_some_and(|s| s == "aether-finder-preview") {
+        finder_preview::run();
+        return;
+    }
+
     if let Some(pid) = args.iter().position(|a| a == "--watchdog")
         .and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<u32>().ok()) {
         use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, INFINITE};
@@ -1450,6 +1492,8 @@ fn main() {
             24
         } else if args.iter().any(|a| a == "--settings-general") {
             25
+        } else if args.iter().any(|a| a == "--finder") {
+            26
         } else {
             0
         };
@@ -1576,6 +1620,7 @@ fn main() {
     let control_center = ControlCenterWindow::new().expect("ControlCenterWindow init failed");
     let power_dialog = PowerDialogWindow::new().expect("PowerDialogWindow init failed");
     let quick_look = QuickLookWindow::new().expect("QuickLookWindow init failed");
+    let finder = FinderWindow::new().expect("FinderWindow init failed");
     let snap_ghost = SnapGhostOverlay::new().expect("SnapGhostOverlay init failed");
     let snap_zones = SnapZonesBar::new().expect("SnapZonesBar init failed");
     let tray_capsule = TrayCapsuleWindow::new(&cfg).expect("TrayCapsuleWindow init failed");
@@ -1671,6 +1716,7 @@ fn main() {
         control_center,
         power_dialog,
         quick_look,
+        finder,
         snap_ghost,
         snap_zones,
         tray_capsule,
@@ -1710,6 +1756,9 @@ fn main() {
     APP.with(|cell| {
         *cell.borrow_mut() = Some(app);
     });
+    if args.iter().any(|a| a == "--finder") {
+        unsafe { let _ = PostMessageW(host_hwnd, finder::OPEN_REQUEST, WPARAM(1), LPARAM(0)); }
+    }
 
     // Hybrid 240 Hz VSync (`DwmFlush`) + Zero-CPU Blocking Idle Loop
     unsafe {

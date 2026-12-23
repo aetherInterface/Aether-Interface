@@ -794,6 +794,13 @@ impl SpotlightWindow {
                 AppAction::ToggleGameModeWinLock,
             ),
             (
+                tr(lang, "Explorador de Aether", "Aether Finder"),
+                tr(lang, "Abre el explorador de archivos", "Open the file browser"),
+                "FINDER",
+                [10, 132, 255],
+                AppAction::OpenFinder,
+            ),
+            (
                 tr(lang, "Ajustes de Aether Interface", "Aether Interface Settings"),
                 tr(lang, "Personalizar Dock, Isla, Widgets y Fondos 4K", "Customize Dock, Island, Widgets & 4K Wallpapers"),
                 "CMD",

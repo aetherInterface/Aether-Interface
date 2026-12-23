@@ -1559,6 +1559,28 @@ pub fn activate_or_launch_app(entry: &AppEntry) -> bool {
 }
 
 pub fn launch_path(target_path: &str, args: &str) {
+    if args.is_empty() {
+        let path = std::path::Path::new(target_path);
+        use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+            FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Profile};
+        let known = match target_path.to_ascii_lowercase().as_str() {
+            "shell:downloads" => Some(FOLDERID_Downloads), "shell:personal" => Some(FOLDERID_Documents),
+            "shell:desktop" => Some(FOLDERID_Desktop), "shell:my pictures" => Some(FOLDERID_Pictures),
+            "shell:my music" => Some(FOLDERID_Music), "shell:my video" => Some(FOLDERID_Videos),
+            "shell:profile" => Some(FOLDERID_Profile), _ => None,
+        };
+        if let Some(folder) = known.and_then(|id| known_folder(&id)) {
+            if crate::finder::request_open(folder, None) { return; }
+        }
+        let windows_explorer = std::env::var_os("WINDIR")
+            .map(std::path::PathBuf::from).map(|p| p.join("explorer.exe"));
+        let explorer = target_path.eq_ignore_ascii_case("explorer.exe")
+            || target_path.eq_ignore_ascii_case("explorer")
+            || windows_explorer.as_ref().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(target_path));
+        if explorer && crate::finder::request_open(crate::finder::home(), None) { return; }
+        if path.is_absolute() && path.is_dir() &&
+            crate::finder::request_open(path.to_path_buf(), None) { return; }
+    }
     let op = wide("open");
     // Native UWP / MSIX / Microsoft Store / AppsFolder entries launch reliably via `explorer.exe shell:AppsFolder\<AUMID>`
     if target_path.to_lowercase().starts_with("shell:appsfolder\\") {
@@ -1606,6 +1628,12 @@ pub fn close_app_windows(entry: &AppEntry) {
 }
 
 pub fn open_file_location(target_path: &str) {
+    let path = std::path::Path::new(target_path);
+    if path.is_absolute() {
+        if let Some(parent) = path.parent() {
+            if crate::finder::request_open(parent.to_path_buf(), Some(path.to_path_buf())) { return; }
+        }
+    }
     let op = wide("open");
     let explorer = wide("explorer.exe");
     let args = wide(&format!("/select,\"{}\"", target_path));
@@ -2197,6 +2225,14 @@ pub fn downloads_dir_path() -> std::path::PathBuf {
 }
 
 pub fn user_folder_path(sub: &str) -> std::path::PathBuf {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
+        FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos};
+    let id = match sub.to_ascii_lowercase().as_str() {
+        "desktop" => Some(FOLDERID_Desktop), "documents" => Some(FOLDERID_Documents),
+        "downloads" => Some(FOLDERID_Downloads), "music" => Some(FOLDERID_Music),
+        "pictures" => Some(FOLDERID_Pictures), "videos" => Some(FOLDERID_Videos), _ => None,
+    };
+    if let Some(path) = id.and_then(|id| known_folder(&id)) { return path; }
     std::env::var_os("USERPROFILE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("C:\\"))

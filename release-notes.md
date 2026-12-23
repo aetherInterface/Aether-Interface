@@ -1,7 +1,11 @@
-# Aether Interface Pro 3.0.6
+# Aether Interface Pro 3.0.7
 
-- Search file names in Desktop, Documents and Downloads, including subfolders with iles name or rchivos nombre.
-- Find recently modified files with ecent files or ecientes.
-- Open pasted absolute paths directly from Spotlight.
-- Preview files with Shift+Enter, reveal their folder with Ctrl+Enter, or copy their path with Ctrl+Shift+Enter.
-- Spotlight supports Ctrl+V, Ctrl+Backspace and Unicode keyboard input. File searches run in the background.
+## Aether Finder
+
+- New macOS-inspired file browser with traffic-light window controls, a sidebar, tabs and a path bar.
+- Icon, list, column and gallery views, with image thumbnails and file details.
+- Browse Windows known folders, including redirected OneDrive locations, and pin custom favorites.
+- Search and sort the current folder, show hidden files, and navigate with keyboard shortcuts.
+- Create folders, rename, copy, move and recycle selected items. File copy and paste interoperate with the Windows clipboard.
+- Open Finder with Win+E while Aether is active, from Spotlight, or with the --finder command-line option.
+- Windows file dialogs and Explorer windows opened directly by other applications remain native.

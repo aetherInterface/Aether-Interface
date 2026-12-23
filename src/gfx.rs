@@ -1518,7 +1518,7 @@ pub fn bitmap_from_file(
 
 /// Creates an ID2D1Bitmap from raw PBGRA32 pixels via WIC -> CreateBitmapFromWicBitmap.
 /// Avoids the MinGW/GNU `D2D_SIZE_U` struct-by-value ABI issue in `ID2D1RenderTarget::CreateBitmap`!
-fn d2d_bitmap_from_pbgra(
+pub(crate) fn d2d_bitmap_from_pbgra(
     gfx: &GfxContext,
     d2d: &ID2D1RenderTarget,
     w: u32,

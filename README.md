@@ -19,6 +19,19 @@ Si Windows solicita el instalador de una versión anterior, consulta la [versió
 | `Ctrl + Alt + P` | Captura de pantalla |
 | `Ctrl + Alt + L` | Bloquear Windows |
 | `Ctrl + Alt + Space` | Asistente de voz |
+| `Win + E` | Abrir Aether Finder mientras Aether está activo |
+
+### Aether Finder
+
+Finder ofrece una ventana de archivos con barra lateral, pestañas, rutas navegables y vistas de iconos, lista, columnas y galería. Las carpetas conocidas respetan las ubicaciones configuradas en Windows, incluidas las redirigidas a OneDrive.
+
+- Abre **Explorador de Aether** desde Spotlight o inicia `aether-interface.exe --finder`.
+- Usa `Ctrl + L` para ir a una carpeta, `Ctrl + F` para filtrar la carpeta actual y `Ctrl + T` para abrir una pestaña.
+- Usa `Ctrl + Shift + N` para crear una carpeta, `F2` para renombrar y `Espacio` para Vista rápida.
+- Selecciona varios elementos con `Ctrl` o `Shift`. Copiar, cortar y pegar funcionan también con el portapapeles de Windows.
+- El menú contextual permite añadir carpetas a favoritos, mover elementos a la papelera y mostrar archivos ocultos.
+
+Los cuadros de abrir y guardar de otras aplicaciones y las ventanas abiertas directamente por Windows conservan su apariencia nativa.
 
 ### Archivos en Spotlight
 

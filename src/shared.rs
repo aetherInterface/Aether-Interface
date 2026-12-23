@@ -259,6 +259,7 @@ impl SharedTimer {
 /// High-level actions sent from Dock / Island / Widgets / Settings to the App Coordinator.
 #[derive(Debug, Clone)]
 pub enum AppAction {
+    OpenFinder,
     OpenSettings,
     OpenSettingsTab(u8),
     OpenSpotlight,

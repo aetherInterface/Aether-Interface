@@ -31,6 +31,7 @@ static WIN_KEY_DOWN: AtomicBool = AtomicBool::new(false);
 static WIN_COMBO_USED: AtomicBool = AtomicBool::new(false);
 static ALTTAB_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SUPPRESS_NEXT_RBUTTONUP: AtomicBool = AtomicBool::new(false);
+static FINDER_KEY_HELD: AtomicBool = AtomicBool::new(false);
 
 pub struct ShellHooks {
     kbd: Option<HHOOK>,
@@ -141,6 +142,31 @@ unsafe extern "system" fn low_level_keyboard_proc(
                 || (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0;
             let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+
+            // Route Win+E to Aether Finder while the shell hooks are active.
+            if vk == b'E' as u16 {
+                if is_up && FINDER_KEY_HELD.swap(false, Ordering::SeqCst) { return LRESULT(1); }
+                let win_down = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0
+                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0;
+                let host = HOST_HWND_RAW.load(Ordering::Relaxed);
+                if is_down && win_down && !alt_down && !ctrl_down && !shift_down && host != 0
+                    && !IN_FULLSCREEN_GAME.load(Ordering::Relaxed) {
+                    if !FINDER_KEY_HELD.swap(true, Ordering::SeqCst) {
+                        WIN_COMBO_USED.store(true, Ordering::SeqCst);
+                        let mask = [
+                            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0xE8), ..Default::default()
+                            } } },
+                            INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0xE8), dwFlags: KEYEVENTF_KEYUP, ..Default::default()
+                            } } },
+                        ];
+                        let _ = SendInput(&mask, std::mem::size_of::<INPUT>() as i32);
+                        let _ = PostMessageW(HWND(host as *mut _), crate::finder::OPEN_REQUEST, WPARAM(1), LPARAM(0));
+                    }
+                    return LRESULT(1);
+                }
+            }
 
             // --- 1. Custom macOS Sequoia Alt + Tab Switcher ---
             if ALTTAB_HOOK_ENABLED.load(Ordering::Relaxed) {
