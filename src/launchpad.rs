@@ -21,7 +21,7 @@ use crate::config::{tr, AppConfig, DockMaterial};
 use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     accent_contrast_fg, draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel,
-    draw_liquid_glass_rim, draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right,
+    draw_liquid_glass_rim, draw_text_center, draw_text_left, draw_text_right,
     extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
     weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
@@ -100,12 +100,14 @@ pub struct LaunchpadWindow {
 
     all_apps: Vec<IndexedApp>,
     last_indexed_at: Option<Instant>,
+    bg_apps_rx: Option<std::sync::mpsc::Receiver<Vec<IndexedApp>>>,
     filtered: Vec<usize>,
     cat: LaunchpadCat,
     query: String,
     page: usize,
     kb_slot: Option<usize>,
     mouse_local: Option<(f32, f32)>,
+    last_hover_idx: Option<usize>,
     hits: Vec<HitItem>,
     icon_cache: HashMap<String, ID2D1Bitmap>,
     user_name: String,
@@ -167,12 +169,14 @@ impl LaunchpadWindow {
                 last_anim: Instant::now(),
                 all_apps: Vec::new(),
                 last_indexed_at: None,
+                bg_apps_rx: Some(spawn_bg_app_index()),
                 filtered: Vec::new(),
                 cat: LaunchpadCat::All,
                 query: String::new(),
                 page: 0,
                 kb_slot: None,
                 mouse_local: None,
+                last_hover_idx: None,
                 hits: Vec::new(),
                 icon_cache: HashMap::new(),
                 user_name,
@@ -186,6 +190,26 @@ impl LaunchpadWindow {
                 || self.slide_y.abs() > 0.3
                 || (self.cat.index() as f32 - self.cat_pill_idx).abs() > 0.006
                 || self.tiles_animating)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.visible && self.dirty
+    }
+
+    fn poll_bg_apps(&mut self, cfg: Option<&AppConfig>) {
+        if let Some(rx) = self.bg_apps_rx.as_ref() {
+            if let Ok(apps) = rx.try_recv() {
+                self.all_apps = apps;
+                self.last_indexed_at = Some(Instant::now());
+                self.bg_apps_rx = None;
+                if let Some(c) = cfg {
+                    self.rebuild_filtered(c);
+                    if self.visible {
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
     }
 
     pub fn installed_app_names(&mut self) -> Vec<String> {
@@ -217,17 +241,23 @@ impl LaunchpadWindow {
     }
 
     pub fn open(&mut self, cfg: &AppConfig) {
+        self.poll_bg_apps(None);
         let stale = self
             .last_indexed_at
-            .map(|t| t.elapsed() >= std::time::Duration::from_secs(60))
+            .map(|t| t.elapsed() >= std::time::Duration::from_secs(120))
             .unwrap_or(true);
-        if self.all_apps.is_empty() || stale {
+        if self.all_apps.is_empty() {
             self.load_sorted_apps();
+        } else if stale && self.bg_apps_rx.is_none() {
+            // Refresh stale app list asynchronously on a background thread -> 0 ms UI freeze!
+            self.bg_apps_rx = Some(spawn_bg_app_index());
         }
         self.query.clear();
         self.cat = LaunchpadCat::All;
         self.page = 0;
         self.kb_slot = None;
+        self.mouse_local = None;
+        self.last_hover_idx = None;
         self.rebuild_filtered(cfg);
 
         let mon = get_cursor_monitor_rect();
@@ -272,9 +302,9 @@ impl LaunchpadWindow {
         }
         self.visible = false;
         self.mouse_local = None;
+        self.last_hover_idx = None;
         self.hits.clear();
-        self.icon_cache.clear(); // Free ALL cached app icons -> 0.00 MB RAM while closed!
-        self.surface = None;
+        // Keep DCompSurface + extracted icon bitmaps cached (~2.5 MB) so Launchpad re-opens in < 2 ms!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -396,6 +426,7 @@ impl LaunchpadWindow {
     }
 
     pub fn render_if_dirty(&mut self, gfx: &mut GfxContext, cfg: &AppConfig) {
+        self.poll_bg_apps(Some(cfg));
         if !self.visible {
             return;
         }
@@ -598,19 +629,8 @@ impl LaunchpadWindow {
                     bottom: grid_t + (row + 1) as f32 * cell_h - 4.0,
                 };
                 let hov = self.is_hovered(cell) || self.kb_slot == Some(slot);
-                let target_sc = if hov { 1.0 } else { 0.0 };
-                let cur_sc = &mut self.tile_scales[slot];
-                if (target_sc - *cur_sc).abs() > 0.008 {
-                    *cur_sc += (target_sc - *cur_sc) * (1.0 - (-24.0 * dt).exp());
-                    if (target_sc - *cur_sc).abs() <= 0.008 {
-                        *cur_sc = target_sc;
-                    } else {
-                        self.tiles_animating = true;
-                    }
-                } else {
-                    *cur_sc = target_sc;
-                }
-                let sc = *cur_sc;
+                let sc = if hov { 1.0f32 } else { 0.0f32 };
+                self.tile_scales[slot] = sc;
                 if sc > 0.02 {
                     let is_kb = self.kb_slot == Some(slot);
                     if let Some(hb) = solid_brush(
@@ -624,7 +644,7 @@ impl LaunchpadWindow {
                     draw_liquid_glass_rim(&d2d, cell, 16.0, (if is_kb { 0.44 } else { 0.24 }) * sc, 0.08 * sc, 0.14 * sc, 0.95);
                 }
 
-                let ico_sz = 58.0 + sc * 5.0;
+                let ico_sz = 58.0 + sc * 4.5;
                 let lift = sc * 2.5;
                 let icx = (cell.left + cell.right) * 0.5;
                 let ico_r = D2D_RECT_F {
@@ -633,7 +653,21 @@ impl LaunchpadWindow {
                     right: icx + ico_sz * 0.5,
                     bottom: cell.top + 10.0 - lift + ico_sz,
                 };
-                draw_soft_shadow(&d2d, ico_r, ico_sz * 0.23, 8.0, 4.0, 0.44);
+                // Crisp single-pass contact shadow (eliminates 96+ redundant shadow passes per frame!)
+                if let Some(sh) = solid_brush(&d2d, rgba(0, 0, 0, 0.30)) {
+                    let sr = D2D_RECT_F {
+                        left: ico_r.left - 1.5,
+                        top: ico_r.top + 3.5,
+                        right: ico_r.right + 1.5,
+                        bottom: ico_r.bottom + 5.0,
+                    };
+                    unsafe {
+                        d2d.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: sr, radiusX: ico_sz * 0.25, radiusY: ico_sz * 0.25 },
+                            &sh,
+                        );
+                    }
+                }
 
                 let app = &self.all_apps[app_idx];
                 if let Some(bmp) = self.icon_cache.get(&app.icon_path) {
@@ -794,10 +828,7 @@ impl LaunchpadWindow {
         }
 
         if let Some(s) = self.surface.as_ref() {
-            unsafe {
-                let _ = s.d2d.EndDraw(None, None);
-            }
-            s.present_cached_pos_alpha(self.anchor_x, cur_y, alpha_u8);
+            s.end_draw_and_present_pos_alpha(self.anchor_x, cur_y, alpha_u8);
         }
     }
 
@@ -822,9 +853,13 @@ impl LaunchpadWindow {
             WM_MOUSEMOVE => {
                 let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
-                let prev = self.mouse_local;
                 self.mouse_local = Some((lx, ly));
-                if prev != self.mouse_local {
+                // Redraw ONLY when the hovered app tile or button actually changes!
+                let hov = self.hits.iter().position(|h| {
+                    lx >= h.rect.left && lx <= h.rect.right && ly >= h.rect.top && ly <= h.rect.bottom
+                });
+                if hov != self.last_hover_idx {
+                    self.last_hover_idx = hov;
                     self.kb_slot = None;
                     self.dirty = true;
                 }
@@ -1071,6 +1106,23 @@ unsafe extern "system" fn launchpad_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+fn spawn_bg_app_index() -> std::sync::mpsc::Receiver<Vec<IndexedApp>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = std::thread::Builder::new()
+        .name("aether-launchpad-index".into())
+        .spawn(move || {
+            let mut apps = index_installed_apps();
+            apps.sort_by(|a, b| {
+                let pa = app_launchpad_priority(a);
+                let pb = app_launchpad_priority(b);
+                pa.cmp(&pb)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+            let _ = tx.send(apps);
+        });
+    rx
 }
 
 fn app_launchpad_priority(app: &IndexedApp) -> u8 {

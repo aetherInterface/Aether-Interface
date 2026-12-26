@@ -499,6 +499,7 @@ impl LockScreenWindow {
         let dy_px = slide_y_px.round() as i32;
 
         // 1. Only re-render Direct2D DIB bitmaps when visual CONTENT actually changed (rare!)
+        let drew_new_dib = self.content_dirty;
         if self.content_dirty {
             self.content_dirty = false;
             self.present_dirty = true;
@@ -506,11 +507,15 @@ impl LockScreenWindow {
             self.render_secondary_bitmaps(gfx, cfg, &lt);
         }
 
-        // 2. Ultra-fast GPU Compositor presentation across ALL connected monitors (~0.05 ms/monitor = locked 240 FPS!)
+        // 2. Ultra-fast GPU Compositor presentation across ALL connected monitors (~0.02 ms/monitor = locked 240 FPS!)
         if self.present_dirty {
             self.present_dirty = false;
             if let Some(s) = self.surface.as_ref() {
-                s.present_cached_pos_alpha(self.primary_rect.left, self.primary_rect.top + dy_px, alpha_u8);
+                if drew_new_dib {
+                    s.present_dib_pos_alpha(self.primary_rect.left, self.primary_rect.top + dy_px, alpha_u8);
+                } else {
+                    s.present_cached_pos_alpha(self.primary_rect.left, self.primary_rect.top + dy_px, alpha_u8);
+                }
             }
             for sec in &self.secondary {
                 // Scale vertical glide proportionally to each secondary monitor's height!
@@ -519,7 +524,11 @@ impl LockScreenWindow {
                 } else {
                     dy_px
                 };
-                sec.surface.present_cached_pos_alpha(sec.rect.left, sec.rect.top + sec_dy, alpha_u8);
+                if drew_new_dib {
+                    sec.surface.present_dib_pos_alpha(sec.rect.left, sec.rect.top + sec_dy, alpha_u8);
+                } else {
+                    sec.surface.present_cached_pos_alpha(sec.rect.left, sec.rect.top + sec_dy, alpha_u8);
+                }
             }
         }
     }

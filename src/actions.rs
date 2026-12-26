@@ -318,7 +318,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                         app.cfg.macos_alt_tab = true;
                         app.cfg.alttab_live_previews = true;
                         app.cfg.custom_desktop_menu = true;
-                        app.cfg.show_tray_capsule = true;
+                        app.cfg.show_tray_capsule = false;
                         app.cfg.iphone_lock_screen = true;
                         app.cfg.lock_clock_style = LockClockStyle::LiquidGlass;
                         app.cfg.dock_material = DockMaterial::LiquidGlass;
@@ -381,13 +381,14 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.cfg.hide_taskbar = !app.cfg.hide_taskbar;
                 app.cfg.save();
                 if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area);
+                    hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
                     app.island.show_toast(
                         tr(app.cfg.language, "Barra de Windows oculta", "Windows Taskbar hidden").into(),
                         [56, 189, 248],
                     );
                 } else {
                     restore_windows_taskbar();
+                    if app.cfg.show_menu_bar { apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg)); }
                     app.island.show_toast(
                         tr(app.cfg.language, "Barra de Windows visible", "Windows Taskbar restored").into(),
                         [48, 209, 88],
@@ -577,13 +578,14 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
             }
             AppAction::ApplyConfigChanges => {
                 if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area);
+                    hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
                 } else {
                     restore_windows_taskbar();
+                    if app.cfg.show_menu_bar { apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg)); }
                 }
+                app.menu_bar.sync_config(&app.cfg);
                 app.island.reposition(&app.cfg);
                 app.island.mark_dirty();
-                app.menu_bar.sync_config(&app.cfg);
                 set_start_with_windows(app.cfg.start_with_windows);
                 app.dock.sync_layout(&app.cfg);
                 app.dock.refresh_apps(&app.gfx, &app.cfg);

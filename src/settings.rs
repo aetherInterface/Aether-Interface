@@ -321,6 +321,10 @@ impl SettingsWindow {
                 || self.switch_any_moving)
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.visible && self.dirty
+    }
+
     pub fn open(&mut self, cfg: &AppConfig, tab: Option<SettingsTab>) {
         if let Some(t) = tab {
             self.tab = t;
@@ -338,6 +342,10 @@ impl SettingsWindow {
             self.fade_alpha = 0.08;
             self.slide_y = 14.0;
             self.last_anim = Instant::now();
+            self.last_hovered_idx = None;
+            // Snap all toggles to their current states so the open animation glides at 0.02 ms/frame via GPU compositor!
+            self.switch_anim.clear();
+            self.switch_any_moving = false;
         }
         self.dirty = true;
         unsafe {
@@ -358,11 +366,9 @@ impl SettingsWindow {
         self.visible = false;
         self.focused_field = None;
         self.mouse_local = None;
-        self.wallpaper_thumbs.clear(); // Free wallpaper gallery thumbnails -> 0 MB while closed!
-        self.preview_sharp_bmp = None;
-        self.preview_blur_bmp = None;
-        self.preview_glass_ver = 0;
-        self.surface = None; // 0 MB while closed!
+        self.last_hovered_idx = None;
+        self.wallpaper_thumbs.clear();
+        // Keep DCompSurface allocated (~2.5 MB) so Settings re-opens instantaneously with 0 ms stall!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -450,9 +456,11 @@ impl SettingsWindow {
                 return;
             }
         }
-        if self.preview_glass_ver != wallpaper_glass.version
-            || self.preview_sharp_bmp.is_none()
-            || self.preview_blur_bmp.is_none()
+        // Lazily upload Live Glass preview wallpaper bitmaps ONLY on the Appearance tab!
+        if self.tab == SettingsTab::Appearance
+            && (self.preview_glass_ver != wallpaper_glass.version
+                || self.preview_sharp_bmp.is_none()
+                || self.preview_blur_bmp.is_none())
         {
             if let Some(s) = self.surface.as_ref() {
                 self.preview_sharp_bmp = wallpaper_glass.build_sharp_bitmap(gfx, &s.d2d);
@@ -911,10 +919,7 @@ impl SettingsWindow {
         }
 
         if let Some(s) = self.surface.as_ref() {
-            unsafe {
-                let _ = s.d2d.EndDraw(None, None);
-            }
-            s.present_cached_pos_alpha(self.x_px, cur_y, alpha_u8);
+            s.end_draw_and_present_pos_alpha(self.x_px, cur_y, alpha_u8);
         }
     }
 

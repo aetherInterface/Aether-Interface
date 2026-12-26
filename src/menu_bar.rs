@@ -76,6 +76,7 @@ pub struct MenuBarWindow {
     pub visible: bool,
     hidden_for_fs: bool,
     slid_hidden: bool,
+    z_order_synced: bool,
     hide_progress: f32,
     reveal_until: Option<Instant>,
     last_frame: Instant,
@@ -84,6 +85,7 @@ pub struct MenuBarWindow {
     last_minute: u16,
     last_state_key: (u8, bool, bool, u8),
     mouse_local: Option<(f32, f32)>,
+    last_hover_idx: Option<usize>,
     hits: Vec<(D2D_RECT_F, BarHit)>,
     dirty: bool,
 }
@@ -136,6 +138,7 @@ impl MenuBarWindow {
                 visible: cfg.show_menu_bar,
                 hidden_for_fs: false,
                 slid_hidden: false,
+                z_order_synced: false,
                 hide_progress: 0.0,
                 reveal_until: None,
                 last_frame: Instant::now(),
@@ -143,6 +146,7 @@ impl MenuBarWindow {
                 last_minute: 99,
                 last_state_key: (255, false, false, 255),
                 mouse_local: None,
+                last_hover_idx: None,
                 hits: Vec::new(),
                 dirty: true,
             };
@@ -158,6 +162,22 @@ impl MenuBarWindow {
 
     pub fn is_animating(&self) -> bool {
         self.visible && !self.hidden_for_fs && self.hide_progress > 0.01 && self.hide_progress < 0.99
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.visible && !self.hidden_for_fs && !self.slid_hidden && self.dirty
+    }
+
+    pub fn reserved_top_px(&self, cfg: &AppConfig) -> i32 {
+        if cfg.show_menu_bar {
+            self.h_px as i32
+        } else {
+            0
+        }
+    }
+
+    pub fn bar_height_px(&self) -> i32 {
+        self.h_px as i32
     }
 
     pub fn mark_dirty(&mut self) {
@@ -198,6 +218,7 @@ impl MenuBarWindow {
         if let Some(s) = self.surface.as_mut() {
             let _ = s.resize_if_needed(w_px, h_px, dpi);
         }
+        self.z_order_synced = false;
         let show_flag = if self.visible && !self.hidden_for_fs {
             SWP_SHOWWINDOW
         } else {
@@ -214,6 +235,38 @@ impl MenuBarWindow {
                 SWP_NOACTIVATE | show_flag,
             );
         }
+    }
+
+    /// Guarantees the Dynamic Island ALWAYS floats strictly ABOVE the Menu Bar in z-order.
+    fn place_below_island(&mut self, island_hwnd: HWND) {
+        if island_hwnd.0.is_null() {
+            return;
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                island_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | SWP_NOACTIVATE,
+            );
+            let _ = SetWindowPos(
+                self.hwnd,
+                island_hwnd,
+                0,
+                0,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                    | SWP_NOACTIVATE,
+            );
+        }
+        self.z_order_synced = true;
     }
 
     pub fn tick_and_render(
@@ -235,26 +288,17 @@ impl MenuBarWindow {
             let cmd = if self.hidden_for_fs { SW_HIDE } else { SW_SHOWNOACTIVATE };
             unsafe {
                 let _ = ShowWindow(self.hwnd, cmd);
-                if !self.hidden_for_fs && !island_hwnd.0.is_null() {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        island_hwnd,
-                        0,
-                        0,
-                        0,
-                        0,
-                        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                            | SWP_NOACTIVATE,
-                    );
-                }
             }
             if !self.hidden_for_fs {
+                self.place_below_island(island_hwnd);
                 self.mark_dirty();
             }
         }
         if self.hidden_for_fs {
             return;
+        }
+        if !self.z_order_synced {
+            self.place_below_island(island_hwnd);
         }
 
         let now = Instant::now();
@@ -273,9 +317,13 @@ impl MenuBarWindow {
             && pt.x <= mon.right
             && pt.y >= mon.top
             && pt.y <= mon.top + self.h_px as i32 + 2;
-        let near_top = pt.y <= mon.top + 3 && pt.x >= mon.left && pt.x <= mon.right;
+        // When an overlapping window occupies y=0..30, NEVER reveal the Menu Bar when the user moves
+        // their cursor toward the top-right Minimize / Maximize / Close buttons!
+        let close_btn_safe_x = mon.right - (185.0 * self.dpi_scale).round() as i32;
+        let near_top_safe =
+            pt.y <= mon.top + 3 && pt.x >= mon.left && pt.x < close_btn_safe_x;
 
-        if near_top || (self.hide_progress < 0.5 && in_bar) {
+        if near_top_safe || (self.hide_progress < 0.5 && in_bar && (!overlap_top || pt.x < close_btn_safe_x)) {
             self.reveal_until = Some(now + Duration::from_millis(650));
         }
         let revealed = self.reveal_until.map(|t| now < t).unwrap_or(false);
@@ -300,21 +348,9 @@ impl MenuBarWindow {
             let cmd = if self.slid_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
             unsafe {
                 let _ = ShowWindow(self.hwnd, cmd);
-                if !self.slid_hidden && !island_hwnd.0.is_null() {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        island_hwnd,
-                        0,
-                        0,
-                        0,
-                        0,
-                        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                            | SWP_NOACTIVATE,
-                    );
-                }
             }
             if !self.slid_hidden {
+                self.place_below_island(island_hwnd);
                 self.mark_dirty();
             }
         }
@@ -640,8 +676,7 @@ impl MenuBarWindow {
         self.hits.push((tr_r, BarHit::TrayChevron));
 
         if let Some(s) = self.surface.as_ref() {
-            unsafe { let _ = s.d2d.EndDraw(None, None); }
-            s.present_cached_pos_alpha(self.mon_rect.left, cur_y, alpha);
+            s.end_draw_and_present_pos_alpha(self.mon_rect.left, cur_y, alpha);
         }
     }
 
@@ -664,7 +699,13 @@ impl MenuBarWindow {
         match msg {
             WM_MOUSEMOVE => {
                 self.mouse_local = Some((lx, ly));
-                self.dirty = true;
+                let hov = self.hits.iter().position(|(r, _)| {
+                    lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom
+                });
+                if hov != self.last_hover_idx {
+                    self.last_hover_idx = hov;
+                    self.dirty = true;
+                }
             }
             WM_MOUSEWHEEL => {
                 let delta = ((wparam.0 >> 16) as u16 as i16) as i32;

@@ -280,6 +280,10 @@ impl SpotlightWindow {
             && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.3 || self.sel_pill_moving)
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.visible && self.dirty
+    }
+
     /// Fuzzy-matches any installed Start Menu / Desktop app by voice query (used by Siri "abre <app>").
     pub fn find_installed_app(&mut self, query: &str) -> Option<(String, String, String)> {
         if self.apps.is_empty() {
@@ -378,10 +382,9 @@ impl SpotlightWindow {
             return;
         }
         self.visible = false;
-        self.surface = None; // 0 MB RAM while closed!
+        // Keep DCompSurface + icon cache allocated so Spotlight re-opens in < 2 ms!
         self.backdrop_bmp = None;
         self.backdrop_pixels = None;
-        self.icon_cache.clear();
         self.user_files.clear();
         self.file_search.request(None);
         unsafe {
@@ -1910,10 +1913,7 @@ impl SpotlightWindow {
         );
 
         if let Some(s) = self.surface.as_ref() {
-            unsafe {
-                let _ = s.d2d.EndDraw(None, None);
-            }
-            s.present_cached_pos_alpha(self.anchor_x, cur_y, alpha_u8);
+            s.end_draw_and_present_pos_alpha(self.anchor_x, cur_y, alpha_u8);
         }
     }
 

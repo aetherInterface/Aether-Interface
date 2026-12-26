@@ -717,8 +717,7 @@ impl DockHoverPreview {
 
         if let Some(s) = self.surface.as_ref() {
             let dy = self.win_y + (self.slide_y * self.dpi_scale).round() as i32;
-            unsafe { let _ = s.d2d.EndDraw(None, None); }
-            s.present_cached_pos_alpha(
+            s.end_draw_and_present_pos_alpha(
                 self.win_x,
                 dy,
                 (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8,

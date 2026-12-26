@@ -406,8 +406,7 @@ impl OsdHudWindow {
         }
 
         if let Some(s) = self.surface.as_ref() {
-            unsafe { let _ = s.d2d.EndDraw(None, None); }
-            s.present_cached_pos_alpha(self.anchor_x, dy, a_u8);
+            s.end_draw_and_present_pos_alpha(self.anchor_x, dy, a_u8);
         }
     }
 }

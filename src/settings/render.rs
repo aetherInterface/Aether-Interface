@@ -1198,7 +1198,7 @@ impl SettingsWindow {
             ("Ctrl + Alt + N", tr(lang, "Centro de Control iOS 26", "iOS 26 Control Center")),
             ("Ctrl+Alt+Space", tr(lang, "Asistente por voz «Oye Siri»", "«Hey Siri» Voice Assistant")),
             ("Alt + Tab", tr(lang, "Cambiar apps con Vista en Vivo", "Live GPU Preview Switcher")),
-            ("Ctrl + Alt + L", tr(lang, "Bloquear Windows · ←→↑↓ Encajar", "Lock Windows · ←→↑↓ Snap")),
+            ("Ctrl + Alt + L", tr(lang, "Bloqueo iPhone · ←→↑↓ Encajar", "Lock Windows · ←→↑↓ Snap")),
         ];
         let col_w = (w - 32.0) * 0.5;
         for (i, (key, desc)) in shortcuts.iter().enumerate() {

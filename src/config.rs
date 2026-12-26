@@ -481,7 +481,7 @@ impl Default for AppConfig {
             macos_alt_tab: true,
             alttab_live_previews: true,
             custom_desktop_menu: true,
-            show_tray_capsule: true,
+            show_tray_capsule: false,
             show_menu_bar: true,
             show_osd_hud: true,
             snap_zones_enabled: true,

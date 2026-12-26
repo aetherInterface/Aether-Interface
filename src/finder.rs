@@ -266,6 +266,9 @@ impl FinderWindow {
     pub fn is_visible(&self) -> bool {
         self.visible
     }
+    pub fn is_dirty(&self) -> bool {
+        self.visible && self.dirty
+    }
     pub fn is_busy(&self) -> bool {
         self.busy
     }

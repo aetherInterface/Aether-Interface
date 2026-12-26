@@ -186,6 +186,7 @@ impl TrayCapsuleWindow {
             let _ = ShowWindow(pop_hwnd, SW_HIDE);
 
             let dpi = get_dpi_scale(hwnd);
+            let show_cap = cfg.show_tray_capsule && !cfg.show_menu_bar;
             let mut this = Self {
                 hwnd,
                 surface: None,
@@ -196,7 +197,7 @@ impl TrayCapsuleWindow {
                 h_dip: CAPSULE_H + CAPSULE_PAD * 2.0,
                 w_px: 0,
                 h_px: 0,
-                visible: cfg.show_tray_capsule,
+                visible: show_cap,
                 hidden_for_fs: false,
                 dirty: true,
                 mouse_local: None,
@@ -220,7 +221,7 @@ impl TrayCapsuleWindow {
                 last_pop_refresh: Instant::now() - Duration::from_secs(10),
             };
             this.reposition(cfg, false);
-            if cfg.show_tray_capsule {
+            if show_cap {
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             } else {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -233,6 +234,10 @@ impl TrayCapsuleWindow {
         self.pop_visible && self.pop_fade < 0.995
     }
 
+    pub fn is_dirty(&self) -> bool {
+        (self.visible && !self.hidden_for_fs && self.dirty) || (self.pop_visible && self.pop_dirty)
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
         if self.pop_visible {
@@ -241,7 +246,8 @@ impl TrayCapsuleWindow {
     }
 
     pub fn sync_config(&mut self, cfg: &AppConfig) {
-        let want = cfg.show_tray_capsule;
+        // When the macOS top Menu Bar is enabled, keep only the top bar and hide the redundant bottom-right tray pill!
+        let want = cfg.show_tray_capsule && !cfg.show_menu_bar;
         if want != self.visible {
             self.visible = want;
             if !want {
@@ -323,7 +329,12 @@ impl TrayCapsuleWindow {
         let pw_px = ((POPOVER_W + POPOVER_PAD * 2.0) * dpi).round() as i32;
         let ph_px = ((POPOVER_H + POPOVER_PAD * 2.0) * dpi).round() as i32;
         let px = (mon.right - pw_px - (6.0 * dpi).round() as i32).max(mon.left + 8);
-        let py = (self.win_y - ph_px + (2.0 * dpi).round() as i32).max(mon.top + 32);
+        // When opened from the top Menu Bar (`«`) while bottom capsule is hidden, anchor cleanly BELOW top Menu Bar!
+        let py = if self.visible {
+            (self.win_y - ph_px + (2.0 * dpi).round() as i32).max(mon.top + 32)
+        } else {
+            (mon.top + (34.0 * dpi).round() as i32).min(mon.bottom - ph_px - 8)
+        };
 
         self.pop_visible = true;
         self.pop_fade = 0.08;
@@ -371,7 +382,7 @@ impl TrayCapsuleWindow {
         is_true_fullscreen: bool,
         own_pid: u32,
     ) {
-        if !self.visible {
+        if !self.visible && !self.pop_visible {
             return;
         }
 
@@ -380,10 +391,12 @@ impl TrayCapsuleWindow {
             self.hidden_for_fs = is_true_fullscreen;
             if self.hidden_for_fs {
                 self.close_popover();
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                if self.visible {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
                 }
-            } else {
+            } else if self.visible {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 }
@@ -394,49 +407,51 @@ impl TrayCapsuleWindow {
             return;
         }
 
-        if self.mouse_local.is_some() {
-            let mut pt = POINT::default();
-            unsafe {
-                let _ = GetCursorPos(&mut pt);
+        if self.visible {
+            if self.mouse_local.is_some() {
+                let mut pt = POINT::default();
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                }
+                if pt.x < self.win_x
+                    || pt.x > self.win_x + self.w_px as i32
+                    || pt.y < self.win_y
+                    || pt.y > self.win_y + self.h_px as i32
+                {
+                    self.mouse_local = None;
+                    self.dirty = true;
+                }
             }
-            if pt.x < self.win_x
-                || pt.x > self.win_x + self.w_px as i32
-                || pt.y < self.win_y
-                || pt.y > self.win_y + self.h_px as i32
+
+            if cfg.hide_taskbar != self.last_hide_taskbar
+                || (live.telemetry.has_battery != (self.w_dip > 305.0))
             {
-                self.mouse_local = None;
+                self.reposition(cfg, live.telemetry.has_battery);
+            }
+
+            let lt = unsafe { GetLocalTime() };
+            let vol_pct = (live.master_volume * 100.0).round().clamp(0.0, 100.0) as u8;
+            let bat_val = if live.telemetry.has_battery {
+                live.telemetry.battery_pct
+            } else {
+                255
+            };
+            let vol_key = (vol_pct, live.master_muted, bat_val, live.telemetry.is_charging);
+            let net_active = live.telemetry.net_down_kbps > 6.0 || live.telemetry.net_up_kbps > 6.0;
+            if lt.wMinute != self.last_minute
+                || vol_key != self.last_vol_key
+                || net_active != self.last_net_active
+            {
+                self.last_minute = lt.wMinute;
+                self.last_vol_key = vol_key;
+                self.last_net_active = net_active;
                 self.dirty = true;
             }
-        }
 
-        if cfg.hide_taskbar != self.last_hide_taskbar
-            || (live.telemetry.has_battery != (self.w_dip > 305.0))
-        {
-            self.reposition(cfg, live.telemetry.has_battery);
-        }
-
-        let lt = unsafe { GetLocalTime() };
-        let vol_pct = (live.master_volume * 100.0).round().clamp(0.0, 100.0) as u8;
-        let bat_val = if live.telemetry.has_battery {
-            live.telemetry.battery_pct
-        } else {
-            255
-        };
-        let vol_key = (vol_pct, live.master_muted, bat_val, live.telemetry.is_charging);
-        let net_active = live.telemetry.net_down_kbps > 6.0 || live.telemetry.net_up_kbps > 6.0;
-        if lt.wMinute != self.last_minute
-            || vol_key != self.last_vol_key
-            || net_active != self.last_net_active
-        {
-            self.last_minute = lt.wMinute;
-            self.last_vol_key = vol_key;
-            self.last_net_active = net_active;
-            self.dirty = true;
-        }
-
-        if self.dirty {
-            self.dirty = false;
-            self.render_capsule(gfx, cfg, live, lt);
+            if self.dirty {
+                self.dirty = false;
+                self.render_capsule(gfx, cfg, live, lt);
+            }
         }
 
         if self.pop_visible {

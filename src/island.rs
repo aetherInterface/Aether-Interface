@@ -415,6 +415,10 @@ impl IslandWindow {
         self.animating
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.visible && !self.hidden_for_fs && self.dirty
+    }
+
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }

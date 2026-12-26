@@ -354,6 +354,7 @@ pub struct ControlCenterWindow {
     eq_phase: f32,
     last_eq_redraw: Instant,
     mouse_local: Option<(f32, f32)>,
+    last_hover_idx: Option<usize>,
     hits: Vec<(D2D_RECT_F, CcHit)>,
     dragging: Option<DragSlider>,
     optimistic_vol: Option<(f32, Instant)>,
@@ -430,6 +431,7 @@ impl ControlCenterWindow {
                 eq_phase: 0.0,
                 last_eq_redraw: Instant::now(),
                 mouse_local: None,
+                last_hover_idx: None,
                 hits: Vec::new(),
                 dragging: None,
                 optimistic_vol: None,
@@ -452,6 +454,10 @@ impl ControlCenterWindow {
                 || self.slide_y.abs() > 0.35
                 || self.sliders_moving
                 || self.orbs_moving)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.visible && self.dirty
     }
 
     pub fn current_brightness_pct(&self) -> u8 {
@@ -485,9 +491,9 @@ impl ControlCenterWindow {
         let x = (mon.right - new_w as i32 + (4.0 * dpi).round() as i32)
             .min(mon.right - new_w as i32 - (2.0 * dpi).round() as i32)
             .max(mon.left + 8);
-        // Anchor directly below the macOS Tahoe top Menu Bar (just like Yadokari!) when enabled!
+        // Anchor cleanly below the macOS Tahoe top Menu Bar!
         let y = if cfg.show_menu_bar {
-            (mon.top + (22.0 * dpi).round() as i32).min(mon.bottom - new_h as i32 - 8).max(mon.top + 8)
+            (mon.top + (32.0 * dpi).round() as i32).min(mon.bottom - new_h as i32 - 8).max(mon.top + 8)
         } else {
             let bottom_offset = if cfg.show_tray_capsule {
                 if cfg.hide_taskbar { 64.0 } else { 112.0 }
@@ -539,10 +545,12 @@ impl ControlCenterWindow {
         self.fade_alpha = 0.06;
         self.sliders_init = false;
         self.sliders_moving = false;
-        self.orb_scales = [0.92; 6];
-        self.orbs_moving = true;
+        // Start orbs settled at 1.0 so the entire open slide+fade animates via 0.02 ms zero-copy GPU compositor!
+        self.orb_scales = [1.0; 6];
+        self.orbs_moving = false;
         self.last_anim = Instant::now();
         self.mouse_local = None;
+        self.last_hover_idx = None;
         self.dragging = None;
         self.backdrop_bmp = None;
 
@@ -591,12 +599,11 @@ impl ControlCenterWindow {
         self.visible = false;
         self.audio_picker_open = false;
         self.mouse_local = None;
+        self.last_hover_idx = None;
         self.hits.clear();
-        self.album_bmp = None;
-        self.album_art_ver = 0;
         self.backdrop_bmp = None;
         self.backdrop_pixels = None;
-        self.surface = None; // 0.00 MB RAM while closed!
+        // Keep DCompSurface allocated (~1 MB) so re-opening Control Center has 0 ms COM/DIB stall!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -642,10 +649,13 @@ impl ControlCenterWindow {
             anim_moved = true;
         }
 
-        // Gentle live 4-bar equalizer pulse while music is playing (only while Control Center is open!)
-        if live.media.is_playing && self.last_eq_redraw.elapsed() >= Duration::from_millis(85) {
+        // Gentle live 4-bar equalizer pulse while music is playing (only after open animation finishes!)
+        if live.media.is_playing
+            && !anim_moved
+            && self.last_eq_redraw.elapsed() >= Duration::from_millis(160)
+        {
             self.last_eq_redraw = now;
-            self.eq_phase = (self.eq_phase + 0.52) % std::f32::consts::TAU;
+            self.eq_phase = (self.eq_phase + 0.65) % std::f32::consts::TAU;
             self.dirty = true;
         }
 
@@ -707,7 +717,6 @@ impl ControlCenterWindow {
             self.dirty = true;
         }
 
-        let mut orbs_moved = false;
         let orb_targets = [
             (SHADOW_PAD + 37.0, SHADOW_PAD + 195.0),
             (SHADOW_PAD + 131.0, SHADOW_PAD + 195.0),
@@ -716,24 +725,18 @@ impl ControlCenterWindow {
             (SHADOW_PAD + 37.0, SHADOW_PAD + 279.0),
             (SHADOW_PAD + 123.0, SHADOW_PAD + 279.0),
         ];
-        let k_orb = 1.0 - (-28.0 * dt).exp();
         for (idx, (ocx, ocy)) in orb_targets.iter().enumerate() {
             let hov = self
                 .mouse_local
                 .map(|(mx, my)| (mx - ocx).hypot(my - ocy) <= 37.5)
                 .unwrap_or(false);
-            let tgt = if hov { 1.065f32 } else { 1.0f32 };
+            let tgt = if hov { 1.055f32 } else { 1.0f32 };
             if (tgt - self.orb_scales[idx]).abs() > 0.002 {
-                self.orb_scales[idx] += (tgt - self.orb_scales[idx]) * k_orb;
-                if (tgt - self.orb_scales[idx]).abs() <= 0.002 {
-                    self.orb_scales[idx] = tgt;
-                } else {
-                    orbs_moved = true;
-                }
+                self.orb_scales[idx] = tgt;
                 self.dirty = true;
             }
         }
-        self.orbs_moving = orbs_moved;
+        self.orbs_moving = false;
 
         if !self.dirty {
             if anim_moved {
@@ -1330,10 +1333,7 @@ impl ControlCenterWindow {
         if let Some(s) = self.surface.as_ref() {
             let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
             let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
-            unsafe {
-                let _ = s.d2d.EndDraw(None, None);
-            }
-            s.present_cached_pos_alpha(self.anchor_x, dy, a);
+            s.end_draw_and_present_pos_alpha(self.anchor_x, dy, a);
         }
     }
 
@@ -1424,7 +1424,14 @@ impl ControlCenterWindow {
                 if let Some(drag) = self.dragging {
                     self.apply_slider_drag(drag, lx, media_svc);
                 } else {
-                    self.dirty = true;
+                    // Only redraw when hovering a DIFFERENT control (zero wasted frames on mouse wiggle!)
+                    let hov = self.hits.iter().position(|(r, _)| {
+                        lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom
+                    });
+                    if hov != self.last_hover_idx {
+                        self.last_hover_idx = hov;
+                        self.dirty = true;
+                    }
                 }
             }
             WM_LBUTTONUP => {

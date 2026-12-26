@@ -108,7 +108,7 @@ use crate::quick_look::QuickLookWindow;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
-    capture_primary_screen_png_and_clipboard, cleanup_legacy_aether_cache, collect_open_windows,
+    apply_primary_work_area, capture_primary_screen_png_and_clipboard, cleanup_legacy_aether_cache, collect_open_windows,
     copy_text_to_clipboard, empty_recycle_bin, enforce_desktop_icons_hidden_if_enabled,
     enforce_taskbar_hidden_if_enabled, focus_window_hwnd, foreground_top_bar_info,
     get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
@@ -748,7 +748,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         if app.is_true_fullscreen {
             app.overlap_top_bar = true;
         } else {
-            let (aname, ov_top) = foreground_top_bar_info(app.own_pid);
+            let (aname, ov_top) = foreground_top_bar_info(app.own_pid, app.menu_bar.bar_height_px());
             app.active_app_name = aname;
             app.overlap_top_bar = ov_top;
         }
@@ -762,7 +762,9 @@ fn tick_frame(app: &mut AppState) -> bool {
             if cur_primary != app.last_primary_mon {
                 app.last_primary_mon = cur_primary;
                 if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area);
+                    hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
+                } else if app.cfg.show_menu_bar {
+                    apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg));
                 }
                 app.dock.sync_layout(&app.cfg);
                 app.island.reposition(&app.cfg);
@@ -1087,6 +1089,28 @@ fn is_any_animating() -> bool {
     })
 }
 
+/// Returns true whenever ANY interactive overlay has a pending repaint (`dirty == true`),
+/// eliminating the 50 ms (`20 FPS`) `TIMER_IDLE_ID` input-to-render lag while keeping 0.0% idle CPU!
+fn is_any_dirty() -> bool {
+    APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|o| {
+                o.as_ref().map(|a| {
+                    a.settings.is_dirty()
+                        || a.launchpad.is_dirty()
+                        || a.control_center.is_dirty()
+                        || a.spotlight.is_dirty()
+                        || a.menu_bar.is_dirty()
+                        || a.tray_capsule.is_dirty()
+                        || a.island.is_dirty()
+                        || a.finder.is_dirty()
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
 unsafe extern "system" fn host_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -1108,7 +1132,9 @@ unsafe extern "system" fn host_wnd_proc(
                 if let Some(app) = opt.as_deref_mut() {
                     app.tray.reinstall();
                     if app.cfg.hide_taskbar {
-                        hide_windows_taskbar(app.cfg.reclaim_work_area);
+                        hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
+                    } else if app.cfg.show_menu_bar {
+                        apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg));
                     }
                     if app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons {
                         set_desktop_icons_visible(false);
@@ -1464,7 +1490,9 @@ unsafe extern "system" fn host_wnd_proc(
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
                         if app.cfg.hide_taskbar {
-                            hide_windows_taskbar(app.cfg.reclaim_work_area);
+                            hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
+                        } else if app.cfg.show_menu_bar {
+                            apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg));
                         }
                         app.dock.sync_layout(&app.cfg);
                         app.island.reposition(&app.cfg);
@@ -1801,7 +1829,9 @@ fn main() {
     let media_svc = MediaAudioService::start();
 
     if cfg.hide_taskbar {
-        hide_windows_taskbar(cfg.reclaim_work_area);
+        hide_windows_taskbar(cfg.reclaim_work_area, menu_bar.reserved_top_px(&cfg));
+    } else if cfg.show_menu_bar {
+        apply_primary_work_area(false, menu_bar.reserved_top_px(&cfg));
     }
     if cfg.hide_desktop_icons || cfg.macos_desktop_icons {
         set_desktop_icons_visible(false);
@@ -1919,7 +1949,7 @@ fn main() {
         let mut high_res_active = false;
 
         while !quit {
-            if is_any_animating() || benchmark_mode {
+            if is_any_animating() || is_any_dirty() || benchmark_mode {
                 if !high_res_active {
                     timeBeginPeriod(1);
                     high_res_active = true;

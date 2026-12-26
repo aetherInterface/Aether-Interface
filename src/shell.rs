@@ -492,8 +492,49 @@ fn find_all_taskbars() -> Vec<HWND> {
     list
 }
 
-/// Completely hides the original Windows taskbar(s) and reclaims full screen work area.
-pub fn hide_windows_taskbar(reclaim_work_area: bool) {
+/// Applies primary monitor work area so maximized apps reclaim the hidden Windows taskbar
+/// at the bottom AND optionally sit cleanly BELOW the macOS top Menu Bar (`top_bar_reserve_px`),
+/// guaranteeing Minimize / Maximize / Close buttons are NEVER covered!
+pub fn apply_primary_work_area(reclaim_bottom: bool, top_bar_reserve_px: i32) {
+    let orig = {
+        let mut orig_guard = ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
+        if orig_guard.is_none() {
+            if let Some(prev) = RecoveryState::load() {
+                let r = prev.original_work_area;
+                *orig_guard = Some(RECT {
+                    left: r[0],
+                    top: r[1],
+                    right: r[2],
+                    bottom: r[3],
+                });
+            } else {
+                *orig_guard = Some(get_primary_work_area());
+            }
+        }
+        orig_guard.unwrap_or_else(get_primary_work_area)
+    };
+    let mut mon = get_primary_monitor_rect();
+    let top_pad = top_bar_reserve_px.clamp(0, 64);
+    mon.top = (mon.top + top_pad).min(mon.bottom - 480);
+    if reclaim_bottom {
+        // Leave a 1px bottom safety margin behind the Dock so maximized apps never trigger
+        // Wallpaper Engine's "Other application fullscreen -> Stop" across monitors!
+        mon.bottom = (mon.bottom - 1).max(mon.top + 480);
+    } else {
+        mon.bottom = orig.bottom.max(mon.top + 480);
+    }
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut mon as *mut _ as *mut _),
+            SPIF_SENDCHANGE,
+        );
+    }
+}
+
+/// Completely hides the original Windows taskbar(s) and reclaims work area while reserving top Menu Bar space.
+pub fn hide_windows_taskbar(reclaim_work_area: bool, top_bar_reserve_px: i32) {
     let mut orig_guard = ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
     if orig_guard.is_none() {
         if let Some(prev) = RecoveryState::load() {
@@ -526,19 +567,9 @@ pub fn hide_windows_taskbar(reclaim_work_area: bool) {
         for hwnd in find_all_taskbars() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        if reclaim_work_area {
-            let mut mon = get_primary_monitor_rect();
-            // Leave a 1px bottom safety margin behind the Dock so maximized apps (Chrome/Discord/Spotify)
-            // never equal full monitor bounds [0..W, 0..H] and never trigger Wallpaper Engine's
-            // "Other application fullscreen -> Stop (free memory)" across monitors!
-            mon.bottom = (mon.bottom - 1).max(mon.top + 480);
-            let _ = SystemParametersInfoW(
-                SPI_SETWORKAREA,
-                0,
-                Some(&mut mon as *mut _ as *mut _),
-                SPIF_SENDCHANGE,
-            );
-        }
+    }
+    if reclaim_work_area || top_bar_reserve_px > 0 {
+        apply_primary_work_area(reclaim_work_area, top_bar_reserve_px);
     }
     TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
 }
@@ -1037,7 +1068,7 @@ pub fn should_dock_auto_hide(
 /// Returns `(active_app_label, should_hide_top_bar)` for the macOS 26 Floating Menu Bar.
 /// `should_hide_top_bar` is `true` whenever a maximized window or top-overlapping window occupies
 /// the primary monitor top strip, guaranteeing the Menu Bar NEVER covers browser tabs or app headers!
-pub fn foreground_top_bar_info(own_pid: u32) -> (String, bool) {
+pub fn foreground_top_bar_info(own_pid: u32, bar_h_px: i32) -> (String, bool) {
     unsafe {
         let primary = get_primary_monitor_rect();
         let fg = GetForegroundWindow();
@@ -1080,7 +1111,10 @@ pub fn foreground_top_bar_info(own_pid: u32) -> (String, bool) {
             let _ = GetWindowRect(fg, &mut rc);
         }
         let on_primary = rc.right > primary.left + 80 && rc.left < primary.right - 80;
-        let overlap_top = on_primary && (IsZoomed(fg).as_bool() || rc.top < primary.top + 44);
+        // Only treat a window as overlapping the Menu Bar if its top edge actually intrudes
+        // into the bar zone (windows maximized inside our reserved Work Area start at top >= bar_h_px!).
+        let threshold = primary.top + (bar_h_px.max(24) - 4);
+        let overlap_top = on_primary && rc.top < threshold;
         (app_name, overlap_top)
     }
 }
