@@ -365,12 +365,19 @@ impl FinderWindow {
         if !self.visible || !self.dirty || unsafe { IsIconic(self.hwnd).as_bool() } {
             return;
         }
+        // Measure full window rect (GetWindowRect) because UpdateLayeredWindow sizes the
+        // entire window, NOT just GetClientRect! Prevents any shrink-on-click feedback loop!
         let mut rc = RECT::default();
-        if unsafe { GetClientRect(self.hwnd, &mut rc) }.is_err() || rc.right < 2 || rc.bottom < 2 {
+        if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
+            return;
+        }
+        let w_raw = rc.right - rc.left;
+        let h_raw = rc.bottom - rc.top;
+        if w_raw < 2 || h_raw < 2 {
             return;
         }
         let dpi = get_dpi_scale(self.hwnd).max(0.5);
-        let (wp, hp) = (rc.right as u32, rc.bottom as u32);
+        let (wp, hp) = (w_raw as u32, h_raw as u32);
         if self.surface.is_none() {
             self.surface = DCompSurface::new(gfx, self.hwnd, wp, hp, dpi).ok();
         }

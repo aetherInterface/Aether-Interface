@@ -60,14 +60,17 @@ $hash = (Get-FileHash -Path $msiOut -Algorithm SHA256).Hash.ToLower()
 $shaFile = "$msiOut.sha256"
 Set-Content -Path $shaFile -Value "$hash  AetherInterface-$ver-x64.msi" -Encoding Ascii
 
+$notesPath = Join-Path $root 'release-notes.md'
+$notesText = [string][System.IO.File]::ReadAllText($notesPath, [System.Text.UTF8Encoding]::new($false))
 $manifest = [ordered]@{
-    version      = $ver
+    version      = [string]$ver
     msi_url      = "https://github.com/aetherInterface/Aether-Interface/releases/download/v$ver/AetherInterface-$ver-x64.msi"
-    sha256       = $hash
+    sha256       = [string]$hash
     published_at = (Get-Date).ToString('yyyy-MM-dd')
-    notes        = (Get-Content (Join-Path $root 'release-notes.md') -Raw)
+    notes        = $notesText
 }
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $distDir 'version.json') -Encoding UTF8
+$jsonOut = ($manifest | ConvertTo-Json -Depth 4)
+[System.IO.File]::WriteAllText((Join-Path $distDir 'version.json'), $jsonOut, [System.Text.UTF8Encoding]::new($false))
 
 $kb = [math]::Round((Get-Item $msiOut).Length / 1KB, 0)
 Write-Host ""

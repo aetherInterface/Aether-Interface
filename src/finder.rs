@@ -310,6 +310,17 @@ impl FinderWindow {
                 &DWMWCP_ROUND as *const _ as *const _,
                 std::mem::size_of_val(&DWMWCP_ROUND) as u32,
             );
+            // Force immediate WM_NCCALCSIZE(TRUE) so WS_THICKFRAME non-client insets become 0
+            // BEFORE the very first layered render (fixes shrink-on-click bug!).
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
             let raw = hwnd.0 as isize;
             let (requests, incoming) = mpsc::channel::<(u64, PathBuf)>();
             let (results_tx, results) = mpsc::channel();
@@ -547,6 +558,24 @@ impl FinderWindow {
         self.visible = true;
         self.reload();
         unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            );
             let _ = ShowWindow(
                 self.hwnd,
                 if IsIconic(self.hwnd).as_bool() {

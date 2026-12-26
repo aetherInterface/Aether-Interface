@@ -1,9 +1,15 @@
+//! Floating macOS 26 Tahoe / Yadokari Multi-Window Live GPU Fan-Out Carousel (`pick it.`)!
+//! Displays up to 4 detached macOS-framed live `DwmRegisterThumbnail` window cards fanning out
+//! side-by-side right above any hovered running Dock icon — each with clickable macOS `● ● ●`
+//! traffic lights (Close / Minimize / Maximize), centered title, real blurred glass chrome,
+//! and 240 Hz spring hover elevation lift!
+
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
@@ -20,10 +26,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial};
+use crate::config::{tr, AppConfig};
 use crate::gfx::{
-    draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_text_center, draw_text_left, rgba,
-    solid_brush, weight_bold, weight_medium, weight_semibold, wide, DCompSurface, GfxContext,
+    d2d_bitmap_from_pbgra, draw_liquid_glass_rim, draw_soft_shadow, draw_text_center, rgba,
+    solid_brush, weight_medium, weight_semibold, wide, DCompSurface, GfxContext,
+};
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, map_window_backdrop_src,
 };
 use crate::shell::{
     focus_window_hwnd, get_dpi_scale, get_monitor_rect_for_point, get_window_title_short,
@@ -32,18 +41,18 @@ use crate::shell::{
 
 const PREVIEW_CLASS: &str = "AetherDockHoverPreviewWnd";
 const PREVIEW_THUMB_CLASS: &str = "AetherDockHoverThumbHostWnd";
-const CARD_W: f32 = 196.0;
-const CARD_H: f32 = 138.0;
-const CARD_GAP: f32 = 10.0;
-const PANEL_PAD: f32 = 12.0;
-const SHADOW_PAD: f32 = 14.0;
+const CARD_W: f32 = 224.0;
+const CARD_H: f32 = 152.0;
+const TITLEBAR_H: f32 = 26.0;
+const CARD_GAP: f32 = 14.0;
+const SHADOW_PAD: f32 = 18.0;
+const LIFT_HEADROOM: f32 = 10.0;
 const MAX_PREVIEW_CARDS: usize = 4;
 
 #[derive(Debug, Clone)]
 enum PreviewHit {
     Focus(isize),
-    SnapLeft(isize),
-    SnapRight(isize),
+    Maximize(isize),
     Minimize(isize),
     Close(usize),
 }
@@ -51,14 +60,14 @@ enum PreviewHit {
 struct DockThumbHost {
     host_hwnd: HWND,
     thumb_handle: isize,
+    last_y: i32,
 }
 
-/// Floating Apple macOS 26 Tahoe Liquid Glass Dock Hover Live GPU Window Preview Popover!
-/// Displays up to 4 live `DwmRegisterThumbnail` cards above any hovered running app icon in the Dock.
-/// Uses 0.00 MB RAM and 0 HWNDs when dismissed.
 pub struct DockHoverPreview {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     win_x: i32,
     win_y: i32,
@@ -70,6 +79,9 @@ pub struct DockHoverPreview {
     pub visible: bool,
     pub dirty: bool,
     fade_alpha: f32,
+    slide_y: f32,
+    card_lifts: [f32; MAX_PREVIEW_CARDS],
+    lifts_moving: bool,
     last_anim: Instant,
 
     app_id: String,
@@ -79,7 +91,6 @@ pub struct DockHoverPreview {
     mouse_local: Option<(f32, f32)>,
     hits: Vec<(D2D_RECT_F, PreviewHit)>,
 
-    // Dwell & grace tracking for butter-smooth hover bridge from Dock icon -> Preview Popover
     pending_app: Option<(String, Instant)>,
     leave_since: Option<Instant>,
 }
@@ -133,6 +144,8 @@ impl DockHoverPreview {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 win_x: 100,
                 win_y: 100,
@@ -143,6 +156,9 @@ impl DockHoverPreview {
                 visible: false,
                 dirty: false,
                 fade_alpha: 1.0,
+                slide_y: 0.0,
+                card_lifts: [0.0; MAX_PREVIEW_CARDS],
+                lifts_moving: false,
                 last_anim: Instant::now(),
                 app_id: String::new(),
                 app_name: String::new(),
@@ -157,7 +173,7 @@ impl DockHoverPreview {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && self.fade_alpha < 0.995
+        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.3 || self.lifts_moving)
     }
 
     pub fn close(&mut self) {
@@ -172,7 +188,9 @@ impl DockHoverPreview {
         self.items.clear();
         self.hits.clear();
         self.mouse_local = None;
-        self.surface = None; // 0.00 MB RAM!
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
+        self.surface = None;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -192,7 +210,6 @@ impl DockHoverPreview {
         }
     }
 
-    /// Synchronizes hover state with the Fluid Dock every frame (0% CPU when not hovering a running app!).
     #[allow(clippy::too_many_arguments)]
     pub fn update_and_render(
         &mut self,
@@ -220,20 +237,19 @@ impl DockHoverPreview {
             && pt.x >= self.win_x - 8
             && pt.x <= self.win_x + self.w_px as i32 + 8
             && pt.y >= self.win_y - 8
-            && pt.y <= self.win_y + self.h_px as i32 + 28; // includes vertical bridge gap down to Dock icon!
+            && pt.y <= self.win_y + self.h_px as i32 + 34;
 
         if let Some((id, name, hwnds, anchor_cx, anchor_top_y)) = hovered_anchor {
             self.leave_since = None;
             if self.visible && self.app_id == id {
-                // Already open for this app; keep alive cleanly
+                // Keep active
             } else if self.visible {
-                // Switched directly to another running app icon while preview is open -> immediate switch!
-                self.open_for_app(id, name, hwnds, anchor_cx, anchor_top_y);
+                self.open_for_app(cfg, id, name, hwnds, anchor_cx, anchor_top_y);
             } else {
                 match &self.pending_app {
                     Some((pid, since)) if *pid == id => {
-                        if now.duration_since(*since) >= Duration::from_millis(320) {
-                            self.open_for_app(id, name, hwnds, anchor_cx, anchor_top_y);
+                        if now.duration_since(*since) >= Duration::from_millis(260) {
+                            self.open_for_app(cfg, id, name, hwnds, anchor_cx, anchor_top_y);
                         }
                     }
                     _ => {
@@ -263,7 +279,6 @@ impl DockHoverPreview {
             return;
         }
 
-        // Update local hover inside preview popover
         if cursor_in_preview {
             let lx = (pt.x - self.win_x) as f32 / self.dpi_scale;
             let ly = (pt.y - self.win_y) as f32 / self.dpi_scale;
@@ -282,19 +297,57 @@ impl DockHoverPreview {
             .as_secs_f32()
             .clamp(0.001, 0.033);
         self.last_anim = now;
-        let mut fade_moved = false;
+        let k = 1.0 - (-28.0 * dt).exp();
+
+        let mut win_moved = false;
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-26.0 * dt).exp());
+            self.fade_alpha += (1.0 - self.fade_alpha) * k;
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
             }
-            fade_moved = true;
+            win_moved = true;
+        }
+        if self.slide_y.abs() > 0.25 {
+            self.slide_y += (0.0 - self.slide_y) * k;
+            if self.slide_y.abs() <= 0.25 {
+                self.slide_y = 0.0;
+            }
+            win_moved = true;
+        }
+
+        let mut lifts_moved = false;
+        for i in 0..self.items.len().min(MAX_PREVIEW_CARDS) {
+            let base = self.base_card_rect(i);
+            let hov = self
+                .mouse_local
+                .map(|(mx, my)| mx >= base.left && mx <= base.right && my >= base.top - 8.0 && my <= base.bottom)
+                .unwrap_or(false);
+            let tgt = if hov { -6.0f32 } else { 0.0f32 };
+            if (tgt - self.card_lifts[i]).abs() > 0.08 {
+                self.card_lifts[i] += (tgt - self.card_lifts[i]) * k;
+                if (tgt - self.card_lifts[i]).abs() <= 0.08 {
+                    self.card_lifts[i] = tgt;
+                } else {
+                    lifts_moved = true;
+                }
+                self.dirty = true;
+            }
+        }
+        self.lifts_moving = lifts_moved;
+
+        if win_moved || lifts_moved {
+            self.sync_thumb_positions();
         }
 
         if !self.dirty {
-            if fade_moved {
+            if win_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    s.present_cached_alpha((self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8);
+                    let dy = self.win_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    s.present_cached_pos_alpha(
+                        self.win_x,
+                        dy,
+                        (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8,
+                    );
                 }
             }
             return;
@@ -305,6 +358,7 @@ impl DockHoverPreview {
 
     fn open_for_app(
         &mut self,
+        cfg: &AppConfig,
         id: String,
         name: String,
         hwnds: Vec<isize>,
@@ -329,28 +383,43 @@ impl DockHoverPreview {
         self.app_name = name;
         self.items = live_items;
         self.visible = true;
-        self.fade_alpha = 0.10;
+        self.fade_alpha = 0.12;
+        self.slide_y = 14.0;
+        self.card_lifts = [0.0; MAX_PREVIEW_CARDS];
         self.last_anim = Instant::now();
         self.mouse_local = None;
+        self.backdrop_bmp = None;
 
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
         let count = self.items.len();
-        let panel_w = PANEL_PAD * 2.0 + count as f32 * CARD_W + count.saturating_sub(1) as f32 * CARD_GAP;
-        let panel_h = PANEL_PAD * 2.0 + CARD_H + 22.0;
-        self.w_dip = panel_w + SHADOW_PAD * 2.0;
-        self.h_dip = panel_h + SHADOW_PAD * 2.0;
+        let cards_w = count as f32 * CARD_W + count.saturating_sub(1) as f32 * CARD_GAP;
+        self.w_dip = cards_w + SHADOW_PAD * 2.0;
+        self.h_dip = CARD_H + LIFT_HEADROOM + SHADOW_PAD * 2.0;
         let w_px = (self.w_dip * dpi).round() as u32;
         let h_px = (self.h_dip * dpi).round() as u32;
 
         let mon = get_monitor_rect_for_point(POINT { x: anchor_cx, y: anchor_top_y });
-        let win_x = (anchor_cx - (w_px as i32) / 2).clamp(mon.left + 4, (mon.right - w_px as i32 - 4).max(mon.left + 4));
-        let win_y = (anchor_top_y - h_px as i32 + (8.0 * dpi).round() as i32).max(mon.top + 36);
+        let win_x = (anchor_cx - (w_px as i32) / 2)
+            .clamp(mon.left + 6, (mon.right - w_px as i32 - 6).max(mon.left + 6));
+        let win_y = (anchor_top_y - h_px as i32 + (10.0 * dpi).round() as i32).max(mon.top + 38);
 
         self.win_x = win_x;
         self.win_y = win_y;
         self.w_px = w_px;
         self.h_px = h_px;
+
+        // Capture live screen backdrop cleanly BEFORE showing the floating window cards!
+        self.backdrop_pixels = capture_screen_region_blurred(
+            RECT {
+                left: win_x,
+                top: win_y,
+                right: win_x + w_px as i32,
+                bottom: win_y + h_px as i32,
+            },
+            cfg.glass_blur,
+        );
+
         if let Some(s) = self.surface.as_mut() {
             let _ = s.resize_if_needed(w_px, h_px, dpi);
         }
@@ -359,7 +428,7 @@ impl DockHoverPreview {
                 self.hwnd,
                 HWND_TOPMOST,
                 win_x,
-                win_y,
+                win_y + (self.slide_y * dpi).round() as i32,
                 w_px as i32,
                 h_px as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -370,19 +439,56 @@ impl DockHoverPreview {
         self.dirty = true;
     }
 
-    fn card_rect(&self, idx: usize) -> D2D_RECT_F {
-        let x = SHADOW_PAD + PANEL_PAD + idx as f32 * (CARD_W + CARD_GAP);
-        let y = SHADOW_PAD + PANEL_PAD + 20.0;
+    fn base_card_rect(&self, idx: usize) -> D2D_RECT_F {
+        let x = SHADOW_PAD + idx as f32 * (CARD_W + CARD_GAP);
+        let y = SHADOW_PAD + LIFT_HEADROOM;
         D2D_RECT_F { left: x, top: y, right: x + CARD_W, bottom: y + CARD_H }
+    }
+
+    fn card_rect(&self, idx: usize) -> D2D_RECT_F {
+        let b = self.base_card_rect(idx);
+        let lift = self.card_lifts.get(idx).copied().unwrap_or(0.0);
+        D2D_RECT_F {
+            left: b.left,
+            top: b.top + lift,
+            right: b.right,
+            bottom: b.bottom + lift,
+        }
     }
 
     fn thumb_slot_rect(&self, idx: usize) -> D2D_RECT_F {
         let cr = self.card_rect(idx);
         D2D_RECT_F {
-            left: cr.left + 7.0,
-            top: cr.top + 28.0,
-            right: cr.right - 7.0,
-            bottom: cr.bottom - 7.0,
+            left: cr.left + 4.0,
+            top: cr.top + TITLEBAR_H + 1.0,
+            right: cr.right - 4.0,
+            bottom: cr.bottom - 4.0,
+        }
+    }
+
+    fn sync_thumb_positions(&mut self) {
+        let dpi = self.dpi_scale;
+        let slide_px = (self.slide_y * dpi).round() as i32;
+        for i in 0..self.thumb_hosts.len() {
+            let slot = self.thumb_slot_rect(i);
+            let sx = self.win_x + (slot.left * dpi).round() as i32;
+            let sy = self.win_y + slide_px + (slot.top * dpi).round() as i32;
+            if let Some(th) = self.thumb_hosts[i].as_mut() {
+                if th.last_y != sy {
+                    th.last_y = sy;
+                    unsafe {
+                        let _ = SetWindowPos(
+                            th.host_hwnd,
+                            HWND_TOPMOST,
+                            sx,
+                            sy,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -396,6 +502,7 @@ impl DockHoverPreview {
         };
         let tcls = wide(PREVIEW_THUMB_CLASS);
         let dpi = self.dpi_scale;
+        let slide_px = (self.slide_y * dpi).round() as i32;
 
         for (i, (raw_hwnd, _)) in self.items.iter().enumerate() {
             let src_hwnd = HWND(*raw_hwnd as *mut _);
@@ -406,7 +513,7 @@ impl DockHoverPreview {
             }
             let slot = self.thumb_slot_rect(i);
             let sx = self.win_x + (slot.left * dpi).round() as i32;
-            let sy = self.win_y + (slot.top * dpi).round() as i32;
+            let sy = self.win_y + slide_px + (slot.top * dpi).round() as i32;
             let sw = ((slot.right - slot.left) * dpi).round().max(16.0) as i32;
             let sh = ((slot.bottom - slot.top) * dpi).round().max(16.0) as i32;
 
@@ -429,7 +536,7 @@ impl DockHoverPreview {
                     continue;
                 };
 
-                let rad_px = (9.0 * dpi).round() as i32;
+                let rad_px = (10.0 * dpi).round() as i32;
                 let rgn = CreateRoundRectRgn(0, 0, sw + 1, sh + 1, rad_px * 2, rad_px * 2);
                 if !rgn.is_invalid() {
                     let _ = SetWindowRgn(host_hwnd, rgn, true);
@@ -445,7 +552,7 @@ impl DockHoverPreview {
                             | DWM_TNP_SOURCECLIENTAREAONLY,
                         rcDestination: dst,
                         rcSource: RECT::default(),
-                        opacity: 245,
+                        opacity: 250,
                         fVisible: true.into(),
                         fSourceClientAreaOnly: false.into(),
                     };
@@ -463,6 +570,7 @@ impl DockHoverPreview {
                         self.thumb_hosts.push(Some(DockThumbHost {
                             host_hwnd,
                             thumb_handle: thumb_id,
+                            last_y: sy,
                         }));
                         continue;
                     } else {
@@ -490,6 +598,11 @@ impl DockHoverPreview {
                 return;
             }
         }
+        if self.backdrop_bmp.is_none() {
+            if let (Some(s), Some((bw, bh, px))) = (self.surface.as_ref(), self.backdrop_pixels.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+        }
         let d2d = {
             let s = self.surface.as_ref().unwrap();
             s.begin_draw();
@@ -499,116 +612,91 @@ impl DockHoverPreview {
         let lang = cfg.language;
         let accent = cfg.accent_rgb();
         let [ar, ag, ab] = accent;
-        let light = cfg.dock_material == DockMaterial::FrostLight;
-        let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
-        let fg_sub = if light { rgba(18, 20, 30, 0.54) } else { rgba(255, 255, 255, 0.54) };
+        let light = cfg.is_light_mode();
+        let fg = if light { rgba(18, 22, 32, 0.94) } else { rgba(255, 255, 255, 0.94) };
+        let fg_sub = if light { rgba(18, 22, 32, 0.56) } else { rgba(255, 255, 255, 0.54) };
+        let bmp_dims = self.backdrop_pixels.as_ref().map(|(w, h, _)| (*w as f32, *h as f32));
 
-        let card = D2D_RECT_F {
-            left: SHADOW_PAD,
-            top: SHADOW_PAD,
-            right: self.w_dip - SHADOW_PAD,
-            bottom: self.h_dip - SHADOW_PAD,
-        };
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 20.0, accent, light);
-
-        let hdr = format!(
-            "{}  ·  {} {}",
-            self.app_name,
-            self.items.len(),
-            if self.items.len() == 1 {
-                tr(lang, "ventana", "window")
-            } else {
-                tr(lang, "ventanas", "windows")
-            }
-        );
-        draw_text_left(
-            gfx,
-            &d2d,
-            &hdr,
-            D2D_RECT_F { left: card.left + 14.0, top: card.top + 8.0, right: card.right - 14.0, bottom: card.top + 26.0 },
-            11.0,
-            weight_bold(),
-            fg_sub,
-        );
-
+        // Detached floating macOS-framed window cards fanning out cleanly above the Dock icon!
         for (i, (raw_hwnd, title)) in self.items.iter().enumerate() {
             let cr = self.card_rect(i);
-            let snap_l_r = D2D_RECT_F {
-                left: cr.right - 79.0,
-                top: cr.top + 5.0,
-                right: cr.right - 62.0,
-                bottom: cr.top + 22.0,
-            };
-            let snap_r_r = D2D_RECT_F {
-                left: cr.right - 60.0,
-                top: cr.top + 5.0,
-                right: cr.right - 43.0,
-                bottom: cr.top + 22.0,
-            };
-            let min_r = D2D_RECT_F {
-                left: cr.right - 41.0,
-                top: cr.top + 5.0,
-                right: cr.right - 24.0,
-                bottom: cr.top + 22.0,
-            };
-            let close_r = D2D_RECT_F {
-                left: cr.right - 22.0,
-                top: cr.top + 5.0,
-                right: cr.right - 5.0,
-                bottom: cr.top + 22.0,
-            };
             let hov = self.is_hov(cr);
-            let snap_l_hov = self.is_hov(snap_l_r);
-            let snap_r_hov = self.is_hov(snap_r_r);
-            let min_hov = self.is_hov(min_r);
-            let close_hov = self.is_hov(close_r);
 
-            if let Some(bg) = solid_brush(
+            let bd_opt = self.backdrop_bmp.as_ref().zip(bmp_dims).map(|(bmp, (bw, bh))| {
+                (bmp, map_window_backdrop_src(cr, self.w_dip, self.h_dip, bw, bh))
+            });
+
+            draw_soft_shadow(&d2d, cr, 14.0, if hov { 14.0 } else { 9.0 }, if hov { 7.0 } else { 4.5 }, 0.48);
+            draw_liquid_glass_capsule(
+                gfx,
                 &d2d,
-                if hov {
-                    rgba(ar, ag, ab, 0.22)
-                } else if light {
-                    rgba(255, 255, 255, 0.42)
-                } else {
-                    rgba(255, 255, 255, 0.06)
-                },
-            ) {
-                unsafe {
-                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 13.0, radiusY: 13.0 }, &bg);
-                }
-            }
+                bd_opt,
+                cr,
+                14.0,
+                (cfg.glass_opacity + 0.24).min(0.86),
+                light,
+                accent,
+                None,
+                hov,
+            );
+
+            // Luminous accent focus ring when hovering a window card
             if hov {
-                if let Some(bd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.85)) {
+                if let Some(bd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.88)) {
                     unsafe {
-                        d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 13.0, radiusY: 13.0 }, &bd, 1.35, None);
+                        d2d.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: cr, radiusX: 14.0, radiusY: 14.0 },
+                            &bd,
+                            1.5,
+                            None,
+                        );
                     }
                 }
             } else {
-                draw_liquid_glass_rim(&d2d, cr, 13.0, 0.24, 0.07, 0.12, 0.85);
+                draw_liquid_glass_rim(&d2d, cr, 14.0, 0.44, 0.14, 0.24, 1.0);
             }
 
-            let max_chars = if hov { 15 } else { 24 };
-            let short_t: String = if title.chars().count() > max_chars {
-                format!("{}…", title.chars().take(max_chars - 1).collect::<String>())
-            } else {
-                title.clone()
-            };
-            let title_right = if hov { snap_l_r.left - 4.0 } else { cr.right - 9.0 };
-            draw_text_left(
+            // Authentic macOS Traffic Lights (`● ● ●`: Red Close · Yellow Minimize · Green Maximize!)
+            let tcy = cr.top + TITLEBAR_H * 0.5;
+            let red_c = (cr.left + 14.0, tcy);
+            let yel_c = (cr.left + 29.0, tcy);
+            let grn_c = (cr.left + 44.0, tcy);
+            for ((cx, cy), col, hit) in [
+                (red_c, rgba(255, 95, 87, 0.98), PreviewHit::Close(i)),
+                (yel_c, rgba(254, 188, 46, 0.98), PreviewHit::Minimize(*raw_hwnd)),
+                (grn_c, rgba(40, 200, 64, 0.98), PreviewHit::Maximize(*raw_hwnd)),
+            ] {
+                let tr_hit = D2D_RECT_F { left: cx - 6.5, top: cy - 6.5, right: cx + 6.5, bottom: cy + 6.5 };
+                let r = if self.is_hov(tr_hit) { 5.4 } else { 4.7 };
+                if let Some(tb) = solid_brush(&d2d, col) {
+                    unsafe {
+                        d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r }, &tb);
+                    }
+                }
+                self.hits.push((tr_hit, hit));
+            }
+
+            // Centered macOS Window Title in Titlebar
+            draw_text_center(
                 gfx,
                 &d2d,
-                &short_t,
-                D2D_RECT_F { left: cr.left + 9.0, top: cr.top + 4.0, right: title_right, bottom: cr.top + 24.0 },
-                10.6,
-                if hov { weight_bold() } else { weight_semibold() },
+                title,
+                D2D_RECT_F {
+                    left: cr.left + 56.0,
+                    top: cr.top + 2.0,
+                    right: cr.right - 10.0,
+                    bottom: cr.top + TITLEBAR_H,
+                },
+                10.8,
+                weight_semibold(),
                 fg,
             );
 
             // Recessed preview well behind live DWM thumbnail
             let slot = self.thumb_slot_rect(i);
-            if let Some(wb) = solid_brush(&d2d, rgba(8, 10, 16, 0.72)) {
+            if let Some(wb) = solid_brush(&d2d, rgba(8, 10, 16, 0.78)) {
                 unsafe {
-                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: slot, radiusX: 9.0, radiusY: 9.0 }, &wb);
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: slot, radiusX: 10.0, radiusY: 10.0 }, &wb);
                 }
             }
             let has_live = self.thumb_hosts.get(i).and_then(|o| o.as_ref()).is_some();
@@ -618,36 +706,23 @@ impl DockHoverPreview {
                     &d2d,
                     tr(lang, "Ventana minimizada", "Minimized window"),
                     slot,
-                    10.2,
+                    10.4,
                     weight_medium(),
                     fg_sub,
                 );
             }
 
-            if hov {
-                for (btn_r, btn_hov, lbl, active_col, hit_act) in [
-                    (snap_l_r, snap_l_hov, "L", rgba(ar, ag, ab, 0.94), PreviewHit::SnapLeft(*raw_hwnd)),
-                    (snap_r_r, snap_r_hov, "R", rgba(ar, ag, ab, 0.94), PreviewHit::SnapRight(*raw_hwnd)),
-                    (min_r, min_hov, "–", rgba(255, 190, 46, 0.94), PreviewHit::Minimize(*raw_hwnd)),
-                    (close_r, close_hov, "×", rgba(255, 69, 58, 0.96), PreviewHit::Close(i)),
-                ] {
-                    if let Some(cb) = solid_brush(
-                        &d2d,
-                        if btn_hov { active_col } else { rgba(0, 0, 0, 0.48) },
-                    ) {
-                        unsafe {
-                            d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_r, radiusX: 8.5, radiusY: 8.5 }, &cb);
-                        }
-                    }
-                    draw_text_center(gfx, &d2d, lbl, btn_r, 9.6, weight_bold(), rgba(255, 255, 255, 0.96));
-                    self.hits.push((btn_r, hit_act));
-                }
-            }
             self.hits.push((cr, PreviewHit::Focus(*raw_hwnd)));
         }
 
         if let Some(s) = self.surface.as_ref() {
-            s.end_draw_and_present_alpha(gfx, (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8);
+            let dy = self.win_y + (self.slide_y * self.dpi_scale).round() as i32;
+            unsafe { let _ = s.d2d.EndDraw(None, None); }
+            s.present_cached_pos_alpha(
+                self.win_x,
+                dy,
+                (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8,
+            );
         }
     }
 
@@ -674,17 +749,11 @@ impl DockHoverPreview {
                             self.close();
                             focus_window_hwnd(raw);
                         }
-                        PreviewHit::SnapLeft(raw) => {
+                        PreviewHit::Maximize(raw) => {
                             let own = unsafe { GetCurrentProcessId() };
                             self.close();
                             focus_window_hwnd(raw);
-                            let _ = snap_window_hwnd(HWND(raw as *mut _), own, 0, None);
-                        }
-                        PreviewHit::SnapRight(raw) => {
-                            let own = unsafe { GetCurrentProcessId() };
-                            self.close();
-                            focus_window_hwnd(raw);
-                            let _ = snap_window_hwnd(HWND(raw as *mut _), own, 1, None);
+                            let _ = snap_window_hwnd(HWND(raw as *mut _), own, 2, None);
                         }
                         PreviewHit::Minimize(raw) => {
                             unsafe {

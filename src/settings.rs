@@ -16,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{
-    tr, AccentTheme, AppConfig, CustomPin, DockMaterial, IconTint, Language,
-    ReminderItem, WidgetKind, WidgetSize, WidgetStyle,
+    tr, AccentTheme, AppearanceMode, AppConfig, CustomPin, DockMaterial, IconStyle, IconTint,
+    Language, ReminderItem, WidgetKind, WidgetSize, WidgetStyle,
 };
 use crate::gfx::{
     accent_contrast_fg, draw_cover_squircle_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse,
@@ -25,7 +25,10 @@ use crate::gfx::{
     linear_gradient_brush, open_file_dialog, rgba, solid_brush, weight_bold, weight_medium,
     weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
-use crate::icons_vec::{draw_sf_gamepad, draw_sf_mic, draw_sf_moon, draw_sf_sparkle, draw_sf_speaker};
+use crate::icons_vec::{
+    draw_sf_gamepad, draw_sf_mic, draw_sf_moon, draw_sf_search, draw_sf_sparkle, draw_sf_speaker,
+};
+use crate::liquid_glass::{draw_liquid_glass_capsule, WallpaperGlassCache};
 use crate::media_audio::LiveSystemState;
 use crate::shared::AppAction;
 use crate::shell::{
@@ -43,6 +46,7 @@ const PAD_SHADOW: f32 = 14.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Appearance,
     Dock,
     Island,
     Widgets,
@@ -54,17 +58,19 @@ impl SettingsTab {
     fn index(self) -> usize {
         match self {
             SettingsTab::General => 0,
-            SettingsTab::Dock => 1,
-            SettingsTab::Island => 2,
-            SettingsTab::Widgets => 3,
-            SettingsTab::Wallpapers => 4,
-            SettingsTab::Updates => 5,
+            SettingsTab::Appearance => 1,
+            SettingsTab::Dock => 2,
+            SettingsTab::Island => 3,
+            SettingsTab::Widgets => 4,
+            SettingsTab::Wallpapers => 5,
+            SettingsTab::Updates => 6,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextFieldId {
+    SidebarSearch,
     WeatherCity,
     StockTickers,
     NewReminder,
@@ -73,6 +79,8 @@ enum TextFieldId {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SliderKind {
+    GlassBlur,
+    GlassOpacity,
     DockIconSize,
     DockMag,
     IslandMargin,
@@ -83,7 +91,13 @@ enum SliderKind {
 #[derive(Debug, Clone)]
 enum ControlAction {
     Close,
+    Minimize,
+    NavBack,
+    NavForward,
     Tab(SettingsTab),
+    SetAppearanceMode(AppearanceMode),
+    SetIconStyle(IconStyle),
+    ToggleDockLaunchpad,
     SetLang(Language),
     ToggleHideTaskbar,
     ToggleMacStartMenu,
@@ -190,6 +204,9 @@ pub struct SettingsWindow {
     dragging_slider: Option<(SliderKind, D2D_RECT_F)>,
 
     focused_field: Option<TextFieldId>,
+    search_buf: String,
+    nav_back: Vec<SettingsTab>,
+    nav_forward: Vec<SettingsTab>,
     city_buf: String,
     stocks_buf: String,
     reminder_buf: String,
@@ -197,6 +214,9 @@ pub struct SettingsWindow {
 
     hits: Vec<HitItem>,
     wallpaper_thumbs: HashMap<usize, ID2D1Bitmap>,
+    preview_sharp_bmp: Option<ID2D1Bitmap>,
+    preview_blur_bmp: Option<ID2D1Bitmap>,
+    preview_glass_ver: u64,
     pub dirty: bool,
     fade_alpha: f32,
     slide_y: f32,
@@ -267,12 +287,18 @@ impl SettingsWindow {
                 drag_off_y: 0,
                 dragging_slider: None,
                 focused_field: None,
+                search_buf: String::new(),
+                nav_back: Vec::new(),
+                nav_forward: Vec::new(),
                 city_buf: cfg.weather_city.clone(),
                 stocks_buf: cfg.stock_tickers.join(", "),
                 reminder_buf: String::new(),
                 update_url_buf: cfg.update_feed_url.clone(),
                 hits: Vec::new(),
                 wallpaper_thumbs: HashMap::new(),
+                preview_sharp_bmp: None,
+                preview_blur_bmp: None,
+                preview_glass_ver: 0,
                 dirty: true,
                 fade_alpha: 1.0,
                 slide_y: 0.0,
@@ -333,9 +359,24 @@ impl SettingsWindow {
         self.focused_field = None;
         self.mouse_local = None;
         self.wallpaper_thumbs.clear(); // Free wallpaper gallery thumbnails -> 0 MB while closed!
+        self.preview_sharp_bmp = None;
+        self.preview_blur_bmp = None;
+        self.preview_glass_ver = 0;
         self.surface = None; // 0 MB while closed!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn switch_tab(&mut self, next: SettingsTab) {
+        if self.tab != next {
+            self.nav_back.push(self.tab);
+            if self.nav_back.len() > 24 {
+                self.nav_back.remove(0);
+            }
+            self.nav_forward.clear();
+            self.tab = next;
+            self.dirty = true;
         }
     }
 
@@ -351,6 +392,7 @@ impl SettingsWindow {
         cfg: &AppConfig,
         live: &LiveSystemState,
         update_status: &UpdateStatus,
+        wallpaper_glass: &WallpaperGlassCache,
     ) {
         if !self.visible {
             return;
@@ -406,6 +448,16 @@ impl SettingsWindow {
                 self.surface = Some(s);
             } else {
                 return;
+            }
+        }
+        if self.preview_glass_ver != wallpaper_glass.version
+            || self.preview_sharp_bmp.is_none()
+            || self.preview_blur_bmp.is_none()
+        {
+            if let Some(s) = self.surface.as_ref() {
+                self.preview_sharp_bmp = wallpaper_glass.build_sharp_bitmap(gfx, &s.d2d);
+                self.preview_blur_bmp = wallpaper_glass.build_blurred_bitmap(gfx, &s.d2d);
+                self.preview_glass_ver = wallpaper_glass.version;
             }
         }
 
@@ -493,46 +545,68 @@ impl SettingsWindow {
             }
         }
 
-        // App Brand Identity in Sidebar Header (Luminous Vector Prism Emblem)
-        let logo_r = D2D_RECT_F { left: card.left + 18.0, top: card.top + 18.0, right: card.left + 50.0, bottom: card.top + 50.0 };
-        draw_soft_glow_ellipse(&d2d, logo_r.left + 16.0, logo_r.top + 16.0, 26.0, 26.0, ar, ag, ab, 0.30);
-        if let Some(lbg) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: logo_r.left, y: logo_r.top },
-            D2D_POINT_2F { x: logo_r.right, y: logo_r.bottom },
-            rgba(74, 152, 255, 1.0),
-            rgba(162, 68, 248, 1.0),
-        ) {
-            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: logo_r, radiusX: 10.0, radiusY: 10.0 }, &lbg); }
-        }
-        draw_liquid_glass_rim(&d2d, logo_r, 10.0, 0.48, 0.16, 0.22, 0.9);
-        if let Some(wb) = solid_brush(&d2d, rgba(255, 255, 255, 0.98)) {
-            let lcx = (logo_r.left + logo_r.right) * 0.5;
-            let lcy = (logo_r.top + logo_r.bottom) * 0.5;
-            unsafe {
-                d2d.DrawLine(D2D_POINT_2F { x: lcx, y: lcy - 7.5 }, D2D_POINT_2F { x: lcx - 6.5, y: lcy + 6.5 }, &wb, 2.2, &gfx.round_stroke);
-                d2d.DrawLine(D2D_POINT_2F { x: lcx, y: lcy - 7.5 }, D2D_POINT_2F { x: lcx + 6.5, y: lcy + 6.5 }, &wb, 2.2, &gfx.round_stroke);
-                d2d.DrawLine(D2D_POINT_2F { x: lcx - 3.6, y: lcy + 2.2 }, D2D_POINT_2F { x: lcx + 3.6, y: lcy + 2.2 }, &wb, 1.9, &gfx.round_stroke);
+        // Authentic macOS Tahoe Traffic Lights (● ● ●) top-left of sidebar
+        let tl_y = card.top + 22.0;
+        for (tx, col, act) in [
+            (card.left + 22.0, rgba(255, 95, 87, 0.98), Some(ControlAction::Close)),
+            (card.left + 42.0, rgba(254, 188, 46, 0.98), Some(ControlAction::Minimize)),
+            (card.left + 62.0, rgba(40, 200, 64, 0.96), None),
+        ] {
+            let hr = D2D_RECT_F { left: tx - 8.0, top: tl_y - 8.0, right: tx + 8.0, bottom: tl_y + 8.0 };
+            let r = if self.is_hovered(hr) { 6.8 } else { 6.0 };
+            if let Some(tb) = solid_brush(&d2d, col) {
+                unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: tx, y: tl_y }, radiusX: r, radiusY: r }, &tb); }
+            }
+            if let Some(a) = act {
+                self.hits.push(HitItem { rect: hr, action: a });
             }
         }
+        draw_text_right(
+            gfx,
+            &d2d,
+            &format!("Aether v{}", CURRENT_VERSION),
+            D2D_RECT_F { left: card.left + 78.0, top: card.top + 12.0, right: side_rect.right - 14.0, bottom: card.top + 32.0 },
+            11.0,
+            weight_semibold(),
+            rgba(255, 255, 255, 0.56),
+        );
+
+        // macOS Tahoe Sidebar Search Input Pill (live tab search!)
+        let srch_r = D2D_RECT_F {
+            left: card.left + 14.0,
+            top: card.top + 44.0,
+            right: side_rect.right - 14.0,
+            bottom: card.top + 74.0,
+        };
+        let srch_focused = self.focused_field == Some(TextFieldId::SidebarSearch);
+        if let Some(sb) = solid_brush(&d2d, rgba(255, 255, 255, if srch_focused { 0.11 } else { 0.065 })) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: srch_r, radiusX: 15.0, radiusY: 15.0 }, &sb); }
+        }
+        if srch_focused {
+            if let Some(bd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.85)) {
+                unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: srch_r, radiusX: 15.0, radiusY: 15.0 }, &bd, 1.15, None); }
+            }
+        } else {
+            draw_liquid_glass_rim(&d2d, srch_r, 15.0, 0.22, 0.08, 0.12, 0.8);
+        }
+        draw_sf_search(gfx, &d2d, srch_r.left + 15.0, (srch_r.top + srch_r.bottom) * 0.5, 12.0, rgba(255, 255, 255, 0.52));
+        let srch_txt = if self.search_buf.is_empty() {
+            if srch_focused { "|".to_string() } else { tr(lang, "Buscar", "Search").to_string() }
+        } else if srch_focused {
+            format!("{}|", self.search_buf)
+        } else {
+            self.search_buf.clone()
+        };
         draw_text_left(
             gfx,
             &d2d,
-            "Aether",
-            D2D_RECT_F { left: logo_r.right + 11.0, top: card.top + 16.0, right: side_rect.right - 12.0, bottom: card.top + 35.0 },
-            15.5,
-            weight_bold(),
-            rgba(255, 255, 255, 0.98),
+            &srch_txt,
+            D2D_RECT_F { left: srch_r.left + 28.0, top: srch_r.top, right: srch_r.right - 10.0, bottom: srch_r.bottom },
+            12.2,
+            weight_normal(),
+            if self.search_buf.is_empty() && !srch_focused { rgba(255, 255, 255, 0.44) } else { rgba(255, 255, 255, 0.94) },
         );
-        draw_text_left(
-            gfx,
-            &d2d,
-            &format!("v{} · iOS 27 · 240 Hz", CURRENT_VERSION),
-            D2D_RECT_F { left: logo_r.right + 11.0, top: card.top + 35.0, right: side_rect.right - 12.0, bottom: card.top + 50.0 },
-            10.2,
-            weight_medium(),
-            rgba(255, 255, 255, 0.50),
-        );
+        self.hits.push(HitItem { rect: srch_r, action: ControlAction::FocusField(TextFieldId::SidebarSearch) });
 
         // Top-right crisp Studio Glass Close button (×)
         let close_r = D2D_RECT_F { left: card.right - 44.0, top: card.top + 16.0, right: card.right - 16.0, bottom: card.top + 44.0 };
@@ -555,62 +629,63 @@ impl SettingsWindow {
         }
         self.hits.push(HitItem { rect: close_r, action: ControlAction::Close });
 
-        // Subtle macOS Sidebar Section Label
-        draw_text_left(
-            gfx, &d2d,
-            tr(lang, "PREFERENCIAS", "PREFERENCES"),
-            D2D_RECT_F { left: card.left + 20.0, top: card.top + 64.0, right: side_rect.right - 14.0, bottom: card.top + 78.0 },
-            9.5, weight_bold(), rgba(255, 255, 255, 0.34),
-        );
-
         let [ar, ag, ab] = cfg.accent_rgb();
-        // Sidebar Navigation Tabs with Crisp Vector iOS/macOS Icon Badges
-        let tabs = [
+        // Sidebar Navigation Tabs (including new Yadokari Appearance Studio!)
+        let all_tabs = [
             (SettingsTab::General, tr(lang, "General", "General"), rgba(132, 146, 174, 1.0), rgba(86, 98, 124, 1.0)),
+            (SettingsTab::Appearance, tr(lang, "Apariencia", "Appearance"), rgba(84, 152, 255, 1.0), rgba(154, 78, 255, 1.0)),
             (SettingsTab::Dock, "Fluid Dock", rgba(42, 160, 255, 1.0), rgba(10, 106, 232, 1.0)),
             (SettingsTab::Island, tr(lang, "Isla Dinámica", "Dynamic Island"), rgba(255, 182, 46, 1.0), rgba(235, 114, 10, 1.0)),
             (SettingsTab::Widgets, "Widgets (iPhone)", rgba(64, 226, 110, 1.0), rgba(26, 172, 72, 1.0)),
             (SettingsTab::Wallpapers, tr(lang, "Fondos 4K", "4K Wallpapers"), rgba(210, 114, 255, 1.0), rgba(142, 54, 228, 1.0)),
             (SettingsTab::Updates, tr(lang, "Actualizaciones", "Updates"), rgba(58, 214, 248, 1.0), rgba(14, 128, 232, 1.0)),
         ];
-        // 240 FPS Gliding Sidebar Active Glass Pill + Luminous Accent Bar
-        let nav_top = card.top + 84.0;
-        let glide_top = nav_top + self.sidebar_pill_idx * 44.0;
-        let glide_r = D2D_RECT_F {
-            left: card.left + 12.0,
-            top: glide_top,
-            right: side_rect.right - 12.0,
-            bottom: glide_top + 38.0,
-        };
-        if let Some(ab_b) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: glide_r.left, y: glide_r.top },
-            D2D_POINT_2F { x: glide_r.right, y: glide_r.bottom },
-            rgba(ar, ag, ab, 0.28),
-            rgba(ar, ag, ab, 0.10),
-        ) {
-            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: glide_r, radiusX: 11.0, radiusY: 11.0 }, &ab_b); }
+        let q_low = self.search_buf.trim().to_lowercase();
+        let nav_top = card.top + 88.0;
+        let row_step = 42.0;
+        if q_low.is_empty() {
+            let glide_top = nav_top + self.sidebar_pill_idx * row_step;
+            let glide_r = D2D_RECT_F {
+                left: card.left + 12.0,
+                top: glide_top,
+                right: side_rect.right - 12.0,
+                bottom: glide_top + 36.0,
+            };
+            if let Some(ab_b) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: glide_r.left, y: glide_r.top },
+                D2D_POINT_2F { x: glide_r.right, y: glide_r.bottom },
+                rgba(ar, ag, ab, 0.28),
+                rgba(ar, ag, ab, 0.10),
+            ) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: glide_r, radiusX: 11.0, radiusY: 11.0 }, &ab_b); }
+            }
+            draw_liquid_glass_rim(&d2d, glide_r, 11.0, 0.28, 0.10, 0.14, 0.9);
+            if let Some(bar) = solid_brush(&d2d, rgba(ar, ag, ab, 1.0)) {
+                let ind = D2D_RECT_F { left: glide_r.left + 2.5, top: glide_r.top + 8.0, right: glide_r.left + 5.5, bottom: glide_r.bottom - 8.0 };
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ind, radiusX: 1.5, radiusY: 1.5 }, &bar); }
+            }
         }
-        draw_liquid_glass_rim(&d2d, glide_r, 11.0, 0.28, 0.10, 0.14, 0.9);
-        if let Some(bar) = solid_brush(&d2d, rgba(ar, ag, ab, 1.0)) {
-            let ind = D2D_RECT_F { left: glide_r.left + 2.5, top: glide_r.top + 9.0, right: glide_r.left + 5.5, bottom: glide_r.bottom - 9.0 };
-            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ind, radiusX: 1.5, radiusY: 1.5 }, &bar); }
-        }
-        for (i, &(tab, label, c_top, c_bot)) in tabs.iter().enumerate() {
+        let mut slot_i = 0usize;
+        for &(tab, label, c_top, c_bot) in &all_tabs {
+            if !q_low.is_empty() && !label.to_lowercase().contains(&q_low) {
+                continue;
+            }
             let r = D2D_RECT_F {
                 left: card.left + 12.0,
-                top: nav_top + i as f32 * 44.0,
+                top: nav_top + slot_i as f32 * row_step,
                 right: side_rect.right - 12.0,
-                bottom: nav_top + 38.0 + i as f32 * 44.0,
+                bottom: nav_top + 36.0 + slot_i as f32 * row_step,
             };
+            slot_i += 1;
             let active = self.tab == tab;
             let hov = self.is_hovered(r);
-            if !active && hov {
-                if let Some(ab_b) = solid_brush(&d2d, rgba(255, 255, 255, 0.055)) {
+            if (active && !q_low.is_empty()) || (!active && hov) {
+                if let Some(ab_b) = solid_brush(&d2d, if active { rgba(ar, ag, ab, 0.28) } else { rgba(255, 255, 255, 0.055) }) {
                     unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 11.0, radiusY: 11.0 }, &ab_b); }
                 }
             }
-            let ib = D2D_RECT_F { left: r.left + 10.0, top: r.top + 7.0, right: r.left + 34.0, bottom: r.bottom - 7.0 };
+            let ib = D2D_RECT_F { left: r.left + 10.0, top: r.top + 6.0, right: r.left + 34.0, bottom: r.bottom - 6.0 };
             if let Some(bb) = linear_gradient_brush(
                 &d2d,
                 D2D_POINT_2F { x: ib.left, y: ib.top },
@@ -796,16 +871,38 @@ impl SettingsWindow {
         }
         self.hits.push(HitItem { rect: perf, action: ControlAction::CopyDiagnostics });
 
-        // 3. Right Content Canvas
+        // 3. Right Content Canvas with macOS `< | >` Back/Forward History Pill!
+        let nav_pill = D2D_RECT_F {
+            left: side_rect.right + 28.0,
+            top: card.top + 17.0,
+            right: side_rect.right + 86.0,
+            bottom: card.top + 43.0,
+        };
+        if let Some(np) = solid_brush(&d2d, rgba(255, 255, 255, 0.065)) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: nav_pill, radiusX: 13.0, radiusY: 13.0 }, &np); }
+        }
+        draw_liquid_glass_rim(&d2d, nav_pill, 13.0, 0.24, 0.08, 0.14, 0.85);
+        let back_r = D2D_RECT_F { right: nav_pill.left + 29.0, ..nav_pill };
+        let fwd_r = D2D_RECT_F { left: nav_pill.left + 29.0, ..nav_pill };
+        draw_text_center(gfx, &d2d, "‹", back_r, 16.5, weight_semibold(), rgba(255, 255, 255, if self.nav_back.is_empty() { 0.28 } else { 0.90 }));
+        draw_text_center(gfx, &d2d, "›", fwd_r, 16.5, weight_semibold(), rgba(255, 255, 255, if self.nav_forward.is_empty() { 0.28 } else { 0.90 }));
+        if !self.nav_back.is_empty() {
+            self.hits.push(HitItem { rect: back_r, action: ControlAction::NavBack });
+        }
+        if !self.nav_forward.is_empty() {
+            self.hits.push(HitItem { rect: fwd_r, action: ControlAction::NavForward });
+        }
+
         let content = D2D_RECT_F {
             left: side_rect.right + 28.0,
-            top: card.top + 22.0,
+            top: card.top + 20.0,
             right: card.right - 28.0,
             bottom: card.bottom - 22.0,
         };
 
         match self.tab {
             SettingsTab::General => self.render_general(gfx, &d2d, cfg, content),
+            SettingsTab::Appearance => self.render_appearance_tab(gfx, &d2d, cfg, content),
             SettingsTab::Dock => self.render_dock_tab(gfx, &d2d, cfg, content),
             SettingsTab::Island => self.render_island_tab(gfx, &d2d, cfg, content),
             SettingsTab::Widgets => self.render_widgets_tab(gfx, &d2d, cfg, content),
@@ -844,7 +941,35 @@ impl SettingsWindow {
                     self.focused_field = None;
                     match act {
                         ControlAction::Close => self.close(),
-                        ControlAction::Tab(t) => self.tab = t,
+                        ControlAction::Minimize => unsafe {
+                            let _ = ShowWindow(self.hwnd, windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE);
+                        },
+                        ControlAction::NavBack => {
+                            if let Some(prev) = self.nav_back.pop() {
+                                self.nav_forward.push(self.tab);
+                                self.tab = prev;
+                            }
+                        }
+                        ControlAction::NavForward => {
+                            if let Some(next) = self.nav_forward.pop() {
+                                self.nav_back.push(self.tab);
+                                self.tab = next;
+                            }
+                        }
+                        ControlAction::Tab(t) => self.switch_tab(t),
+                        ControlAction::SetAppearanceMode(m) => {
+                            actions.push(AppAction::SetAppearanceMode(m));
+                        }
+                        ControlAction::SetIconStyle(st) => {
+                            cfg.icon_style = st;
+                            cfg.save();
+                            actions.push(AppAction::RefreshDockIcons);
+                        }
+                        ControlAction::ToggleDockLaunchpad => {
+                            cfg.dock_show_launchpad = !cfg.dock_show_launchpad;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                        }
                         ControlAction::SetLang(l) => {
                             cfg.language = l;
                             cfg.save();
@@ -1078,6 +1203,8 @@ impl SettingsWindow {
                                 actions.push(AppAction::ApplyMacosCursorScale);
                             } else if sk == SliderKind::NightShiftStrength {
                                 actions.push(AppAction::ApplyNightShiftStrength);
+                            } else if sk == SliderKind::GlassBlur || sk == SliderKind::GlassOpacity {
+                                actions.push(AppAction::ApplyLiquidGlassStyle);
                             } else {
                                 actions.push(AppAction::ApplyConfigChanges);
                             }
@@ -1312,6 +1439,8 @@ impl SettingsWindow {
                     apply_slider_value(cfg, sk, n);
                     if sk == SliderKind::NightShiftStrength {
                         actions.push(AppAction::ApplyNightShiftStrength);
+                    } else if sk == SliderKind::GlassBlur || sk == SliderKind::GlassOpacity {
+                        actions.push(AppAction::ApplyLiquidGlassStyle);
                     } else if sk == SliderKind::IslandMargin {
                         actions.push(AppAction::PreviewIslandLayout);
                     } else if sk != SliderKind::CursorScale {
@@ -1345,6 +1474,8 @@ impl SettingsWindow {
                     cfg.save();
                     if sk == SliderKind::CursorScale {
                         actions.push(AppAction::ApplyMacosCursorScale);
+                    } else if sk == SliderKind::GlassBlur || sk == SliderKind::GlassOpacity {
+                        actions.push(AppAction::ApplyLiquidGlassStyle);
                     } else if sk != SliderKind::NightShiftStrength {
                         actions.push(AppAction::ApplyConfigChanges);
                     }
@@ -1365,18 +1496,16 @@ impl SettingsWindow {
                 } else if self.focused_field.is_none() {
                     let next_tab = match vk {
                         0x31 => Some(SettingsTab::General),
-                        0x32 => Some(SettingsTab::Dock),
-                        0x33 => Some(SettingsTab::Island),
-                        0x34 => Some(SettingsTab::Widgets),
-                        0x35 => Some(SettingsTab::Wallpapers),
-                        0x36 => Some(SettingsTab::Updates),
+                        0x32 => Some(SettingsTab::Appearance),
+                        0x33 => Some(SettingsTab::Dock),
+                        0x34 => Some(SettingsTab::Island),
+                        0x35 => Some(SettingsTab::Widgets),
+                        0x36 => Some(SettingsTab::Wallpapers),
+                        0x37 => Some(SettingsTab::Updates),
                         _ => None,
                     };
                     if let Some(t) = next_tab {
-                        if self.tab != t {
-                            self.tab = t;
-                            self.dirty = true;
-                        }
+                        self.switch_tab(t);
                     }
                 }
             }
@@ -1385,6 +1514,7 @@ impl SettingsWindow {
                     let ch = wparam.0 as u32;
                     let max_len = if fid == TextFieldId::UpdateFeedUrl { 180 } else { 48 };
                     let buf = match fid {
+                        TextFieldId::SidebarSearch => &mut self.search_buf,
                         TextFieldId::WeatherCity => &mut self.city_buf,
                         TextFieldId::StockTickers => &mut self.stocks_buf,
                         TextFieldId::NewReminder => &mut self.reminder_buf,
@@ -1419,6 +1549,9 @@ impl SettingsWindow {
 
     fn commit_field(&mut self, fid: TextFieldId, cfg: &mut AppConfig, actions: &mut Vec<AppAction>) {
         match fid {
+            TextFieldId::SidebarSearch => {
+                // Keep search active until user clears it
+            }
             TextFieldId::WeatherCity => {
                 let c = self.city_buf.trim().to_string();
                 if !c.is_empty() {
@@ -1485,6 +1618,11 @@ fn draw_sidebar_tab_icon(
                 d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 2.2, y: cy - 3.2 }, radiusX: 2.4, radiusY: 2.4 }, &wb);
                 d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 2.4, y: cy + 3.2 }, radiusX: 2.4, radiusY: 2.4 }, &wb);
             }
+            SettingsTab::Appearance => {
+                // Overlapping macOS Liquid Glass circles emblem
+                d2d.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 2.6, y: cy }, radiusX: 4.5, radiusY: 4.5 }, &wdim, 1.4, None);
+                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + 2.6, y: cy }, radiusX: 4.2, radiusY: 4.2 }, &wb);
+            }
             SettingsTab::Dock => {
                 // Dock capsule base + 3 mini square app icons
                 let tray = D2D_RECT_F { left: cx - 7.5, top: cy + 1.5, right: cx + 7.5, bottom: cy + 6.0 };
@@ -1536,6 +1674,8 @@ fn draw_sidebar_tab_icon(
 
 fn apply_slider_value(cfg: &mut AppConfig, kind: SliderKind, n: f32) {
     match kind {
+        SliderKind::GlassBlur => cfg.glass_blur = n.clamp(0.0, 1.0),
+        SliderKind::GlassOpacity => cfg.glass_opacity = n.clamp(0.0, 1.0),
         SliderKind::DockIconSize => cfg.dock_icon_size = (34.0 + n * 30.0).round(),
         SliderKind::DockMag => cfg.dock_magnification = 1.0 + n * 0.75,
         SliderKind::IslandMargin => cfg.island_top_margin = (4.0 + n * 24.0).round() as i32,
@@ -1604,9 +1744,10 @@ mod tests {
     }
 
     #[test]
-    fn settings_tabs_index_matches_all_six_sections() {
+    fn settings_tabs_index_matches_all_seven_sections() {
         let tabs = [
             SettingsTab::General,
+            SettingsTab::Appearance,
             SettingsTab::Dock,
             SettingsTab::Island,
             SettingsTab::Widgets,
@@ -1616,6 +1757,11 @@ mod tests {
         for (i, t) in tabs.iter().enumerate() {
             assert_eq!(t.index(), i);
         }
+        let mut cfg = AppConfig::default();
+        apply_slider_value(&mut cfg, SliderKind::GlassBlur, 0.75);
+        apply_slider_value(&mut cfg, SliderKind::GlassOpacity, 0.25);
+        assert!((cfg.glass_blur - 0.75).abs() < 1e-4);
+        assert!((cfg.glass_opacity - 0.25).abs() < 1e-4);
     }
 }
 

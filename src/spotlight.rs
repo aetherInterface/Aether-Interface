@@ -23,17 +23,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial, IconTint};
+use crate::config::{tr, AppConfig, IconTint};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel, draw_liquid_glass_rim,
+    d2d_bitmap_from_pbgra, draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim,
     draw_soft_shadow, draw_text_aligned, draw_text_center, draw_text_left, draw_text_right,
-    extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
+    extract_app_icon_styled, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
     weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::icons_vec::{
-    draw_sf_caffeine, draw_sf_capture, draw_sf_control_center, draw_sf_gamepad, draw_sf_gear,
-    draw_sf_lock, draw_sf_moon, draw_sf_power, draw_sf_search, draw_sf_sparkle,
-    draw_sf_windows_grid,
+    draw_sf_caffeine, draw_sf_capture, draw_sf_control_center, draw_sf_dark_mode_half,
+    draw_sf_gamepad, draw_sf_gear, draw_sf_lock, draw_sf_moon, draw_sf_power, draw_sf_search,
+    draw_sf_sparkle, draw_sf_windows_grid,
+};
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, map_window_backdrop_src,
 };
 use crate::shared::{AppAction, PowerPlan};
 use crate::shell::{
@@ -45,9 +48,57 @@ use crate::shell::{
 
 const SPOTLIGHT_CLASS: &str = "AetherSpotlightWnd";
 const BAR_W_DIP: f32 = 748.0;
-const BAR_H_DIP: f32 = 454.0;
+const BAR_H_DIP: f32 = 488.0;
+const CHIPS_H_DIP: f32 = 34.0;
 const SHADOW_PAD: f32 = 16.0;
 const MAX_RESULTS: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpotlightFilter {
+    All,
+    Apps,
+    Actions,
+    Files,
+    Web,
+}
+
+impl SpotlightFilter {
+    fn all() -> &'static [SpotlightFilter] {
+        &[
+            SpotlightFilter::All,
+            SpotlightFilter::Apps,
+            SpotlightFilter::Actions,
+            SpotlightFilter::Files,
+            SpotlightFilter::Web,
+        ]
+    }
+    fn label(self, lang: crate::config::Language) -> &'static str {
+        match self {
+            SpotlightFilter::All => tr(lang, "Todo", "All"),
+            SpotlightFilter::Apps => "Apps",
+            SpotlightFilter::Actions => tr(lang, "Acciones", "Actions"),
+            SpotlightFilter::Files => tr(lang, "Archivos", "Files"),
+            SpotlightFilter::Web => "Web",
+        }
+    }
+    fn matches(self, kind: &SpotlightKind) -> bool {
+        match self {
+            SpotlightFilter::All => true,
+            SpotlightFilter::Apps => matches!(kind, SpotlightKind::App { .. } | SpotlightKind::Window { .. }),
+            SpotlightFilter::Actions => matches!(
+                kind,
+                SpotlightKind::Command(_)
+                    | SpotlightKind::CalcResult(_)
+                    | SpotlightKind::ColorSwatch(_, _)
+                    | SpotlightKind::Emoji { .. }
+                    | SpotlightKind::ClipboardItem(_)
+                    | SpotlightKind::ClearClipboardHistory
+            ),
+            SpotlightFilter::Files => matches!(kind, SpotlightKind::File { .. }),
+            SpotlightFilter::Web => matches!(kind, SpotlightKind::WebSearch(_) | SpotlightKind::OpenUrl(_)),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum SpotlightKind {
@@ -77,6 +128,8 @@ struct SpotlightResult {
 pub struct SpotlightWindow {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
@@ -94,6 +147,7 @@ pub struct SpotlightWindow {
     mouse_hover_unlocked: bool,
 
     query: String,
+    filter: SpotlightFilter,
     selected: usize,
     apps: Vec<IndexedApp>,
     user_files: Vec<(String, String, String)>,
@@ -106,6 +160,7 @@ pub struct SpotlightWindow {
     last_clip_seq: u32,
     results: Vec<SpotlightResult>,
     row_rects: Vec<D2D_RECT_F>,
+    chip_rects: Vec<(D2D_RECT_F, SpotlightFilter)>,
     pin_btn_rect: Option<D2D_RECT_F>,
     icon_cache: HashMap<String, ID2D1Bitmap>,
 }
@@ -154,6 +209,8 @@ impl SpotlightWindow {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 w_px: w_px as u32,
                 h_px: h_px as u32,
@@ -170,6 +227,7 @@ impl SpotlightWindow {
                 open_cursor_pt: POINT::default(),
                 mouse_hover_unlocked: false,
                 query: String::new(),
+                filter: SpotlightFilter::All,
                 selected: 0,
                 apps: Vec::new(),
                 user_files: Vec::new(),
@@ -182,6 +240,7 @@ impl SpotlightWindow {
                 last_clip_seq: clipboard_sequence_number(),
                 results: Vec::new(),
                 row_rects: Vec::new(),
+                chip_rects: Vec::new(),
                 pin_btn_rect: None,
                 icon_cache: HashMap::new(),
             })
@@ -263,8 +322,32 @@ impl SpotlightWindow {
         self.open_windows = collect_open_windows(own_pid);
         self.pending_high_surrogate = None;
         self.query = initial.to_string();
+        self.filter = SpotlightFilter::All;
         self.selected = 0;
         self.rebuild_results(cfg);
+        self.backdrop_bmp = None;
+
+        let mon = get_cursor_monitor_rect();
+        let dpi = get_dpi_scale(self.hwnd);
+        self.dpi_scale = dpi;
+        self.w_px = ((BAR_W_DIP + SHADOW_PAD * 2.0) * dpi).round() as u32;
+        self.h_px = ((BAR_H_DIP + SHADOW_PAD * 2.0) * dpi).round() as u32;
+        let x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
+        let y = mon.top + ((mon.bottom - mon.top) as f32 * 0.18).round() as i32;
+        self.anchor_x = x;
+        self.anchor_y = y;
+
+        // Capture live screen directly behind Spotlight BEFORE ShowWindow -> zero flicker, crystal-clear Liquid Glass!
+        self.backdrop_pixels = capture_screen_region_blurred(
+            windows::Win32::Foundation::RECT {
+                left: x,
+                top: y,
+                right: x + self.w_px as i32,
+                bottom: y + self.h_px as i32,
+            },
+            cfg.glass_blur,
+        );
+
         self.visible = true;
         self.fade_alpha = 0.08;
         self.slide_y = -14.0;
@@ -274,16 +357,6 @@ impl SpotlightWindow {
         self.mouse_hover_unlocked = false;
         unsafe { let _ = GetCursorPos(&mut self.open_cursor_pt); }
         self.dirty = true;
-
-        let mon = get_cursor_monitor_rect();
-        let dpi = get_dpi_scale(self.hwnd);
-        self.dpi_scale = dpi;
-        self.w_px = ((BAR_W_DIP + SHADOW_PAD * 2.0) * dpi).round() as u32;
-        self.h_px = ((BAR_H_DIP + SHADOW_PAD * 2.0) * dpi).round() as u32;
-        let x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
-        let y = mon.top + ((mon.bottom - mon.top) as f32 * 0.19).round() as i32;
-        self.anchor_x = x;
-        self.anchor_y = y;
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -306,6 +379,8 @@ impl SpotlightWindow {
         }
         self.visible = false;
         self.surface = None; // 0 MB RAM while closed!
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
         self.icon_cache.clear();
         self.user_files.clear();
         self.file_search.request(None);
@@ -752,6 +827,20 @@ impl SpotlightWindow {
         // 2. Built-in Aether & Windows Quick Commands
         let commands: Vec<(&str, &str, &str, [u8; 3], AppAction)> = vec![
             (
+                tr(lang, "Modo Oscuro / Claro (Dark Mode)", "Dark Mode (Switch Light & Dark)"),
+                tr(lang, "Acción · Alterna el tema claro y oscuro en Windows y Aether", "Action · Switch light and dark across Windows & Aether"),
+                "DARK",
+                [138, 168, 255],
+                AppAction::ToggleSystemDarkMode,
+            ),
+            (
+                tr(lang, "Apariencia y Liquid Glass", "Appearance & Liquid Glass Studio"),
+                tr(lang, "Desenfoque, opacidad de cristal y estilos de iconos", "Glass blur, opacity & Transparent/Dark/Tinted icons"),
+                "GLASS",
+                [90, 200, 250],
+                AppAction::OpenSettingsTab(1),
+            ),
+            (
                 tr(lang, "Mission Control (Exposé — Todas las ventanas)", "Mission Control (Exposé — All Windows)"),
                 "Ctrl + Alt + M · Vista panorámica en vivo GPU",
                 "EXP",
@@ -1142,7 +1231,7 @@ impl SpotlightWindow {
                 self.results.push(r);
             }
 
-            if self.results.len() < MAX_RESULTS {
+            if self.results.len() < MAX_RESULTS && (self.filter == SpotlightFilter::All || self.filter == SpotlightFilter::Web) {
                 self.results.push(SpotlightResult {
                     title: format!("{} \"{}\"", tr(lang, "Buscar en la web:", "Search Web:"), q),
                     subtitle: "Google Search".to_string(),
@@ -1151,6 +1240,10 @@ impl SpotlightWindow {
                     kind: SpotlightKind::WebSearch(q.to_string()),
                 });
             }
+        }
+
+        if self.filter != SpotlightFilter::All {
+            self.results.retain(|r| self.filter.matches(&r.kind));
         }
 
         self.results.truncate(MAX_RESULTS);
@@ -1193,7 +1286,7 @@ impl SpotlightWindow {
             }
             win_moved = true;
         }
-        let target_pill_y = SHADOW_PAD + 62.0 + 7.0 + self.selected as f32 * 52.0;
+        let target_pill_y = SHADOW_PAD + 62.0 + CHIPS_H_DIP + 7.0 + self.selected as f32 * 52.0;
         if !self.sel_pill_init {
             self.sel_pill_y = target_pill_y;
             self.sel_pill_init = true;
@@ -1223,6 +1316,7 @@ impl SpotlightWindow {
         }
         self.dirty = false;
         self.row_rects.clear();
+        self.chip_rects.clear();
         self.pin_btn_rect = None;
 
         if self.surface.is_none() {
@@ -1230,6 +1324,11 @@ impl SpotlightWindow {
                 self.surface = Some(s);
             } else {
                 return;
+            }
+        }
+        if self.backdrop_bmp.is_none() {
+            if let (Some(s), Some((bw, bh, px))) = (self.surface.as_ref(), self.backdrop_pixels.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
             }
         }
 
@@ -1242,12 +1341,14 @@ impl SpotlightWindow {
                 };
                 if let Some(icon) = icon_opt {
                     if !icon.is_empty() && !self.icon_cache.contains_key(icon) {
-                        if let Some(bmp) = extract_app_icon_bitmap(
+                        if let Some(bmp) = extract_app_icon_styled(
                             gfx,
                             &s.d2d,
                             icon,
+                            0,
+                            cfg.icon_style,
                             IconTint::Original,
-                            cfg.wallpaper_accent_rgb,
+                            cfg.accent_rgb(),
                             cfg.macos_app_icons,
                         ) {
                             self.icon_cache.insert(icon.clone(), bmp);
@@ -1264,9 +1365,9 @@ impl SpotlightWindow {
         let list_h = if has_preview {
             (MAX_RESULTS as f32) * row_h + 14.0
         } else {
-            0.0
+            42.0
         };
-        let card_h = (input_h + list_h + footer_h).min(BAR_H_DIP);
+        let card_h = (input_h + CHIPS_H_DIP + list_h + footer_h).min(BAR_H_DIP);
 
         let card = D2D_RECT_F {
             left: SHADOW_PAD,
@@ -1283,22 +1384,40 @@ impl SpotlightWindow {
 
         let accent = cfg.accent_rgb();
         let [ar, ag, ab] = accent;
-        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let light = cfg.is_light_mode();
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
-        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.52) };
+        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.56) };
 
-        // 1. Floating macOS 26 Tahoe Spotlight Liquid Glass Container
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 24.0, accent, light);
+        // 1. Real-Time Blurred & Refracted Yadokari Liquid Glass Spotlight Container!
+        let win_w_dip = BAR_W_DIP + SHADOW_PAD * 2.0;
+        let win_h_dip = BAR_H_DIP + SHADOW_PAD * 2.0;
+        let bd_opt = self
+            .backdrop_bmp
+            .as_ref()
+            .zip(self.backdrop_pixels.as_ref().map(|(w, h, _)| (*w as f32, *h as f32)))
+            .map(|(bmp, (bw, bh))| (bmp, map_window_backdrop_src(card, win_w_dip, win_h_dip, bw, bh)));
+        draw_liquid_glass_capsule(
+            gfx,
+            &d2d,
+            bd_opt,
+            card,
+            26.0,
+            (cfg.glass_opacity + 0.10).min(0.88),
+            light,
+            accent,
+            None,
+            false,
+        );
 
-        // 2. Search Input Bar with Pure SF Symbol Magnifying Glass
+        // 2. Search Input Bar with SF Magnifying Glass + Inline Ghost Autocomplete (`dark — Open`) + Right Preview Icon!
         let m_cx = card.left + 32.0;
         let m_cy = card.top + input_h * 0.5;
-        draw_sf_search(gfx, &d2d, m_cx, m_cy, 19.5, if light { rgba(22, 26, 38, 0.72) } else { rgba(255, 255, 255, 0.78) });
+        draw_sf_search(gfx, &d2d, m_cx, m_cy, 19.5, if light { rgba(22, 26, 38, 0.72) } else { rgba(255, 255, 255, 0.80) });
 
         let placeholder = tr(
             cfg.language,
-            "Buscar apps, calcular (240*16), emoji (:fire) o Siri (> abre Spotify)...",
-            "Search apps, math (240*16), emoji (:fire) or Siri (> open Spotify)...",
+            "Buscar apps, modo oscuro, calcular (240*16) o Siri (> abre Spotify)...",
+            "Search apps, dark mode, math (240*16) or Siri (> open Spotify)...",
         );
         let disp = if self.query.is_empty() {
             placeholder.to_string()
@@ -1312,32 +1431,121 @@ impl SpotlightWindow {
             D2D_RECT_F {
                 left: card.left + 56.0,
                 top: card.top + 6.0,
-                right: card.right - 92.0,
+                right: card.right - 96.0,
                 bottom: card.top + input_h - 4.0,
             },
-            18.0,
+            18.5,
             if self.query.is_empty() { weight_normal() } else { weight_medium() },
             if self.query.is_empty() { fg_sub } else { fg },
         );
 
-        // Right-side "Alt+Space" shortcut badge
-        let kb_r = D2D_RECT_F {
-            left: card.right - 84.0,
-            top: card.top + 19.0,
-            right: card.right - 16.0,
-            bottom: card.top + 43.0,
-        };
-        if let Some(kbg) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.44 } else { 0.08 })) {
-            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: kb_r, radiusX: 7.0, radiusY: 7.0 }, &kbg); }
+        // Inline Yadokari ghost hint right beside query (`— Open` / `— Abrir`)
+        if !self.query.is_empty() {
+            if let Some(top_res) = self.results.get(self.selected) {
+                let (qw, _) = gfx.measure_text(&disp, 18.5, weight_medium());
+                let hint_x = card.left + 56.0 + qw + 10.0;
+                if hint_x < card.right - 130.0 {
+                    let ghost = format!("— {}", tr(cfg.language, "Abrir", "Open"));
+                    draw_text_left(
+                        gfx,
+                        &d2d,
+                        &ghost,
+                        D2D_RECT_F {
+                            left: hint_x,
+                            top: card.top + 8.0,
+                            right: card.right - 96.0,
+                            bottom: card.top + input_h - 4.0,
+                        },
+                        16.5,
+                        weight_normal(),
+                        fg_sub,
+                    );
+                }
+                // Right-side selected preview badge icon inside input bar (Yadokari Screenshot 2!)
+                let prev_badge = D2D_RECT_F {
+                    left: card.right - 50.0,
+                    top: card.top + 15.0,
+                    right: card.right - 18.0,
+                    bottom: card.top + 47.0,
+                };
+                match &top_res.kind {
+                    SpotlightKind::App { icon, .. } | SpotlightKind::Window { icon, .. } => {
+                        if let Some(bmp) = self.icon_cache.get(icon) {
+                            draw_fast_bitmap(&d2d, bmp, prev_badge, 1.0);
+                        }
+                    }
+                    SpotlightKind::Command(AppAction::ToggleSystemDarkMode) => {
+                        if let Some(bg) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.35 } else { 0.14 })) {
+                            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: prev_badge, radiusX: 9.0, radiusY: 9.0 }, &bg); }
+                        }
+                        draw_sf_dark_mode_half(gfx, &d2d, (prev_badge.left + prev_badge.right) * 0.5, (prev_badge.top + prev_badge.bottom) * 0.5, 18.0, fg);
+                    }
+                    _ => {
+                        let [pr, pg, pb] = top_res.accent;
+                        if let Some(bg) = solid_brush(&d2d, rgba(pr, pg, pb, 0.28)) {
+                            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: prev_badge, radiusX: 9.0, radiusY: 9.0 }, &bg); }
+                        }
+                        draw_text_center(gfx, &d2d, &top_res.badge, prev_badge, 9.0, weight_bold(), fg);
+                    }
+                }
+            }
+        } else {
+            // Right-side "Alt+Space" shortcut badge when input is empty
+            let kb_r = D2D_RECT_F {
+                left: card.right - 84.0,
+                top: card.top + 19.0,
+                right: card.right - 16.0,
+                bottom: card.top + 43.0,
+            };
+            if let Some(kbg) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.44 } else { 0.10 })) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: kb_r, radiusX: 7.0, radiusY: 7.0 }, &kbg); }
+            }
+            draw_text_center(gfx, &d2d, "Alt+Space", kb_r, 10.2, weight_semibold(), fg_sub);
         }
-        draw_text_center(gfx, &d2d, "Alt+Space", kb_r, 10.2, weight_semibold(), fg_sub);
 
-        // Divider below input
-        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.28 } else { 0.09 })) {
+        // 2b. Interactive Yadokari Category Filter Chips (`All | Apps | Actions | Files | Web`)
+        let chip_y = card.top + input_h;
+        let mut cx = card.left + 16.0;
+        for &flt in SpotlightFilter::all() {
+            let lbl = flt.label(cfg.language);
+            let (tw, _) = gfx.measure_text(lbl, 11.4, weight_semibold());
+            let cw = tw + 22.0;
+            let cr = D2D_RECT_F {
+                left: cx,
+                top: chip_y + 3.0,
+                right: cx + cw,
+                bottom: chip_y + CHIPS_H_DIP - 5.0,
+            };
+            let active = self.filter == flt;
+            let bg_c = if active {
+                rgba(ar, ag, ab, 0.34)
+            } else if light {
+                rgba(255, 255, 255, 0.36)
+            } else {
+                rgba(255, 255, 255, 0.09)
+            };
+            if let Some(cb) = solid_brush(&d2d, bg_c) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 12.0, radiusY: 12.0 }, &cb); }
+            }
+            if active {
+                if let Some(bd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.72)) {
+                    unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 12.0, radiusY: 12.0 }, &bd, 1.0, None); }
+                }
+            } else {
+                draw_liquid_glass_rim(&d2d, cr, 12.0, 0.24, 0.08, 0.14, 0.8);
+            }
+            draw_text_center(gfx, &d2d, lbl, cr, 11.2, weight_semibold(), if active { fg } else { fg_sub });
+            self.chip_rects.push((cr, flt));
+            cx += cw + 8.0;
+        }
+
+        // Divider below filter chips
+        let list_top = card.top + input_h + CHIPS_H_DIP;
+        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.28 } else { 0.10 })) {
             unsafe {
                 d2d.DrawLine(
-                    D2D_POINT_2F { x: card.left + 14.0, y: card.top + input_h },
-                    D2D_POINT_2F { x: card.right - 14.0, y: card.top + input_h },
+                    D2D_POINT_2F { x: card.left + 14.0, y: list_top },
+                    D2D_POINT_2F { x: card.right - 14.0, y: list_top },
                     &dv,
                     1.0,
                     None,
@@ -1355,21 +1563,19 @@ impl SpotlightWindow {
                 right: list_right,
                 bottom: self.sel_pill_y + row_h - 4.0,
             };
-            let srr = D2D1_ROUNDED_RECT { rect: glide_row, radiusX: 12.0, radiusY: 12.0 };
+            let srr = D2D1_ROUNDED_RECT { rect: glide_row, radiusX: 14.0, radiusY: 14.0 };
             if let Some(sb) = linear_gradient_brush(
                 &d2d,
                 D2D_POINT_2F { x: glide_row.left, y: glide_row.top },
                 D2D_POINT_2F { x: glide_row.right, y: glide_row.top },
-                rgba(ar, ag, ab, 0.34),
-                rgba(ar, ag, ab, 0.14),
+                rgba(255, 255, 255, if light { 0.56 } else { 0.20 }),
+                rgba(ar, ag, ab, if light { 0.24 } else { 0.22 }),
             ) {
                 unsafe { d2d.FillRoundedRectangle(&srr, &sb); }
             }
-            if let Some(sbd) = solid_brush(&d2d, rgba(ar, ag, ab, 0.56)) {
-                unsafe { d2d.DrawRoundedRectangle(&srr, &sbd, 1.0, None); }
-            }
+            draw_liquid_glass_rim(&d2d, glide_row, 14.0, 0.52, 0.16, 0.28, 1.0);
         }
-        let mut y = card.top + input_h + 7.0;
+        let mut y = list_top + 7.0;
         for (i, res) in self.results.iter().enumerate() {
             let row = D2D_RECT_F {
                 left: card.left + 10.0,
@@ -1464,10 +1670,10 @@ impl SpotlightWindow {
 
         // 3b. Right-Side Live macOS 26 Quick-Look Preview Pane!
         if let Some(sel_res) = self.results.get(self.selected) {
-            if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.24 } else { 0.08 })) {
+            if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.24 } else { 0.10 })) {
                 unsafe {
                     d2d.DrawLine(
-                        D2D_POINT_2F { x: split_x, y: card.top + input_h + 10.0 },
+                        D2D_POINT_2F { x: split_x, y: list_top + 10.0 },
                         D2D_POINT_2F { x: split_x, y: card.bottom - footer_h - 8.0 },
                         &dv,
                         0.9,
@@ -1477,7 +1683,7 @@ impl SpotlightWindow {
             }
             let pane = D2D_RECT_F {
                 left: split_x + 12.0,
-                top: card.top + input_h + 12.0,
+                top: list_top + 12.0,
                 right: card.right - 14.0,
                 bottom: card.bottom - footer_h - 10.0,
             };
@@ -1639,6 +1845,7 @@ impl SpotlightWindow {
                     let ic = rgba(pr.saturating_add(36), pg.saturating_add(36), pb.saturating_add(36), 1.0);
                     let icy = (badge_r.top + badge_r.bottom) * 0.5;
                     match act {
+                        AppAction::ToggleSystemDarkMode => draw_sf_dark_mode_half(gfx, &d2d, pcx, icy, 30.0, ic),
                         AppAction::ToggleMissionControl => draw_sf_windows_grid(&d2d, pcx, icy, 30.0, ic),
                         AppAction::ToggleControlCenter => draw_sf_control_center(&d2d, pcx, icy, 30.0, ic),
                         AppAction::OpenPowerDialog => draw_sf_power(gfx, &d2d, pcx, icy, 30.0, ic),
@@ -1829,6 +2036,17 @@ impl SpotlightWindow {
                 if let Some(pr) = self.pin_btn_rect {
                     if lx >= pr.left && lx <= pr.right && ly >= pr.top && ly <= pr.bottom {
                         self.toggle_selected_clip_pin(cfg, actions);
+                        return;
+                    }
+                }
+                for &(cr, flt) in &self.chip_rects {
+                    if lx >= cr.left && lx <= cr.right && ly >= cr.top && ly <= cr.bottom {
+                        if self.filter != flt {
+                            self.filter = flt;
+                            self.selected = 0;
+                            self.rebuild_results(cfg);
+                            self.dirty = true;
+                        }
                         return;
                     }
                 }

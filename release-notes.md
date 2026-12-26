@@ -1,10 +1,11 @@
-# Aether Interface Pro 3.0.9
+## Aether Interface Pro v4.0.0 — macOS 26 Tahoe Liquid Glass Edition
 
-## Correcciones del escritorio
-
-- Evita hacer transparente la vista de Explorer al ocultar los iconos nativos, lo que podía impedir que se viera el fondo.
-- Recupera la vista del escritorio cuando detecta la transparencia dejada por versiones anteriores.
-- Prepara fondos en archivos temporales y descarta cachés PNG incompletas.
-- Aplica la última selección de fondo y guarda los ajustes después de que Windows confirme el cambio.
-- Registra el estado de recuperación antes de ocultar los iconos.
-- Pide confirmación antes de vaciar la papelera, también cuando se solicita por voz.
+- **Motor Óptico Liquid Glass en tiempo real (`src/liquid_glass.rs`):** desenfoque gaussiano real del escritorio y aplicaciones abiertas detrás del Dock, la Barra de Menú, el Centro de Control, Spotlight y el carrusel de ventanas, con intensidad de desenfoque y opacidad regulables en vivo a 240 Hz.
+- **Centro de Control Flotante estilo Yadokari:** cápsulas y orbes de cristal independientes con separación transparente (Bluetooth, Wi-Fi, Now Playing 2×2 con ecualizador, 4 orbes rápidos: Modo Claro/Oscuro real en Windows, Night Shift, Mission Control y Modo Juego, Captura, Cuentagotas, Enfoque, sliders finos Pantalla y Sonido con selector de salida/micrófono y barra inferior).
+- **Barra de Menú macOS Tahoe a ancho completo:** barra translúcida de borde a borde con logo Aether, app activa y menús funcionales (`Archivo`, `Edición`, `Ver`, `Ir`, `Ventana`), bandeja rápida, volumen, multimedia, Spotlight, Centro de Control y fecha/reloj, respetando la Isla Dinámica en primer plano.
+- **Fluid Dock 6.0 con 4 estilos de iconos (`Original`, `Oscuro`, `Transparente` cristal claro y `Tintado`):** incluye botón Launchpad, icono Finder cristalino y reflejo en tiempo real del fondo.
+- **Carrusel multi-ventana flotante sobre el Dock:** tarjetas flotantes estilo macOS con semáforos clicables (`● ● ●`), título centrado, vista previa GPU en vivo y elevación elástica al pasar el ratón.
+- **Spotlight 7.0 Liquid Glass:** autocompletado en línea, chips de filtro (`Todo | Apps | Acciones | Archivos | Web`), cambio rápido de Modo Oscuro/Claro y búsqueda de archivos en segundo plano.
+- **Nuevo Estudio de Apariencia en Ajustes:** semáforos macOS, navegación `< | >`, buscador lateral, selector visual `Claro | Oscuro | Auto`, vista previa EN VIVO de Liquid Glass con sliders de desenfoque y opacidad, paleta de acentos y 4 tarjetas visuales de estilo de iconos.
+- **Corrección crítica en Aether Finder:** solucionado el encogimiento de la ventana al hacer clic antes de redimensionar manualmente.
+- **Restauración de la Pantalla de Bloqueo estilo iPhone multi-monitor:** `Ctrl+Alt+L` y los botones de bloqueo muestran la pantalla de bloqueo Liquid Glass personalizada en todos los monitores sin bloquear Windows de forma nativa.

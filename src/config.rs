@@ -59,6 +59,58 @@ pub enum DockMaterial {
 }
 
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AppearanceMode {
+    Light,
+    #[default]
+    Dark,
+    Auto,
+}
+
+impl AppearanceMode {
+    pub fn all() -> &'static [AppearanceMode] {
+        &[AppearanceMode::Light, AppearanceMode::Dark, AppearanceMode::Auto]
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            AppearanceMode::Light => tr(lang, "Claro", "Light"),
+            AppearanceMode::Dark => tr(lang, "Oscuro", "Dark"),
+            AppearanceMode::Auto => tr(lang, "Auto", "Auto"),
+        }
+    }
+}
+
+/// macOS 26 Tahoe / Yadokari 4 Icon Styles (Default, Dark, Transparent Clear Glass, Tinted)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum IconStyle {
+    Default,
+    Dark,
+    #[default]
+    Transparent,
+    Tinted,
+}
+
+impl IconStyle {
+    pub fn all() -> &'static [IconStyle] {
+        &[
+            IconStyle::Default,
+            IconStyle::Dark,
+            IconStyle::Transparent,
+            IconStyle::Tinted,
+        ]
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            IconStyle::Default => tr(lang, "Original", "Default"),
+            IconStyle::Dark => tr(lang, "Oscuro", "Dark"),
+            IconStyle::Transparent => tr(lang, "Transparente", "Transparent"),
+            IconStyle::Tinted => tr(lang, "Tintado", "Tinted"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[derive(Default)]
 pub enum AccentTheme {
@@ -68,6 +120,9 @@ pub enum AccentTheme {
     Emerald,
     SolarAmber,
     Rose,
+    Crimson,
+    Gold,
+    Graphite,
     MatchWallpaper,
 }
 
@@ -75,12 +130,15 @@ pub enum AccentTheme {
 impl AccentTheme {
     pub fn all() -> &'static [AccentTheme] {
         &[
+            AccentTheme::MatchWallpaper,
             AccentTheme::AppleBlue,
             AccentTheme::SequoiaPurple,
-            AccentTheme::Emerald,
-            AccentTheme::SolarAmber,
             AccentTheme::Rose,
-            AccentTheme::MatchWallpaper,
+            AccentTheme::Crimson,
+            AccentTheme::SolarAmber,
+            AccentTheme::Gold,
+            AccentTheme::Emerald,
+            AccentTheme::Graphite,
         ]
     }
 
@@ -91,6 +149,9 @@ impl AccentTheme {
             AccentTheme::Emerald => [48, 209, 88],
             AccentTheme::SolarAmber => [255, 159, 10],
             AccentTheme::Rose => [255, 55, 95],
+            AccentTheme::Crimson => [255, 69, 58],
+            AccentTheme::Gold => [255, 214, 10],
+            AccentTheme::Graphite => [152, 160, 174],
             AccentTheme::MatchWallpaper => wallpaper_accent,
         }
     }
@@ -113,6 +174,17 @@ pub enum LockClockStyle {
     Classic,
     Rounded,
     Editorial,
+}
+
+impl LockClockStyle {
+    pub fn label(self, lang: Language) -> &'static str {
+        match self {
+            LockClockStyle::LiquidGlass => "Liquid Glass",
+            LockClockStyle::Classic => tr(lang, "Clásico", "Classic"),
+            LockClockStyle::Rounded => tr(lang, "Redondeado", "Rounded"),
+            LockClockStyle::Editorial => "Editorial",
+        }
+    }
 }
 
 
@@ -295,6 +367,11 @@ impl HotCornerAction {
 #[serde(default)]
 pub struct AppConfig {
     pub language: Language,
+    pub appearance_mode: AppearanceMode,
+    pub icon_style: IconStyle,
+    pub glass_blur: f32,
+    pub glass_opacity: f32,
+    pub menu_bar_full_width: bool,
     pub hide_taskbar: bool,
     pub reclaim_work_area: bool,
     pub hide_desktop_icons: bool,
@@ -346,6 +423,7 @@ pub struct AppConfig {
     pub dock_hover_previews: bool,
     pub dock_sync_taskbar_pins: bool,
     pub dock_show_spotlight: bool,
+    pub dock_show_launchpad: bool,
     pub dock_show_downloads: bool,
     pub dock_show_trash: bool,
     pub dock_material: DockMaterial,
@@ -387,6 +465,11 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             language: Language::Es,
+            appearance_mode: AppearanceMode::Dark,
+            icon_style: IconStyle::Transparent,
+            glass_blur: 0.62,
+            glass_opacity: 0.18,
+            menu_bar_full_width: true,
             hide_taskbar: true,
             reclaim_work_area: true,
             hide_desktop_icons: false,
@@ -437,6 +520,7 @@ impl Default for AppConfig {
             dock_hover_previews: true,
             dock_sync_taskbar_pins: true,
             dock_show_spotlight: true,
+            dock_show_launchpad: true,
             dock_show_downloads: true,
             dock_show_trash: true,
             dock_material: DockMaterial::LiquidGlass,
@@ -598,6 +682,20 @@ impl AppConfig {
 
     pub fn accent_rgb(&self) -> [u8; 3] {
         self.accent_theme.rgb(self.wallpaper_accent_rgb)
+    }
+
+    pub fn is_light_mode(&self) -> bool {
+        match self.appearance_mode {
+            AppearanceMode::Light => true,
+            AppearanceMode::Dark => self.dock_material == DockMaterial::FrostLight,
+            AppearanceMode::Auto => {
+                // Auto follows daytime (07:00..19:59 Light, 20:00..06:59 Dark)
+                unsafe {
+                    let st = windows::Win32::System::SystemInformation::GetLocalTime();
+                    (7..20).contains(&st.wHour)
+                }
+            }
+        }
     }
 
     pub fn display_temp(&self, celsius: f32) -> f32 {
@@ -855,5 +953,33 @@ mod tests {
             assert!(seen.insert(k));
         }
         assert_eq!(seen.len(), 13);
+    }
+
+    #[test]
+    fn v4_liquid_glass_and_icon_styles_roundtrip_cleanly() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(cfg.icon_style, IconStyle::Transparent);
+        assert_eq!(cfg.appearance_mode, AppearanceMode::Dark);
+        assert!(cfg.glass_blur > 0.4 && cfg.glass_blur <= 1.0);
+        assert!(cfg.glass_opacity >= 0.0 && cfg.glass_opacity <= 0.5);
+        assert!(cfg.dock_show_launchpad);
+        for &m in AppearanceMode::all() {
+            assert!(!m.label(Language::Es).is_empty());
+            assert!(!m.label(Language::En).is_empty());
+        }
+        for &s in IconStyle::all() {
+            assert!(!s.label(Language::Es).is_empty());
+            assert!(!s.label(Language::En).is_empty());
+        }
+        cfg.appearance_mode = AppearanceMode::Light;
+        cfg.icon_style = IconStyle::Tinted;
+        cfg.glass_blur = 0.85;
+        cfg.glass_opacity = 0.42;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.appearance_mode, AppearanceMode::Light);
+        assert_eq!(back.icon_style, IconStyle::Tinted);
+        assert!((back.glass_blur - 0.85).abs() < 1e-4);
+        assert!((back.glass_opacity - 0.42).abs() < 1e-4);
     }
 }

@@ -652,3 +652,93 @@ pub fn draw_sf_capslock(gfx: &GfxContext, d2d: &ID2D1RenderTarget, cx: f32, cy: 
         );
     }
 }
+
+/// Authentic Apple SF Symbol `circle.lefthalf.filled` (Dark / Light Appearance toggle orb).
+pub fn draw_sf_dark_mode_half(gfx: &GfxContext, d2d: &ID2D1RenderTarget, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+    let r = (size * 0.42).max(4.0);
+    let sw = (size / 11.0).clamp(1.2, 2.2);
+    let Some(b) = solid_brush(d2d, color) else { return };
+    unsafe {
+        d2d.DrawEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx, y: cy },
+                radiusX: r,
+                radiusY: r,
+            },
+            &b,
+            sw,
+            None,
+        );
+    }
+    // Fill right half crescent cleanly using polygon fan
+    let mut pts = Vec::with_capacity(14);
+    let ir = (r - sw * 0.45).max(2.0);
+    for i in 0..=12 {
+        let ang = -std::f32::consts::FRAC_PI_2 + (i as f32 / 12.0) * std::f32::consts::PI;
+        pts.push(D2D_POINT_2F {
+            x: cx + ang.cos() * ir,
+            y: cy + ang.sin() * ir,
+        });
+    }
+    draw_polygon_filled(gfx, d2d, &pts, color);
+}
+
+/// Authentic Apple SF Symbol `eyedropper` (Color Picker loupe orb).
+pub fn draw_sf_eyedropper(gfx: &GfxContext, d2d: &ID2D1RenderTarget, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+    let s = size / 18.0;
+    let Some(b) = solid_brush(d2d, color) else { return };
+    let sw = (1.65 * s).clamp(1.2, 2.4);
+    unsafe {
+        // Diagonal dropper shaft from bottom-left tip to upper-right bulb
+        d2d.DrawLine(
+            D2D_POINT_2F { x: cx - 5.8 * s, y: cy + 5.8 * s },
+            D2D_POINT_2F { x: cx + 2.4 * s, y: cy - 2.4 * s },
+            &b,
+            sw * 1.1,
+            &gfx.round_stroke,
+        );
+        // Crossbar collar
+        d2d.DrawLine(
+            D2D_POINT_2F { x: cx - 0.6 * s, y: cy - 3.6 * s },
+            D2D_POINT_2F { x: cx + 3.6 * s, y: cy + 0.6 * s },
+            &b,
+            sw,
+            &gfx.round_stroke,
+        );
+        // Bulb head
+        d2d.FillEllipse(
+            &D2D1_ELLIPSE {
+                point: D2D_POINT_2F { x: cx + 4.2 * s, y: cy - 4.2 * s },
+                radiusX: 2.5 * s,
+                radiusY: 2.5 * s,
+            },
+            &b,
+        );
+    }
+}
+
+/// Authentic macOS Launchpad 3x3 rounded squircle grid glyph.
+pub fn draw_sf_launchpad_grid(d2d: &ID2D1RenderTarget, cx: f32, cy: f32, size: f32, color: D2D1_COLOR_F) {
+    let Some(b) = solid_brush(d2d, color) else { return };
+    let cell = size * 0.22;
+    let step = size * 0.31;
+    let rad = (cell * 0.30).max(1.2);
+    unsafe {
+        for r in -1..=1 {
+            for c in -1..=1 {
+                let x = cx + c as f32 * step;
+                let y = cy + r as f32 * step;
+                let rect = D2D_RECT_F {
+                    left: x - cell * 0.5,
+                    top: y - cell * 0.5,
+                    right: x + cell * 0.5,
+                    bottom: y + cell * 0.5,
+                };
+                d2d.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad },
+                    &b,
+                );
+            }
+        }
+    }
+}

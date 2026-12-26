@@ -4,9 +4,15 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
     for act in actions {
         match act {
             AppAction::OpenFinder => {
+                if app.lock_screen.is_open() { continue; }
+                app.spotlight.close();
+                app.control_center.close();
+                app.launchpad.close();
                 app.finder.open(crate::finder::home(), None);
             }
             AppAction::OpenSettings => {
+                if app.lock_screen.is_open() { continue; }
+                app.spotlight.close();
                 app.power_dialog.close();
                 app.control_center.close();
                 app.mission_control.close();
@@ -14,18 +20,81 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.dock_preview.close();
                 app.settings.open(&app.cfg, None);
             }
+            AppAction::OpenLaunchpad => {
+                if app.lock_screen.is_open() { continue; }
+                app.power_dialog.close();
+                app.control_center.close();
+                app.mission_control.close();
+                app.dock_preview.close();
+                app.spotlight.close();
+                app.launchpad.toggle(&app.cfg);
+            }
+            AppAction::SetAppearanceMode(mode) => {
+                app.cfg.appearance_mode = mode;
+                let light = app.cfg.is_light_mode();
+                app.cfg.dock_material = if light {
+                    DockMaterial::FrostLight
+                } else {
+                    DockMaterial::LiquidGlass
+                };
+                app.cfg.save();
+                set_windows_dark_mode(!light);
+                app.dock.mark_dirty();
+                app.menu_bar.mark_dirty();
+                app.control_center.dirty = true;
+                app.spotlight.dirty = true;
+                app.settings.dirty = true;
+                app.widgets.mark_all_dirty();
+                app.island.mark_dirty();
+                app.island.show_toast(
+                    format!(
+                        "{}: {}",
+                        tr(app.cfg.language, "Apariencia", "Appearance"),
+                        mode.label(app.cfg.language)
+                    ),
+                    app.cfg.accent_rgb(),
+                );
+            }
+            AppAction::ToggleSystemDarkMode => {
+                let next_mode = if app.cfg.is_light_mode() {
+                    AppearanceMode::Dark
+                } else {
+                    AppearanceMode::Light
+                };
+                app.pending_actions.push(AppAction::SetAppearanceMode(next_mode));
+            }
+            AppAction::ApplyLiquidGlassStyle => {
+                let mon = app.last_primary_mon;
+                app.wallpaper_glass.ensure_fresh(
+                    &app.gfx,
+                    mon.right - mon.left,
+                    mon.bottom - mon.top,
+                    app.cfg.glass_blur,
+                    false,
+                );
+                app.dock.mark_dirty();
+                app.menu_bar.mark_dirty();
+                app.control_center.dirty = true;
+                app.spotlight.dirty = true;
+                app.settings.dirty = true;
+                app.widgets.mark_all_dirty();
+                app.island.mark_dirty();
+            }
             AppAction::OpenSettingsTab(idx) => {
+                if app.lock_screen.is_open() { continue; }
+                app.spotlight.close();
                 app.power_dialog.close();
                 app.control_center.close();
                 app.mission_control.close();
                 app.launchpad.close();
                 app.dock_preview.close();
                 let tab = match idx {
-                    1 => SettingsTab::Dock,
-                    2 => SettingsTab::Island,
-                    3 => SettingsTab::Widgets,
-                    4 => SettingsTab::Wallpapers,
-                    5 => SettingsTab::Updates,
+                    1 => SettingsTab::Appearance,
+                    2 => SettingsTab::Dock,
+                    3 => SettingsTab::Island,
+                    4 => SettingsTab::Widgets,
+                    5 => SettingsTab::Wallpapers,
+                    6 => SettingsTab::Updates,
                     _ => SettingsTab::General,
                 };
                 app.settings.open(&app.cfg, Some(tab));
@@ -47,6 +116,8 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.spotlight.open_with_query(&app.cfg, app.own_pid, "clip ");
             }
             AppAction::ToggleControlCenter => {
+                if app.lock_screen.is_open() { continue; }
+                app.spotlight.close();
                 app.launchpad.close();
                 app.mission_control.close();
                 app.power_dialog.close();
@@ -656,7 +727,17 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.media_svc.send(AudioCommand::SetMasterVolume(v));
                 app.island.show_toast(format!("Volumen: {}%", pct.min(100)), app.cfg.accent_rgb());
             }
-            AppAction::LockPc => { lock_workstation(); }
+            AppAction::LockPc => {
+                app.power_dialog.close();
+                app.control_center.close();
+                app.spotlight.close();
+                app.launchpad.close();
+                app.mission_control.close();
+                app.dock_preview.close();
+                app.tray_capsule.close_popover();
+                // Always launch Aether's custom Multi-Monitor iPhone Liquid Glass Lock Screen!
+                app.lock_screen.lock(&app.gfx, &app.cfg);
+            }
             AppAction::TriggerSiri => {
                 app.siri.trigger_listen(app.cfg.language);
                 app.island.mark_dirty();

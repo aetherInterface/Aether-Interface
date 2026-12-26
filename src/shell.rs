@@ -36,8 +36,9 @@ use windows::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-    KEY_SET_VALUE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE,
+    REG_SZ,
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64};
@@ -1927,11 +1928,95 @@ pub fn idle_time_secs() -> u64 {
     }
 }
 
+#[allow(dead_code)]
 pub fn lock_workstation() {
     unsafe {
         if let Err(e) = LockWorkStation() {
             crate::diagnostics::log(&format!("Windows lock failed: {e}"));
         }
+    }
+}
+
+/// Reads Windows' current Dark/Light Mode from HKCU Personalize (`AppsUseLightTheme == 0` -> dark).
+#[allow(dead_code)]
+pub fn is_windows_dark_mode() -> bool {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let val_name = wide("AppsUseLightTheme");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let mut val: u32 = 0;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let ok = RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                None,
+                Some(&mut val as *mut u32 as *mut u8),
+                Some(&mut size),
+            )
+            .is_ok();
+            let _ = RegCloseKey(hkey);
+            if ok {
+                return val == 0;
+            }
+        }
+    }
+    true
+}
+
+/// Switches Windows Apps & System theme between Dark Mode (`dark = true`) and Light Mode (`dark = false`),
+/// broadcasting `WM_SETTINGCHANGE` (`ImmersiveColorSet`) so Explorer, browsers, and apps update live!
+pub fn set_windows_dark_mode(dark: bool) {
+    let subkey = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let apps_val = wide("AppsUseLightTheme");
+    let sys_val = wide("SystemUsesLightTheme");
+    let light_flag: u32 = if dark { 0 } else { 1 };
+    let bytes = light_flag.to_le_bytes();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+        .is_ok()
+        {
+            let _ = RegSetValueExW(hkey, PCWSTR(apps_val.as_ptr()), 0, REG_DWORD, Some(&bytes));
+            let _ = RegSetValueExW(hkey, PCWSTR(sys_val.as_ptr()), 0, REG_DWORD, Some(&bytes));
+            let _ = RegCloseKey(hkey);
+        }
+        // Broadcast WM_SETTINGCHANGE asynchronously on a worker thread so UI never blocks even 1 ms
+        std::thread::spawn(|| {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SendMessageTimeoutW, HWND_BROADCAST, SMTO_ABORTIFHUNG, WM_SETTINGCHANGE,
+            };
+            let param = wide("ImmersiveColorSet");
+            let mut res: usize = 0;
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(param.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                1500,
+                Some(&mut res),
+            );
+        });
     }
 }
 

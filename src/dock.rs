@@ -21,13 +21,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, CustomPin, DockMaterial, IconTint};
+use crate::config::{tr, AppConfig, CustomPin, DockMaterial, IconStyle, IconTint};
 use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_polygon_filled,
-    draw_soft_glow_ellipse, draw_soft_shadow, draw_text_center, extract_app_icon_bitmap,
+    draw_soft_glow_ellipse, draw_soft_shadow, draw_text_center, extract_app_icon_styled,
     linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, wide, DCompSurface,
     GfxContext,
+};
+use crate::icons_vec::draw_sf_launchpad_grid;
+use crate::liquid_glass::{
+    draw_liquid_glass_capsule, map_monitor_backdrop_src, WallpaperGlassCache,
 };
 use crate::shared::AppAction;
 use crate::shell::{
@@ -66,24 +70,33 @@ pub struct DockWindow {
 
     slots: Vec<DockSlot>,
     icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    cached_icon_style: IconStyle,
     cached_tint: IconTint,
     cached_accent: [u8; 3],
     cached_macos_icons: bool,
+    backdrop_bmp: Option<ID2D1Bitmap>,
+    backdrop_ver: u64,
+    backdrop_dims: (f32, f32),
 
     // Interaction & animation state
     hovered_idx: Option<usize>,
     hovered_spotlight: bool,
+    hovered_launchpad: bool,
     hovered_settings: bool,
     hovered_downloads: bool,
     hovered_trash: bool,
     pressed_idx: Option<usize>,
     pressed_spotlight: bool,
+    pressed_launchpad: bool,
     pressed_settings: bool,
     pressed_downloads: bool,
     pressed_trash: bool,
     spotlight_scale: f32,
     spotlight_target_scale: f32,
     spotlight_cx: f32,
+    launchpad_scale: f32,
+    launchpad_target_scale: f32,
+    launchpad_cx: f32,
     settings_scale: f32,
     settings_target_scale: f32,
     settings_cx: f32,
@@ -112,6 +125,7 @@ pub struct DockWindow {
     reveal_until: Option<Instant>,
     pill_rect: D2D_RECT_F,
     spotlight_rect: D2D_RECT_F,
+    launchpad_rect: D2D_RECT_F,
     settings_rect: D2D_RECT_F,
     downloads_rect: D2D_RECT_F,
     trash_rect: D2D_RECT_F,
@@ -183,22 +197,31 @@ impl DockWindow {
                 win_h_dip: init_h as f32 / dpi_scale,
                 slots: Vec::new(),
                 icon_cache: HashMap::new(),
+                cached_icon_style: cfg.icon_style,
                 cached_tint: cfg.icon_tint,
-                cached_accent: cfg.wallpaper_accent_rgb,
+                cached_accent: cfg.accent_rgb(),
                 cached_macos_icons: cfg.macos_app_icons,
+                backdrop_bmp: None,
+                backdrop_ver: 0,
+                backdrop_dims: (1.0, 1.0),
                 hovered_idx: None,
                 hovered_spotlight: false,
+                hovered_launchpad: false,
                 hovered_settings: false,
                 hovered_downloads: false,
                 hovered_trash: false,
                 pressed_idx: None,
                 pressed_spotlight: false,
+                pressed_launchpad: false,
                 pressed_settings: false,
                 pressed_downloads: false,
                 pressed_trash: false,
                 spotlight_scale: 1.0,
                 spotlight_target_scale: 1.0,
                 spotlight_cx: 0.0,
+                launchpad_scale: 1.0,
+                launchpad_target_scale: 1.0,
+                launchpad_cx: 0.0,
                 settings_scale: 1.0,
                 settings_target_scale: 1.0,
                 settings_cx: 0.0,
@@ -224,6 +247,7 @@ impl DockWindow {
                 reveal_until: None,
                 pill_rect: D2D_RECT_F::default(),
                 spotlight_rect: D2D_RECT_F::default(),
+                launchpad_rect: D2D_RECT_F::default(),
                 settings_rect: D2D_RECT_F::default(),
                 downloads_rect: D2D_RECT_F::default(),
                 trash_rect: D2D_RECT_F::default(),
@@ -253,6 +277,10 @@ impl DockWindow {
 
     pub fn clear_icon_cache(&mut self) {
         self.icon_cache.clear();
+        self.dirty = true;
+    }
+
+    pub fn mark_dirty(&mut self) {
         self.dirty = true;
     }
 
@@ -305,16 +333,20 @@ impl DockWindow {
 
     /// Synchronizes pinned + running apps while preserving current animation states smoothly.
     pub fn refresh_apps(&mut self, gfx: &GfxContext, cfg: &AppConfig) {
-        let tint_changed = self.cached_tint != cfg.icon_tint
+        let cur_accent = cfg.accent_rgb();
+        let tint_changed = self.cached_icon_style != cfg.icon_style
+            || self.cached_tint != cfg.icon_tint
             || self.cached_macos_icons != cfg.macos_app_icons
-            || (cfg.icon_tint != IconTint::Original && self.cached_accent != cfg.wallpaper_accent_rgb);
+            || ((cfg.icon_style == IconStyle::Tinted || cfg.icon_tint != IconTint::Original)
+                && self.cached_accent != cur_accent);
         if tint_changed {
             self.icon_cache.clear();
+            self.cached_icon_style = cfg.icon_style;
             self.cached_tint = cfg.icon_tint;
-            self.cached_accent = cfg.wallpaper_accent_rgb;
+            self.cached_accent = cur_accent;
             self.cached_macos_icons = cfg.macos_app_icons;
         } else {
-            self.cached_accent = cfg.wallpaper_accent_rgb;
+            self.cached_accent = cur_accent;
         }
 
         let entries = collect_dock_apps(cfg);
@@ -353,12 +385,14 @@ impl DockWindow {
             .map(|entry| {
                 let (scale, bounce) = old_state.remove(&entry.id).unwrap_or((1.0, None));
                 if !self.icon_cache.contains_key(&entry.id) {
-                    let bmp = extract_app_icon_bitmap(
+                    let bmp = extract_app_icon_styled(
                         gfx,
                         &self.surface.d2d,
                         &entry.target_path,
+                        0,
+                        cfg.icon_style,
                         cfg.icon_tint,
-                        cfg.wallpaper_accent_rgb,
+                        cfg.accent_rgb(),
                         cfg.macos_app_icons,
                     );
                     // Cache None misses too so a missing icon NEVER causes an infinite 900ms re-extraction/redraw loop!
@@ -389,9 +423,10 @@ impl DockWindow {
 
         let icon = cfg.dock_icon_size.clamp(34.0, 68.0);
         let mag = cfg.dock_magnification.clamp(1.0, 1.85);
-        // Count + Settings + optional Spotlight + optional Downloads + optional Trash
+        // Count + Settings + optional Spotlight + optional Launchpad + optional Downloads + optional Trash
         let extra_icons = 1
             + if cfg.dock_show_spotlight { 1 } else { 0 }
+            + if cfg.dock_show_launchpad { 1 } else { 0 }
             + if cfg.dock_show_downloads { 1 } else { 0 }
             + if cfg.dock_show_trash { 1 } else { 0 };
         let total_icons = self.slots.len() + extra_icons;
@@ -399,7 +434,7 @@ impl DockWindow {
             && self.slots.iter().any(|s| !s.entry.is_pinned);
         let sep_count = 1
             + if has_running_sep { 1 } else { 0 }
-            + if cfg.dock_show_spotlight { 1 } else { 0 };
+            + if cfg.dock_show_spotlight || cfg.dock_show_launchpad { 1 } else { 0 };
         let base_pill_w = PILL_PAD_X * 2.0
             + (total_icons as f32) * icon
             + (total_icons.saturating_sub(1) as f32) * ICON_GAP
@@ -580,15 +615,23 @@ impl DockWindow {
         let icon_base = cfg.dock_icon_size.clamp(34.0, 68.0);
         let max_mag = cfg.dock_magnification.clamp(1.0, 1.85);
         let sigma = icon_base * 1.45;
-        let prev_hover = (self.hovered_idx, self.hovered_spotlight, self.hovered_settings, self.hovered_downloads, self.hovered_trash);
+        let prev_hover = (
+            self.hovered_idx,
+            self.hovered_spotlight,
+            self.hovered_launchpad,
+            self.hovered_settings,
+            self.hovered_downloads,
+            self.hovered_trash,
+        );
         self.hovered_idx = None;
         self.hovered_spotlight = false;
+        self.hovered_launchpad = false;
         self.hovered_settings = false;
         self.hovered_downloads = false;
         self.hovered_trash = false;
 
         if let Some((mx, my)) = self.mouse_local {
-            // Smooth Gaussian magnification on Spotlight, Settings, Downloads, and Trash too!
+            // Smooth Gaussian magnification on Spotlight, Launchpad, Settings, Downloads, and Trash too!
             if cfg.dock_show_spotlight {
                 let dx = (mx - self.spotlight_cx).abs();
                 self.spotlight_target_scale = 1.0 + (max_mag - 1.0) * (-0.5 * (dx / sigma).powi(2)).exp();
@@ -601,6 +644,20 @@ impl DockWindow {
                 }
             } else {
                 self.spotlight_target_scale = 1.0;
+            }
+
+            if cfg.dock_show_launchpad {
+                let ldx = (mx - self.launchpad_cx).abs();
+                self.launchpad_target_scale = 1.0 + (max_mag - 1.0) * (-0.5 * (ldx / sigma).powi(2)).exp();
+                if mx >= self.launchpad_rect.left - 4.0
+                    && mx <= self.launchpad_rect.right + 4.0
+                    && my >= self.launchpad_rect.top - 16.0
+                    && my <= self.launchpad_rect.bottom + 4.0
+                {
+                    self.hovered_launchpad = true;
+                }
+            } else {
+                self.launchpad_target_scale = 1.0;
             }
 
             let sdx = (mx - self.settings_cx).abs();
@@ -641,7 +698,11 @@ impl DockWindow {
                 self.trash_target_scale = 1.0;
             }
 
-            let any_special = self.hovered_spotlight || self.hovered_settings || self.hovered_downloads || self.hovered_trash;
+            let any_special = self.hovered_spotlight
+                || self.hovered_launchpad
+                || self.hovered_settings
+                || self.hovered_downloads
+                || self.hovered_trash;
             let mut best_dist = f32::MAX;
             for (i, slot) in self.slots.iter_mut().enumerate() {
                 let dx = (mx - slot.cx).abs();
@@ -654,6 +715,7 @@ impl DockWindow {
             }
         } else {
             self.spotlight_target_scale = 1.0;
+            self.launchpad_target_scale = 1.0;
             self.settings_target_scale = 1.0;
             self.downloads_target_scale = 1.0;
             self.trash_target_scale = 1.0;
@@ -661,7 +723,16 @@ impl DockWindow {
                 slot.target_scale = 1.0;
             }
         }
-        if prev_hover != (self.hovered_idx, self.hovered_spotlight, self.hovered_settings, self.hovered_downloads, self.hovered_trash) {
+        if prev_hover
+            != (
+                self.hovered_idx,
+                self.hovered_spotlight,
+                self.hovered_launchpad,
+                self.hovered_settings,
+                self.hovered_downloads,
+                self.hovered_trash,
+            )
+        {
             self.dirty = true;
         }
 
@@ -669,6 +740,7 @@ impl DockWindow {
         let k = 1.0 - (-26.0 * dt).exp();
         for (cur, tgt) in [
             (&mut self.spotlight_scale, self.spotlight_target_scale),
+            (&mut self.launchpad_scale, self.launchpad_target_scale),
             (&mut self.settings_scale, self.settings_target_scale),
             (&mut self.downloads_scale, self.downloads_target_scale),
             (&mut self.trash_scale, self.trash_target_scale),
@@ -710,7 +782,13 @@ impl DockWindow {
                 Some((
                     self.spotlight_cx,
                     self.spotlight_rect.top - 10.0,
-                    "Spotlight (Alt+Space)".to_string(),
+                    "Spotlight".to_string(),
+                ))
+            } else if self.hovered_launchpad {
+                Some((
+                    self.launchpad_cx,
+                    self.launchpad_rect.top - 10.0,
+                    "Launchpad".to_string(),
                 ))
             } else if self.hovered_settings {
                 Some((
@@ -788,8 +866,25 @@ impl DockWindow {
         self.animating = still_moving || mouse_moved;
     }
 
-    pub fn render_if_dirty(&mut self, gfx: &mut GfxContext, cfg: &AppConfig) {
-        if !self.visible || self.hidden_for_fs || !self.dirty {
+    pub fn render_if_dirty(
+        &mut self,
+        gfx: &mut GfxContext,
+        cfg: &AppConfig,
+        wallpaper_glass: &WallpaperGlassCache,
+    ) {
+        if !self.visible || self.hidden_for_fs {
+            return;
+        }
+        if self.backdrop_ver != wallpaper_glass.version || self.backdrop_bmp.is_none() {
+            self.backdrop_bmp = wallpaper_glass.build_blurred_bitmap(gfx, &self.surface.d2d);
+            self.backdrop_ver = wallpaper_glass.version;
+            self.backdrop_dims = (
+                wallpaper_glass.width.max(1) as f32,
+                wallpaper_glass.height.max(1) as f32,
+            );
+            self.dirty = true;
+        }
+        if !self.dirty {
             return;
         }
         self.dirty = false;
@@ -806,13 +901,23 @@ impl DockWindow {
         let has_running_sep = has_pinned && first_unpinned.is_some();
 
         let spotlight_size = if cfg.dock_show_spotlight { icon_base * self.spotlight_scale } else { 0.0 };
+        let launchpad_size = if cfg.dock_show_launchpad { icon_base * self.launchpad_scale } else { 0.0 };
         let settings_size = icon_base * self.settings_scale;
         let downloads_size = if cfg.dock_show_downloads { icon_base * self.downloads_scale } else { 0.0 };
         let trash_size = if cfg.dock_show_trash { icon_base * self.trash_scale } else { 0.0 };
 
         let mut content_w = 0.0f32;
         if cfg.dock_show_spotlight {
-            content_w += spotlight_size + SEP_WIDTH;
+            content_w += spotlight_size;
+            if cfg.dock_show_launchpad {
+                content_w += ICON_GAP;
+            }
+        }
+        if cfg.dock_show_launchpad {
+            content_w += launchpad_size;
+        }
+        if cfg.dock_show_spotlight || cfg.dock_show_launchpad {
+            content_w += SEP_WIDTH;
         }
         for (i, slot) in self.slots.iter().enumerate() {
             if has_running_sep && Some(i) == first_unpinned {
@@ -849,73 +954,57 @@ impl DockWindow {
         let d2d = self.surface.d2d.clone();
 
         if self.hide_progress < 0.99 {
-            // 1. macOS Sequoia Wallpaper-Adaptive Liquid Glass Dock Pill
-            let radius = (pill_h * 0.34).clamp(16.0, 24.0);
-            draw_soft_shadow(&d2d, self.pill_rect, radius, 12.0, 5.0, 0.54);
+            // 1. Real-Time Blurred & Refracted macOS 26 Tahoe / Yadokari Liquid Glass Dock Pill!
+            let radius = (pill_h * 0.36).clamp(18.0, 26.0);
+            let accent = cfg.accent_rgb();
+            let [wr, wg, wb] = accent;
+            let is_light_dock = cfg.is_light_mode();
 
-            let [wr, wg, wb] = cfg.accent_rgb();
-            let (bg_top, bg_bot, bd_col) = match cfg.dock_material {
-                DockMaterial::LiquidGlass => (
-                    rgba(((30.0 + wr as f32 * 0.14).min(255.0)) as u8, ((33.0 + wg as f32 * 0.14).min(255.0)) as u8, ((46.0 + wb as f32 * 0.16).min(255.0)) as u8, 0.78),
-                    rgba(((14.0 + wr as f32 * 0.07).min(255.0)) as u8, ((16.0 + wg as f32 * 0.07).min(255.0)) as u8, ((24.0 + wb as f32 * 0.09).min(255.0)) as u8, 0.87),
-                    rgba(255, 255, 255, 0.25),
-                ),
-                DockMaterial::Obsidian => (
+            if cfg.dock_material == DockMaterial::Obsidian {
+                draw_soft_shadow(&d2d, self.pill_rect, radius, 12.0, 5.0, 0.54);
+                let pill_rr = D2D1_ROUNDED_RECT { rect: self.pill_rect, radiusX: radius, radiusY: radius };
+                if let Some(bg) = linear_gradient_brush(
+                    &d2d,
+                    D2D_POINT_2F { x: pill_left, y: pill_top },
+                    D2D_POINT_2F { x: pill_left, y: pill_bottom },
                     rgba(12, 13, 18, 0.94),
                     rgba(5, 6, 9, 0.97),
-                    rgba(255, 255, 255, 0.17),
-                ),
-                DockMaterial::FrostLight => (
-                    rgba(244, 247, 255, 0.78),
-                    rgba(218, 224, 240, 0.84),
-                    rgba(255, 255, 255, 0.85),
-                ),
-            };
-
-            let pill_rr = D2D1_ROUNDED_RECT {
-                rect: self.pill_rect,
-                radiusX: radius,
-                radiusY: radius,
-            };
-            if let Some(bg) = linear_gradient_brush(
-                &d2d,
-                D2D_POINT_2F { x: pill_left, y: pill_top },
-                D2D_POINT_2F { x: pill_left, y: pill_bottom },
-                bg_top,
-                bg_bot,
-            ) {
-                unsafe {
-                    d2d.FillRoundedRectangle(&pill_rr, &bg);
+                ) {
+                    unsafe { d2d.FillRoundedRectangle(&pill_rr, &bg); }
                 }
-            }
-
-            // Inner liquid-glass upper specular sheen
-            let sheen_rect = D2D_RECT_F {
-                left: pill_left + 1.0,
-                top: pill_top + 1.0,
-                right: pill_right - 1.0,
-                bottom: pill_top + pill_h * 0.46,
-            };
-            if let Some(sheen) = linear_gradient_brush(
-                &d2d,
-                D2D_POINT_2F { x: sheen_rect.left, y: sheen_rect.top },
-                D2D_POINT_2F { x: sheen_rect.left, y: sheen_rect.bottom },
-                rgba(255, 255, 255, 0.16),
-                rgba(255, 255, 255, 0.0),
-            ) {
-                let srr = D2D1_ROUNDED_RECT {
-                    rect: sheen_rect,
-                    radiusX: radius - 1.0,
-                    radiusY: radius - 1.0,
-                };
-                unsafe {
-                    d2d.FillRoundedRectangle(&srr, &sheen);
-                }
+                draw_liquid_glass_rim(&d2d, self.pill_rect, radius, 0.30, 0.12, 0.20, 1.1);
+            } else {
+                let bd_opt = self.backdrop_bmp.as_ref().map(|bmp| {
+                    let src = map_monitor_backdrop_src(
+                        self.pill_rect,
+                        self.win_x,
+                        self.win_y,
+                        self.dpi_scale,
+                        self.active_mon,
+                        self.backdrop_dims.0,
+                        self.backdrop_dims.1,
+                    );
+                    (bmp, src)
+                });
+                draw_liquid_glass_capsule(
+                    gfx,
+                    &d2d,
+                    bd_opt,
+                    self.pill_rect,
+                    radius,
+                    cfg.glass_opacity,
+                    is_light_dock,
+                    accent,
+                    None,
+                    false,
+                );
             }
 
             // Subtle ambient shelf glow under the currently hovered icon!
             if let Some(hcx) = if self.hovered_spotlight {
                 Some(self.spotlight_cx)
+            } else if self.hovered_launchpad {
+                Some(self.launchpad_cx)
             } else if self.hovered_settings {
                 Some(self.settings_cx)
             } else if self.hovered_downloads {
@@ -938,75 +1027,15 @@ impl DockWindow {
                 );
             }
 
-            // Outer dark crisp hairline + true 3-stop Liquid Glass optical bezel + top catch-light
-            let _ = bd_col;
-            if let Some(dark_bd) = solid_brush(&d2d, rgba(0, 0, 0, 0.46)) {
-                let drr = D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F {
-                        left: pill_left - 0.5,
-                        top: pill_top - 0.5,
-                        right: pill_right + 0.5,
-                        bottom: pill_bottom + 0.5,
-                    },
-                    radiusX: radius + 0.5,
-                    radiusY: radius + 0.5,
-                };
-                unsafe { d2d.DrawRoundedRectangle(&drr, &dark_bd, 1.0, None); }
-            }
-            let (rt, rm, rb) = match cfg.dock_material {
-                DockMaterial::FrostLight => (0.96, 0.72, 0.84),
-                DockMaterial::Obsidian => (0.28, 0.11, 0.18),
-                DockMaterial::LiquidGlass => (0.44, 0.18, 0.28),
-            };
-            draw_liquid_glass_rim(&d2d, self.pill_rect, radius, rt, rm, rb, 1.1);
-            // Subtle bottom internal accent reflection bounce along dock shelf
-            if cfg.dock_material != DockMaterial::FrostLight {
-                if let Some(bounce) = linear_gradient_brush(
-                    &d2d,
-                    D2D_POINT_2F { x: pill_left + 16.0, y: pill_bottom - 1.5 },
-                    D2D_POINT_2F { x: pill_right - 16.0, y: pill_bottom - 1.5 },
-                    rgba(wr, wg, wb, 0.04),
-                    rgba(wr, wg, wb, 0.22),
-                ) {
-                    let inset = (radius * 0.9).max(18.0);
-                    if pill_w > inset * 2.0 + 16.0 {
-                        unsafe {
-                            d2d.DrawLine(
-                                D2D_POINT_2F { x: pill_left + inset, y: pill_bottom - 1.2 },
-                                D2D_POINT_2F { x: pill_right - inset, y: pill_bottom - 1.2 },
-                                &bounce,
-                                1.0,
-                                None,
-                            );
-                        }
-                    }
-                }
-            }
-            if let Some(hl) = solid_brush(&d2d, rgba(255, 255, 255, 0.42)) {
-                let inset = (radius * 0.85).max(16.0);
-                if pill_w > inset * 2.0 + 12.0 {
-                    unsafe {
-                        d2d.DrawLine(
-                            D2D_POINT_2F { x: pill_left + inset, y: pill_top + 1.0 },
-                            D2D_POINT_2F { x: pill_right - inset, y: pill_top + 1.0 },
-                            &hl,
-                            0.95,
-                            None,
-                        );
-                    }
-                }
-            }
-
             // 2. Render Dock Icons & Vertical-Gradient Glass Separators
             let mut x = pill_left + PILL_PAD_X;
             let icon_baseline = pill_bottom - PILL_PAD_Y;
 
-            let is_light_dock = cfg.dock_material == DockMaterial::FrostLight;
             let draw_sep = |sx: f32| {
                 let (sc_outer, sc_core) = if is_light_dock {
-                    (rgba(20, 24, 36, 0.10), rgba(20, 24, 36, 0.24))
+                    (rgba(20, 24, 36, 0.12), rgba(20, 24, 36, 0.28))
                 } else {
-                    (rgba(255, 255, 255, 0.10), rgba(255, 255, 255, 0.24))
+                    (rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.30))
                 };
                 if let Some(sb) = solid_brush(&d2d, sc_outer) {
                     unsafe {
@@ -1032,7 +1061,7 @@ impl DockWindow {
                 }
             };
 
-            // Optional Far-Left Built-in Spotlight Launcher Button
+            // Optional Far-Left Built-in Spotlight & Launchpad Buttons (respecting IconStyle!)
             if cfg.dock_show_spotlight {
                 let sp_press = if self.pressed_spotlight { 0.91 } else { 1.0 };
                 let sp_draw = spotlight_size * sp_press;
@@ -1051,23 +1080,44 @@ impl DockWindow {
                     bottom: icon_baseline - sp_lift,
                 };
                 self.spotlight_cx = x + spotlight_size * 0.5;
-                let sp_rad = sp_draw * 0.23;
-                draw_soft_shadow(&d2d, sp_rect, sp_rad, if self.hovered_spotlight { 7.0 } else { 3.5 }, 2.5, 0.34);
-                let sp_rr = D2D1_ROUNDED_RECT { rect: sp_rect, radiusX: sp_rad, radiusY: sp_rad };
-                if let Some(sp_bg) = linear_gradient_brush(
-                    &d2d,
-                    D2D_POINT_2F { x: sp_rect.left, y: sp_rect.top },
-                    D2D_POINT_2F { x: sp_rect.right, y: sp_rect.bottom },
-                    rgba(56, 148, 255, 0.98),
-                    rgba(88, 64, 232, 0.98),
-                ) {
-                    unsafe { d2d.FillRoundedRectangle(&sp_rr, &sp_bg); }
-                }
-                if let Some(sp_bd) = solid_brush(&d2d, rgba(255, 255, 255, 0.34)) {
-                    unsafe { d2d.DrawRoundedRectangle(&sp_rr, &sp_bd, 1.0, None); }
-                }
-                draw_spotlight_glyph(gfx, &d2d, sp_rect);
+                draw_builtin_dock_plate(&d2d, sp_rect, cfg.icon_style, accent, rgba(56, 148, 255, 0.98), rgba(88, 64, 232, 0.98), self.hovered_spotlight);
+                draw_spotlight_glyph(gfx, &d2d, sp_rect, builtin_glyph_color(cfg.icon_style, accent));
                 x += spotlight_size;
+                if cfg.dock_show_launchpad {
+                    x += ICON_GAP;
+                }
+            }
+
+            if cfg.dock_show_launchpad {
+                let lp_press = if self.pressed_launchpad { 0.91 } else { 1.0 };
+                let lp_draw = launchpad_size * lp_press;
+                let lp_off = (launchpad_size - lp_draw) * 0.5;
+                let lp_lift = ((self.launchpad_scale - 1.0) * icon_base * 0.45 - if self.pressed_launchpad { 2.5 } else { 0.0 }).max(0.0);
+                let lp_rect = D2D_RECT_F {
+                    left: x + lp_off,
+                    top: icon_baseline - lp_draw - lp_lift,
+                    right: x + lp_off + lp_draw,
+                    bottom: icon_baseline - lp_lift,
+                };
+                self.launchpad_rect = D2D_RECT_F {
+                    left: x,
+                    top: icon_baseline - launchpad_size - lp_lift,
+                    right: x + launchpad_size,
+                    bottom: icon_baseline - lp_lift,
+                };
+                self.launchpad_cx = x + launchpad_size * 0.5;
+                draw_builtin_dock_plate(&d2d, lp_rect, cfg.icon_style, accent, rgba(108, 122, 246, 0.96), rgba(74, 86, 198, 0.98), self.hovered_launchpad);
+                draw_sf_launchpad_grid(
+                    &d2d,
+                    (lp_rect.left + lp_rect.right) * 0.5,
+                    (lp_rect.top + lp_rect.bottom) * 0.5,
+                    lp_draw * 0.62,
+                    builtin_glyph_color(cfg.icon_style, accent),
+                );
+                x += launchpad_size;
+            }
+
+            if cfg.dock_show_spotlight || cfg.dock_show_launchpad {
                 draw_sep(x + SEP_WIDTH * 0.5);
                 x += SEP_WIDTH;
             }
@@ -1272,29 +1322,7 @@ impl DockWindow {
                 bottom: icon_baseline - s_lift,
             };
             self.settings_cx = x + settings_size * 0.5;
-            let s_rad = s_draw * 0.23;
-            draw_soft_shadow(&d2d, s_rect, s_rad, if self.hovered_settings { 7.0 } else { 4.0 }, 2.5, 0.34);
-            let s_rr = D2D1_ROUNDED_RECT {
-                rect: s_rect,
-                radiusX: s_rad,
-                radiusY: s_rad,
-            };
-            if let Some(sbg) = linear_gradient_brush(
-                &d2d,
-                D2D_POINT_2F { x: s_rect.left, y: s_rect.top },
-                D2D_POINT_2F { x: s_rect.right, y: s_rect.bottom },
-                rgba(116, 122, 142, 0.96),
-                rgba(48, 52, 66, 0.98),
-            ) {
-                unsafe {
-                    d2d.FillRoundedRectangle(&s_rr, &sbg);
-                }
-            }
-            if let Some(sb) = solid_brush(&d2d, rgba(255, 255, 255, 0.32)) {
-                unsafe {
-                    d2d.DrawRoundedRectangle(&s_rr, &sb, 1.0, None);
-                }
-            }
+            draw_builtin_dock_plate(&d2d, s_rect, cfg.icon_style, accent, rgba(116, 122, 142, 0.96), rgba(48, 52, 66, 0.98), self.hovered_settings);
             // Precision sculpted macOS System Settings metallic gear inside button
             draw_settings_glyph(&d2d, s_rect);
             x += settings_size;
@@ -1319,7 +1347,7 @@ impl DockWindow {
                     bottom: icon_baseline - dl_lift,
                 };
                 self.downloads_cx = x + downloads_size * 0.5;
-                draw_macos_downloads_icon(gfx, &d2d, dl_rect, self.hovered_downloads);
+                draw_macos_downloads_icon(gfx, &d2d, dl_rect, cfg.icon_style, accent, self.hovered_downloads);
                 x += downloads_size;
             }
 
@@ -1343,7 +1371,7 @@ impl DockWindow {
                     bottom: icon_baseline - tr_lift,
                 };
                 self.trash_cx = x + trash_size * 0.5;
-                draw_macos_trash_icon(gfx, &d2d, tr_rect, self.trash_items > 0, self.hovered_trash);
+                draw_macos_trash_icon(gfx, &d2d, tr_rect, self.trash_items > 0, cfg.icon_style, accent, self.hovered_trash);
             }
 
             // 3. Smoothly Gliding Floating macOS Tooltip with Drop Shadow & Pointer Arrow
@@ -1413,6 +1441,7 @@ impl DockWindow {
         let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
         self.pressed_idx = self.hovered_idx;
         self.pressed_spotlight = self.hovered_spotlight;
+        self.pressed_launchpad = self.hovered_launchpad;
         self.pressed_settings = self.hovered_settings;
         self.pressed_downloads = self.hovered_downloads;
         self.pressed_trash = self.hovered_trash;
@@ -1460,6 +1489,7 @@ impl DockWindow {
         self.dragging_reorder = false;
         self.pressed_idx = None;
         self.pressed_spotlight = false;
+        self.pressed_launchpad = false;
         self.pressed_settings = false;
         self.pressed_downloads = false;
         self.pressed_trash = false;
@@ -1469,6 +1499,10 @@ impl DockWindow {
         }
         if self.hovered_spotlight {
             actions.push(AppAction::OpenSpotlight);
+            return;
+        }
+        if self.hovered_launchpad {
+            actions.push(AppAction::OpenLaunchpad);
             return;
         }
         if self.hovered_settings {
@@ -1898,30 +1932,76 @@ impl DockWindow {
     }
 }
 
-/// Authentic macOS Sequoia Frosted Blue Downloads Folder Icon!
+fn builtin_glyph_color(style: IconStyle, accent: [u8; 3]) -> windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F {
+    match style {
+        IconStyle::Tinted => rgba(
+            ((accent[0] as f32 * 0.65 + 255.0 * 0.35).min(255.0)) as u8,
+            ((accent[1] as f32 * 0.65 + 255.0 * 0.35).min(255.0)) as u8,
+            ((accent[2] as f32 * 0.65 + 255.0 * 0.35).min(255.0)) as u8,
+            0.96,
+        ),
+        _ => rgba(248, 251, 255, 0.96),
+    }
+}
+
+/// Renders a uniform macOS 26 Tahoe / Yadokari squircle tile for built-in Dock icons
+/// (`Transparent` clear glass, `Tinted`, `Dark` obsidian, or `Default` full color).
+fn draw_builtin_dock_plate(
+    d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    style: IconStyle,
+    accent: [u8; 3],
+    def_top: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    def_bot: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    hovered: bool,
+) {
+    let w = rect.right - rect.left;
+    let rad = w * 0.23;
+    draw_soft_shadow(d2d, rect, rad, if hovered { 7.5 } else { 3.5 }, 2.5, if style == IconStyle::Transparent { 0.26 } else { 0.36 });
+    let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
+    let (c0, c1) = match style {
+        IconStyle::Transparent => (
+            rgba(255, 255, 255, if hovered { 0.28 } else { 0.20 }),
+            rgba(38, 46, 62, if hovered { 0.44 } else { 0.36 }),
+        ),
+        IconStyle::Tinted => (
+            rgba(accent[0], accent[1], accent[2], if hovered { 0.42 } else { 0.32 }),
+            rgba((accent[0] / 3).max(16), (accent[1] / 3).max(18), (accent[2] / 3).max(24), 0.56),
+        ),
+        IconStyle::Dark => (rgba(32, 35, 44, 0.96), rgba(14, 16, 22, 0.98)),
+        IconStyle::Default => (def_top, def_bot),
+    };
+    if let Some(bg) = linear_gradient_brush(
+        d2d,
+        D2D_POINT_2F { x: rect.left, y: rect.top },
+        D2D_POINT_2F { x: rect.right, y: rect.bottom },
+        c0,
+        c1,
+    ) {
+        unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
+    }
+    let (rt, rm, rb) = match style {
+        IconStyle::Transparent | IconStyle::Tinted => (0.72, 0.24, 0.46),
+        _ => (0.42, 0.16, 0.24),
+    };
+    draw_liquid_glass_rim(d2d, rect, rad, rt, rm, rb, 1.05);
+}
+
+/// Authentic macOS Sequoia / Tahoe Downloads Folder Icon (supports all 4 Yadokari IconStyles!).
 fn draw_macos_downloads_icon(
     gfx: &GfxContext,
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     rect: D2D_RECT_F,
+    style: IconStyle,
+    accent: [u8; 3],
     hovered: bool,
 ) {
     let w = rect.right - rect.left;
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
-    let rad = w * 0.23;
-    draw_soft_shadow(d2d, rect, rad, if hovered { 7.0 } else { 3.5 }, 2.5, 0.34);
+    draw_builtin_dock_plate(d2d, rect, style, accent, rgba(104, 198, 255, 0.98), rgba(38, 132, 238, 0.98), hovered);
+    let glyph = builtin_glyph_color(style, accent);
 
-    // Rich macOS sky-blue folder card
-    let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
-    if let Some(bg) = linear_gradient_brush(
-        d2d,
-        D2D_POINT_2F { x: rect.left, y: rect.top },
-        D2D_POINT_2F { x: rect.left, y: rect.bottom },
-        rgba(104, 198, 255, 0.98),
-        rgba(38, 132, 238, 0.98),
-    ) {
-        unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
-    }
     // Subtle top folder tab strip
     let tab = D2D_RECT_F {
         left: rect.left + w * 0.14,
@@ -1929,25 +2009,22 @@ fn draw_macos_downloads_icon(
         right: rect.left + w * 0.46,
         bottom: rect.top + w * 0.30,
     };
-    if let Some(tb) = solid_brush(d2d, rgba(255, 255, 255, 0.32)) {
+    if let Some(tb) = solid_brush(d2d, rgba(255, 255, 255, 0.28)) {
         unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tab, radiusX: 3.5, radiusY: 3.5 }, &tb); }
     }
     // Downward arrow circle emblem inside folder
     let ar = w * 0.22;
     let acy = cy + w * 0.06;
-    if let Some(cb) = solid_brush(d2d, rgba(255, 255, 255, 0.24)) {
+    if let Some(cb) = solid_brush(d2d, rgba(255, 255, 255, 0.20)) {
         unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: acy }, radiusX: ar, radiusY: ar }, &cb); }
     }
-    if let Some(wb) = solid_brush(d2d, rgba(255, 255, 255, 0.96)) {
+    if let Some(wb) = solid_brush(d2d, glyph) {
         let st = (w * 0.055).max(1.8);
         unsafe {
             d2d.DrawLine(D2D_POINT_2F { x: cx, y: acy - ar * 0.55 }, D2D_POINT_2F { x: cx, y: acy + ar * 0.45 }, &wb, st, &gfx.round_stroke);
             d2d.DrawLine(D2D_POINT_2F { x: cx - ar * 0.42, y: acy + ar * 0.06 }, D2D_POINT_2F { x: cx, y: acy + ar * 0.48 }, &wb, st, &gfx.round_stroke);
             d2d.DrawLine(D2D_POINT_2F { x: cx + ar * 0.42, y: acy + ar * 0.06 }, D2D_POINT_2F { x: cx, y: acy + ar * 0.48 }, &wb, st, &gfx.round_stroke);
         }
-    }
-    if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.34)) {
-        unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
     }
 }
 
@@ -1956,13 +2033,14 @@ fn draw_spotlight_glyph(
     gfx: &GfxContext,
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     rect: D2D_RECT_F,
+    color: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
 ) {
     let cx = (rect.left + rect.right) * 0.5;
     let cy = (rect.top + rect.bottom) * 0.5;
     let w = rect.right - rect.left;
     let r = w * 0.19;
     let stroke = (w * 0.068).max(2.0);
-    if let Some(wb) = solid_brush(d2d, rgba(255, 255, 255, 0.96)) {
+    if let Some(wb) = solid_brush(d2d, color) {
         unsafe {
             d2d.DrawEllipse(
                 &D2D1_ELLIPSE {
@@ -1991,27 +2069,13 @@ fn draw_macos_trash_icon(
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
     rect: D2D_RECT_F,
     has_items: bool,
+    style: IconStyle,
+    accent: [u8; 3],
     hovered: bool,
 ) {
     let w = rect.right - rect.left;
     let cx = (rect.left + rect.right) * 0.5;
-    let rad = w * 0.23;
-    draw_soft_shadow(d2d, rect, rad, if hovered { 7.0 } else { 3.5 }, 2.5, 0.34);
-
-    // Sleek dark-silver frosted macOS squircle tile
-    let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
-    if let Some(bg) = linear_gradient_brush(
-        d2d,
-        D2D_POINT_2F { x: rect.left, y: rect.top },
-        D2D_POINT_2F { x: rect.right, y: rect.bottom },
-        rgba(92, 98, 118, 0.90),
-        rgba(42, 46, 62, 0.94),
-    ) {
-        unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
-    }
-    if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.28)) {
-        unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.0, None); }
-    }
+    draw_builtin_dock_plate(d2d, rect, style, accent, rgba(92, 98, 118, 0.90), rgba(42, 46, 62, 0.94), hovered);
 
     // Tapered translucent mesh bin silhouette
     let top_y = rect.top + w * 0.27;

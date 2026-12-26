@@ -1,11 +1,26 @@
+//! Authentic Full-Width macOS 26 Tahoe / Yadokari Liquid Glass Menu Bar!
+//! - Seamless edge-to-edge translucent frosted wallpaper glass strip (`30 DIP` tall).
+//! - Left: Aether Prism menu · Bold Active App · Interactive `File | Edit | View | Go | Window` dropdowns.
+//! - Center: Open breathing room cooperating cleanly with the Dynamic Island notch.
+//! - Right: Background Tray Processes (`«`) · Volume Speaker (wheel adjusts) · Now Playing (`▶`) ·
+//!   Spotlight (`🔍`) · Control Center (`⊞`) · Formatted Date & Clock (`Sáb 26 Dic  20:25`).
+//! - Smart Auto-Hide slides smoothly above the screen when maximized apps overlap the top strip,
+//!   and hides cleanly (`SW_HIDE`) in true fullscreen games!
+
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    VK_CONTROL,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW, SetWindowPos,
     ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
@@ -13,146 +28,111 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial};
+use crate::config::{tr, AppConfig, Language};
 use crate::context_menu::{show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
-    draw_liquid_glass_rim, draw_soft_shadow, draw_text_center, draw_text_left,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_semibold, wide,
-    DCompSurface, GfxContext,
+    draw_text_center, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
+    weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::icons_vec::{
-    draw_sf_control_center, draw_sf_moon, draw_sf_search, draw_sf_sparkle, draw_sf_windows_grid,
+    draw_sf_control_center, draw_sf_play_pause, draw_sf_search, draw_sf_sparkle, draw_sf_speaker,
 };
+use crate::liquid_glass::{map_monitor_backdrop_src, WallpaperGlassCache};
 use crate::media_audio::{AudioCommand, LiveSystemState, MediaAudioService};
 use crate::shared::{AppAction, PowerPlan};
-use crate::shell::{get_dpi_scale, get_primary_monitor_rect, set_click_through};
+use crate::shell::{get_dpi_scale, get_primary_monitor_rect, launch_path, set_click_through};
 
-const LEFT_BAR_CLASS: &str = "AetherMenuBarLeft26Wnd";
-const RIGHT_BAR_CLASS: &str = "AetherMenuBarRight26Wnd";
-const PILL_H: f32 = 30.0;
-const PAD: f32 = 8.0;
-const LEFT_W_DIP: f32 = 276.0;
-const RIGHT_W_DIP: f32 = 262.0;
+const BAR_CLASS: &str = "AetherMenuBarTahoe26Wnd";
+const BAR_H_DIP: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy)]
 enum BarHit {
     AetherMenu,
+    FileMenu,
+    EditMenu,
+    ViewMenu,
+    GoMenu,
     WindowMenu,
-    MissionControl,
-    Telemetry,
-    NightShiftQuick,
+    TrayChevron,
+    VolumeIcon,
+    MediaQuick,
     Spotlight,
     ControlCenter,
-    Clock,
+    ClockDate,
 }
 
-/// Floating macOS 26 Tahoe Dual-Pill Top Menu Bar flanking the centered Dynamic Island!
-/// - Left pill: Aether Prism menu · Active App · Window Snap menu · Mission Control button.
-/// - Right pill: Live Ping/CPU badge · Spotlight · Control Center · Clock.
-/// - Smart Auto-Hide: automatically slides away when ANY window is maximized or overlaps the top strip,
-///   and SW_HIDEs completely in fullscreen games so it NEVER blocks tabs, title bars, or gameplay!
 pub struct MenuBarWindow {
-    pub left_hwnd: HWND,
-    pub right_hwnd: HWND,
-    left_surface: Option<DCompSurface>,
-    right_surface: Option<DCompSurface>,
+    pub hwnd: HWND,
+    surface: Option<DCompSurface>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
+    backdrop_ver: u64,
+    backdrop_dims: (f32, f32),
     dpi_scale: f32,
-    left_x: i32,
-    right_x: i32,
-    base_y: i32,
-    lw_px: u32,
-    rw_px: u32,
+    mon_rect: RECT,
+    w_px: u32,
     h_px: u32,
+    w_dip: f32,
 
     pub visible: bool,
     hidden_for_fs: bool,
     slid_hidden: bool,
-    hide_progress: f32, // 0.0 = shown, 1.0 = tucked above top screen edge
+    hide_progress: f32,
     reveal_until: Option<Instant>,
     last_frame: Instant,
 
     active_app: String,
     last_minute: u16,
-    last_metric_key: (u8, i32, u8),
-    left_mouse: Option<(f32, f32)>,
-    right_mouse: Option<(f32, f32)>,
-    left_hits: Vec<(D2D_RECT_F, BarHit)>,
-    right_hits: Vec<(D2D_RECT_F, BarHit)>,
-    left_dirty: bool,
-    right_dirty: bool,
+    last_state_key: (u8, bool, bool, u8),
+    mouse_local: Option<(f32, f32)>,
+    hits: Vec<(D2D_RECT_F, BarHit)>,
+    dirty: bool,
 }
 
 impl MenuBarWindow {
     pub fn new(cfg: &AppConfig) -> windows::core::Result<Self> {
         unsafe {
             let hinst = GetModuleHandleW(None)?;
-            let lcls = wide(LEFT_BAR_CLASS);
-            let wc1 = WNDCLASSEXW {
+            let cls = wide(BAR_CLASS);
+            let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(menu_bar_wnd_proc),
                 hInstance: hinst.into(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: PCWSTR(lcls.as_ptr()),
+                lpszClassName: PCWSTR(cls.as_ptr()),
                 ..Default::default()
             };
-            RegisterClassExW(&wc1);
-
-            let rcls = wide(RIGHT_BAR_CLASS);
-            let wc2 = WNDCLASSEXW {
-                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(menu_bar_wnd_proc),
-                hInstance: hinst.into(),
-                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                lpszClassName: PCWSTR(rcls.as_ptr()),
-                ..Default::default()
-            };
-            RegisterClassExW(&wc2);
+            RegisterClassExW(&wc);
 
             let mon = get_primary_monitor_rect();
-            let left_hwnd = CreateWindowExW(
+            let mw = (mon.right - mon.left).max(640);
+            let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                PCWSTR(lcls.as_ptr()),
+                PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
-                mon.left + 8,
-                mon.top + 4,
-                (LEFT_W_DIP + PAD * 2.0) as i32,
-                (PILL_H + PAD * 2.0) as i32,
-                None,
-                None,
-                hinst,
-                None,
-            )?;
-            let right_hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                PCWSTR(rcls.as_ptr()),
-                PCWSTR::null(),
-                WS_POPUP,
-                mon.right - 260,
-                mon.top + 4,
-                (RIGHT_W_DIP + PAD * 2.0) as i32,
-                (PILL_H + PAD * 2.0) as i32,
+                mon.left,
+                mon.top,
+                mw,
+                32,
                 None,
                 None,
                 hinst,
                 None,
             )?;
 
-            let dpi = get_dpi_scale(left_hwnd);
+            let dpi = get_dpi_scale(hwnd);
             let mut this = Self {
-                left_hwnd,
-                right_hwnd,
-                left_surface: None,
-                right_surface: None,
+                hwnd,
+                surface: None,
+                backdrop_bmp: None,
+                backdrop_ver: 0,
+                backdrop_dims: (1.0, 1.0),
                 dpi_scale: dpi,
-                left_x: mon.left + 8,
-                right_x: mon.right - 260,
-                base_y: mon.top + 2,
-                lw_px: 0,
-                rw_px: 0,
-                h_px: 0,
+                mon_rect: mon,
+                w_px: mw as u32,
+                h_px: (BAR_H_DIP * dpi).round() as u32,
+                w_dip: mw as f32 / dpi,
                 visible: cfg.show_menu_bar,
                 hidden_for_fs: false,
                 slid_hidden: false,
@@ -161,21 +141,16 @@ impl MenuBarWindow {
                 last_frame: Instant::now(),
                 active_app: "Finder".to_string(),
                 last_minute: 99,
-                last_metric_key: (255, -1, 255),
-                left_mouse: None,
-                right_mouse: None,
-                left_hits: Vec::new(),
-                right_hits: Vec::new(),
-                left_dirty: true,
-                right_dirty: true,
+                last_state_key: (255, false, false, 255),
+                mouse_local: None,
+                hits: Vec::new(),
+                dirty: true,
             };
             this.reposition(cfg);
             if cfg.show_menu_bar {
-                let _ = ShowWindow(left_hwnd, SW_SHOWNOACTIVATE);
-                let _ = ShowWindow(right_hwnd, SW_SHOWNOACTIVATE);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             } else {
-                let _ = ShowWindow(left_hwnd, SW_HIDE);
-                let _ = ShowWindow(right_hwnd, SW_HIDE);
+                let _ = ShowWindow(hwnd, SW_HIDE);
             }
             Ok(this)
         }
@@ -186,8 +161,7 @@ impl MenuBarWindow {
     }
 
     pub fn mark_dirty(&mut self) {
-        self.left_dirty = true;
-        self.right_dirty = true;
+        self.dirty = true;
     }
 
     pub fn sync_config(&mut self, cfg: &AppConfig) {
@@ -195,16 +169,14 @@ impl MenuBarWindow {
         if want != self.visible {
             self.visible = want;
             if !want {
-                self.left_surface = None;
-                self.right_surface = None;
+                self.surface = None;
+                self.backdrop_bmp = None;
                 unsafe {
-                    let _ = ShowWindow(self.left_hwnd, SW_HIDE);
-                    let _ = ShowWindow(self.right_hwnd, SW_HIDE);
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
             } else if !self.hidden_for_fs {
                 unsafe {
-                    let _ = ShowWindow(self.left_hwnd, SW_SHOWNOACTIVATE);
-                    let _ = ShowWindow(self.right_hwnd, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 }
             }
         }
@@ -212,29 +184,19 @@ impl MenuBarWindow {
         self.mark_dirty();
     }
 
-    pub fn reposition(&mut self, cfg: &AppConfig) {
+    pub fn reposition(&mut self, _cfg: &AppConfig) {
         let mon = get_primary_monitor_rect();
-        let dpi = get_dpi_scale(self.left_hwnd);
+        let dpi = get_dpi_scale(self.hwnd);
+        self.mon_rect = mon;
         self.dpi_scale = dpi;
-        let lw_px = ((LEFT_W_DIP + PAD * 2.0) * dpi).round() as u32;
-        let rw_px = ((RIGHT_W_DIP + PAD * 2.0) * dpi).round() as u32;
-        let h_px = ((PILL_H + PAD * 2.0) * dpi).round() as u32;
-        let top_y = mon.top + ((cfg.island_top_margin.max(6) as f32 - PAD + 2.0).max(0.0) * dpi).round() as i32;
-        let lx = mon.left + (6.0 * dpi).round() as i32;
-        let rx = mon.right - rw_px as i32 - (6.0 * dpi).round() as i32;
-
-        self.left_x = lx;
-        self.right_x = rx;
-        self.base_y = top_y;
-        self.lw_px = lw_px;
-        self.rw_px = rw_px;
+        let w_px = (mon.right - mon.left).max(640) as u32;
+        let h_px = (BAR_H_DIP * dpi).round().max(24.0) as u32;
+        self.w_px = w_px;
         self.h_px = h_px;
+        self.w_dip = w_px as f32 / dpi;
 
-        if let Some(s) = self.left_surface.as_mut() {
-            let _ = s.resize_if_needed(lw_px, h_px, dpi);
-        }
-        if let Some(s) = self.right_surface.as_mut() {
-            let _ = s.resize_if_needed(rw_px, h_px, dpi);
+        if let Some(s) = self.surface.as_mut() {
+            let _ = s.resize_if_needed(w_px, h_px, dpi);
         }
         let show_flag = if self.visible && !self.hidden_for_fs {
             SWP_SHOWWINDOW
@@ -242,8 +204,15 @@ impl MenuBarWindow {
             Default::default()
         };
         unsafe {
-            let _ = SetWindowPos(self.left_hwnd, HWND_TOPMOST, lx, top_y, lw_px as i32, h_px as i32, SWP_NOACTIVATE | show_flag);
-            let _ = SetWindowPos(self.right_hwnd, HWND_TOPMOST, rx, top_y, rw_px as i32, h_px as i32, SWP_NOACTIVATE | show_flag);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                mon.left,
+                mon.top,
+                w_px as i32,
+                h_px as i32,
+                SWP_NOACTIVATE | show_flag,
+            );
         }
     }
 
@@ -255,6 +224,8 @@ impl MenuBarWindow {
         active_app: &str,
         overlap_top: bool,
         is_true_fullscreen: bool,
+        wallpaper_glass: &WallpaperGlassCache,
+        island_hwnd: HWND,
     ) {
         if !self.visible {
             return;
@@ -263,8 +234,20 @@ impl MenuBarWindow {
             self.hidden_for_fs = is_true_fullscreen;
             let cmd = if self.hidden_for_fs { SW_HIDE } else { SW_SHOWNOACTIVATE };
             unsafe {
-                let _ = ShowWindow(self.left_hwnd, cmd);
-                let _ = ShowWindow(self.right_hwnd, cmd);
+                let _ = ShowWindow(self.hwnd, cmd);
+                if !self.hidden_for_fs && !island_hwnd.0.is_null() {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        island_hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                            | SWP_NOACTIVATE,
+                    );
+                }
             }
             if !self.hidden_for_fs {
                 self.mark_dirty();
@@ -285,21 +268,14 @@ impl MenuBarWindow {
         unsafe {
             let _ = GetCursorPos(&mut pt);
         }
-        let mon = get_primary_monitor_rect();
-        // Top-left or top-right edge touch reveals auto-hidden menu bar smoothly
-        let near_top_flanks = pt.y <= mon.top + 4
-            && ((pt.x >= mon.left && pt.x <= mon.left + self.lw_px as i32 + 24)
-                || (pt.x >= mon.right - self.rw_px as i32 - 24 && pt.x <= mon.right));
-        let in_left = pt.x >= self.left_x
-            && pt.x <= self.left_x + self.lw_px as i32
-            && pt.y >= self.base_y
-            && pt.y <= self.base_y + self.h_px as i32;
-        let in_right = pt.x >= self.right_x
-            && pt.x <= self.right_x + self.rw_px as i32
-            && pt.y >= self.base_y
-            && pt.y <= self.base_y + self.h_px as i32;
+        let mon = self.mon_rect;
+        let in_bar = pt.x >= mon.left
+            && pt.x <= mon.right
+            && pt.y >= mon.top
+            && pt.y <= mon.top + self.h_px as i32 + 2;
+        let near_top = pt.y <= mon.top + 3 && pt.x >= mon.left && pt.x <= mon.right;
 
-        if near_top_flanks || (self.hide_progress < 0.5 && (in_left || in_right)) {
+        if near_top || (self.hide_progress < 0.5 && in_bar) {
             self.reveal_until = Some(now + Duration::from_millis(650));
         }
         let revealed = self.reveal_until.map(|t| now < t).unwrap_or(false);
@@ -309,23 +285,34 @@ impl MenuBarWindow {
         let mut moved = false;
         let diff = target_h - self.hide_progress;
         if diff.abs() > 0.004 {
-            self.hide_progress += diff * (1.0 - (-22.0 * dt).exp());
+            self.hide_progress += diff * (1.0 - (-24.0 * dt).exp());
             if (target_h - self.hide_progress).abs() <= 0.004 {
                 self.hide_progress = target_h;
             }
             moved = true;
         }
         let ct = self.hide_progress > 0.65;
-        set_click_through(self.left_hwnd, ct);
-        set_click_through(self.right_hwnd, ct);
+        set_click_through(self.hwnd, ct);
 
         let want_slid_hide = self.hide_progress >= 0.99;
         if want_slid_hide != self.slid_hidden {
             self.slid_hidden = want_slid_hide;
             let cmd = if self.slid_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE };
             unsafe {
-                let _ = ShowWindow(self.left_hwnd, cmd);
-                let _ = ShowWindow(self.right_hwnd, cmd);
+                let _ = ShowWindow(self.hwnd, cmd);
+                if !self.slid_hidden && !island_hwnd.0.is_null() {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        island_hwnd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                            | SWP_NOACTIVATE,
+                    );
+                }
             }
             if !self.slid_hidden {
                 self.mark_dirty();
@@ -335,207 +322,46 @@ impl MenuBarWindow {
             return;
         }
 
-        if !in_left && self.left_mouse.is_some() {
-            self.left_mouse = None;
-            self.left_dirty = true;
-        }
-        if !in_right && self.right_mouse.is_some() {
-            self.right_mouse = None;
-            self.right_dirty = true;
+        if !in_bar && self.mouse_local.is_some() {
+            self.mouse_local = None;
+            self.dirty = true;
         }
 
         if self.active_app != active_app {
             self.active_app = active_app.to_string();
-            self.left_dirty = true;
+            self.dirty = true;
         }
         let lt = unsafe { GetLocalTime() };
         let flags: u8 = (if cfg.night_shift_enabled { 1 } else { 0 })
             | (if cfg.dnd_enabled { 2 } else { 0 })
             | (if cfg.block_win_key_in_games { 4 } else { 0 });
-        let metric_key = (
-            live.telemetry.sys_cpu_pct.round() as u8,
-            live.telemetry
-                .gpu_temp_c
-                .map(|t| 1000 + t as i32)
-                .unwrap_or_else(|| live.telemetry.net_ping_ms.map(|p| p as i32).unwrap_or(-1)),
-            flags,
-        );
-        if lt.wMinute != self.last_minute || metric_key != self.last_metric_key {
+        let vol_q = (live.master_volume * 20.0).round() as u8;
+        let state_key = (vol_q, live.master_muted, live.media.is_playing, flags);
+        if lt.wMinute != self.last_minute || state_key != self.last_state_key {
             self.last_minute = lt.wMinute;
-            self.last_metric_key = metric_key;
-            self.right_dirty = true;
+            self.last_state_key = state_key;
+            self.dirty = true;
+        }
+        if wallpaper_glass.version != self.backdrop_ver {
+            self.dirty = true;
         }
 
-        let slide_px = (self.hide_progress * (PILL_H + PAD * 2.0 + 14.0) * self.dpi_scale).round() as i32;
+        let slide_px = (self.hide_progress * (BAR_H_DIP + 6.0) * self.dpi_scale).round() as i32;
         let alpha_u8 = ((1.0 - self.hide_progress).clamp(0.0, 1.0) * 255.0).round() as u8;
-        let cur_y = self.base_y - slide_px;
+        let cur_y = mon.top - slide_px;
 
-        if self.left_dirty {
-            self.left_dirty = false;
-            self.render_left(gfx, cfg, cur_y, alpha_u8);
+        if self.dirty {
+            self.dirty = false;
+            self.render_bar(gfx, cfg, live, lt, cur_y, alpha_u8, wallpaper_glass);
         } else if moved {
-            if let Some(s) = self.left_surface.as_ref() {
-                s.present_cached_pos_alpha(self.left_x, cur_y, alpha_u8);
-            }
-        }
-
-        if self.right_dirty {
-            self.right_dirty = false;
-            self.render_right(gfx, cfg, live, lt, cur_y, alpha_u8);
-        } else if moved {
-            if let Some(s) = self.right_surface.as_ref() {
-                s.present_cached_pos_alpha(self.right_x, cur_y, alpha_u8);
+            if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(mon.left, cur_y, alpha_u8);
             }
         }
     }
 
-    fn draw_pill_shell(
-        &self,
-        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
-        pill: D2D_RECT_F,
-        cfg: &AppConfig,
-    ) -> (
-        windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
-        windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
-    ) {
-        let rad = PILL_H * 0.5;
-        let light = cfg.dock_material == DockMaterial::FrostLight;
-        draw_soft_shadow(d2d, pill, rad, 6.0, 2.5, 0.40);
-        let (c0, c1) = match cfg.dock_material {
-            DockMaterial::LiquidGlass => (rgba(20, 24, 38, 0.92), rgba(10, 12, 20, 0.96)),
-            DockMaterial::Obsidian => (rgba(12, 13, 18, 0.95), rgba(6, 7, 10, 0.98)),
-            DockMaterial::FrostLight => (rgba(246, 248, 255, 0.90), rgba(226, 232, 245, 0.94)),
-        };
-        if let Some(bg) = linear_gradient_brush(
-            d2d,
-            D2D_POINT_2F { x: pill.left, y: pill.top },
-            D2D_POINT_2F { x: pill.left, y: pill.bottom },
-            c0,
-            c1,
-        ) {
-            unsafe {
-                d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: pill, radiusX: rad, radiusY: rad }, &bg);
-            }
-        }
-        draw_liquid_glass_rim(
-            d2d,
-            pill,
-            rad,
-            if light { 0.65 } else { 0.34 },
-            if light { 0.25 } else { 0.10 },
-            if light { 0.32 } else { 0.18 },
-            0.95,
-        );
-        let fg = if light { rgba(18, 20, 30, 0.94) } else { rgba(255, 255, 255, 0.94) };
-        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.62) };
-        (fg, fg_sub)
-    }
-
-    fn is_hov(mouse: Option<(f32, f32)>, r: D2D_RECT_F) -> bool {
-        mouse
-            .map(|(mx, my)| mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom)
-            .unwrap_or(false)
-    }
-
-    fn render_left(&mut self, gfx: &mut GfxContext, cfg: &AppConfig, cur_y: i32, alpha: u8) {
-        if self.left_surface.is_none() {
-            if let Ok(s) = DCompSurface::new(gfx, self.left_hwnd, self.lw_px, self.h_px, self.dpi_scale) {
-                self.left_surface = Some(s);
-            } else {
-                return;
-            }
-        }
-        self.left_hits.clear();
-        let d2d = {
-            let s = self.left_surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
-        };
-
-        let pill = D2D_RECT_F { left: PAD, top: PAD, right: PAD + LEFT_W_DIP, bottom: PAD + PILL_H };
-        let (fg, fg_sub) = self.draw_pill_shell(&d2d, pill, cfg);
-        let [ar, ag, ab] = cfg.accent_rgb();
-        let lang = cfg.language;
-        let cy = (pill.top + pill.bottom) * 0.5;
-
-        // 1. Aether Prism Logo button (macOS Apple Menu equivalent!)
-        let logo_r = D2D_RECT_F { left: pill.left + 5.0, top: pill.top + 3.0, right: pill.left + 33.0, bottom: pill.bottom - 3.0 };
-        if Self::is_hov(self.left_mouse, logo_r) {
-            if let Some(hb) = solid_brush(&d2d, rgba(ar, ag, ab, 0.28)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: logo_r, radiusX: 11.0, radiusY: 11.0 }, &hb); }
-            }
-        }
-        let lcx = (logo_r.left + logo_r.right) * 0.5;
-        if let Some(gb) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: lcx - 7.0, y: cy - 7.0 },
-            D2D_POINT_2F { x: lcx + 7.0, y: cy + 7.0 },
-            rgba(ar, ag, ab, 1.0),
-            rgba(182, 92, 255, 1.0),
-        ) {
-            unsafe {
-                d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: lcx, y: cy }, radiusX: 8.5, radiusY: 8.5 }, &gb);
-            }
-        }
-        draw_sf_sparkle(gfx, &d2d, lcx, cy, 10.0, rgba(255, 255, 255, 0.98));
-        self.left_hits.push((logo_r, BarHit::AetherMenu));
-
-        // 2. Active Foreground App bold title
-        let app_r = D2D_RECT_F { left: logo_r.right + 4.0, top: pill.top, right: pill.left + 148.0, bottom: pill.bottom };
-        let app_lbl: String = if self.active_app.chars().count() > 14 {
-            format!("{}…", self.active_app.chars().take(13).collect::<String>())
-        } else {
-            self.active_app.clone()
-        };
-        draw_text_left(gfx, &d2d, &app_lbl, app_r, 11.8, weight_bold(), fg);
-
-        // Subtle vertical glass hairline between active app and Window/Mission Control tools
-        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
-            unsafe {
-                d2d.DrawLine(
-                    D2D_POINT_2F { x: pill.left + 148.5, y: pill.top + 7.5 },
-                    D2D_POINT_2F { x: pill.left + 148.5, y: pill.bottom - 7.5 },
-                    &dv,
-                    0.85,
-                    None,
-                );
-            }
-        }
-
-        // 3. `Ventana` quick snap menu button
-        let win_r = D2D_RECT_F { left: pill.left + 150.0, top: pill.top + 3.0, right: pill.left + 216.0, bottom: pill.bottom - 3.0 };
-        if Self::is_hov(self.left_mouse, win_r) {
-            if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.12)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: win_r, radiusX: 10.0, radiusY: 10.0 }, &hb); }
-            }
-        }
-        draw_text_center(gfx, &d2d, tr(lang, "Ventana", "Window"), win_r, 11.2, weight_medium(), fg_sub);
-        self.left_hits.push((win_r, BarHit::WindowMenu));
-
-        // 4. Mission Control Exposé button (`draw_sf_windows_grid`!)
-        let mc_r = D2D_RECT_F { left: win_r.right + 4.0, top: pill.top + 3.0, right: pill.right - 6.0, bottom: pill.bottom - 3.0 };
-        let mc_hov = Self::is_hov(self.left_mouse, mc_r);
-        if mc_hov {
-            if let Some(hb) = solid_brush(&d2d, rgba(ar, ag, ab, 0.26)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mc_r, radiusX: 10.0, radiusY: 10.0 }, &hb); }
-            }
-        }
-        draw_sf_windows_grid(
-            &d2d,
-            (mc_r.left + mc_r.right) * 0.5,
-            cy,
-            14.5,
-            if mc_hov { rgba(ar, ag, ab, 1.0) } else { fg },
-        );
-        self.left_hits.push((mc_r, BarHit::MissionControl));
-
-        if let Some(s) = self.left_surface.as_ref() {
-            unsafe { let _ = s.d2d.EndDraw(None, None); }
-            s.present_cached_pos_alpha(self.left_x, cur_y, alpha);
-        }
-    }
-
-    fn render_right(
+    #[allow(clippy::too_many_arguments)]
+    fn render_bar(
         &mut self,
         gfx: &mut GfxContext,
         cfg: &AppConfig,
@@ -543,148 +369,287 @@ impl MenuBarWindow {
         lt: windows::Win32::Foundation::SYSTEMTIME,
         cur_y: i32,
         alpha: u8,
+        wallpaper_glass: &WallpaperGlassCache,
     ) {
-        if self.right_surface.is_none() {
-            if let Ok(s) = DCompSurface::new(gfx, self.right_hwnd, self.rw_px, self.h_px, self.dpi_scale) {
-                self.right_surface = Some(s);
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
             } else {
                 return;
             }
         }
-        self.right_hits.clear();
+
+        if self.backdrop_ver != wallpaper_glass.version || self.backdrop_bmp.is_none() {
+            if let Some(s) = self.surface.as_ref() {
+                self.backdrop_bmp = wallpaper_glass.build_blurred_bitmap(gfx, &s.d2d);
+                self.backdrop_ver = wallpaper_glass.version;
+                self.backdrop_dims = (
+                    wallpaper_glass.width.max(1) as f32,
+                    wallpaper_glass.height.max(1) as f32,
+                );
+            }
+        }
+
+        self.hits.clear();
         let d2d = {
-            let s = self.right_surface.as_ref().unwrap();
+            let s = self.surface.as_ref().unwrap();
             s.begin_draw();
             s.d2d.clone()
         };
 
-        let pill = D2D_RECT_F { left: PAD, top: PAD, right: PAD + RIGHT_W_DIP, bottom: PAD + PILL_H };
-        let (fg, fg_sub) = self.draw_pill_shell(&d2d, pill, cfg);
-        let [ar, ag, ab] = cfg.accent_rgb();
-        let cy = (pill.top + pill.bottom) * 0.5;
+        let light = cfg.is_light_mode();
+        let glass_op = cfg.glass_opacity.clamp(0.0, 1.0);
+        let accent = cfg.accent_rgb();
+        let [ar, ag, ab] = accent;
+        let fg = if light { rgba(16, 20, 30, 0.94) } else { rgba(255, 255, 255, 0.95) };
+        let fg_sub = if light { rgba(16, 20, 30, 0.72) } else { rgba(255, 255, 255, 0.80) };
 
-        // 1. Compact Live GPU °C / Ping / CPU pill
-        let tel_r = D2D_RECT_F { left: pill.left + 8.0, top: pill.top + 3.0, right: pill.left + 90.0, bottom: pill.bottom - 3.0 };
-        let (tel_txt, tel_col) = if let (Some(u), Some(tc)) = (live.telemetry.gpu_util_pct, live.telemetry.gpu_temp_c) {
-            let col = if tc <= 62 {
-                rgba(48, 209, 88, 0.96)
-            } else if tc <= 78 {
-                rgba(255, 159, 10, 0.96)
-            } else {
-                rgba(255, 69, 58, 0.96)
-            };
-            (format!("GPU {}% · {}°", u, tc), col)
-        } else if let Some(ms) = live.telemetry.net_ping_ms {
-            let col = if ms <= 45 {
-                rgba(48, 209, 88, 0.96)
-            } else if ms <= 95 {
-                rgba(255, 159, 10, 0.96)
-            } else {
-                rgba(255, 69, 58, 0.96)
-            };
-            (format!("{}ms · {:.0}%", ms, live.telemetry.sys_cpu_pct), col)
-        } else {
-            (format!("CPU {:.0}%", live.telemetry.sys_cpu_pct), fg_sub)
+        let full = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: self.w_dip,
+            bottom: BAR_H_DIP,
         };
-        draw_text_center(gfx, &d2d, &tel_txt, tel_r, 10.2, weight_semibold(), tel_col);
-        self.right_hits.push((tel_r, BarHit::Telemetry));
 
-        // Subtle vertical glass hairline between telemetry and quick action tools
-        if let Some(dv) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
+        // 1. Real blurred wallpaper Liquid Glass edge-to-edge backdrop!
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let src = map_monitor_backdrop_src(
+                full,
+                self.mon_rect.left,
+                self.mon_rect.top,
+                self.dpi_scale,
+                self.mon_rect,
+                self.backdrop_dims.0,
+                self.backdrop_dims.1,
+            );
+            unsafe {
+                d2d.DrawBitmap(
+                    bmp,
+                    Some(&full),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
+            }
+        }
+
+        // Translucent optical glass veil controlled by `cfg.glass_opacity`
+        let (c_top, c_bot) = if light {
+            let a = (0.36 + glass_op * 0.50).min(0.92);
+            (rgba(252, 254, 255, a + 0.04), rgba(236, 240, 250, a))
+        } else {
+            let a = (0.20 + glass_op * 0.62).min(0.88);
+            (rgba(22, 26, 38, a), rgba(12, 14, 22, a + 0.08))
+        };
+        if let Some(bg) = linear_gradient_brush(
+            &d2d,
+            D2D_POINT_2F { x: 0.0, y: 0.0 },
+            D2D_POINT_2F { x: 0.0, y: BAR_H_DIP },
+            c_top,
+            c_bot,
+        ) {
+            unsafe { d2d.FillRectangle(&full, &bg); }
+        }
+        // Crisp luminous bottom separation hairline (authentic macOS Tahoe edge!)
+        if let Some(hl) = solid_brush(
+            &d2d,
+            if light { rgba(0, 0, 0, 0.09) } else { rgba(255, 255, 255, 0.14) },
+        ) {
             unsafe {
                 d2d.DrawLine(
-                    D2D_POINT_2F { x: tel_r.right + 1.5, y: pill.top + 7.5 },
-                    D2D_POINT_2F { x: tel_r.right + 1.5, y: pill.bottom - 7.5 },
-                    &dv,
-                    0.85,
+                    D2D_POINT_2F { x: 0.0, y: BAR_H_DIP - 0.5 },
+                    D2D_POINT_2F { x: self.w_dip, y: BAR_H_DIP - 0.5 },
+                    &hl,
+                    0.8,
                     None,
                 );
             }
         }
 
-        // 2. Live Mode Quick Icon (Night Shift amber moon / DND violet moon / subtle quick toggle)
-        let ns_r = D2D_RECT_F { left: tel_r.right + 4.0, top: pill.top + 3.0, right: tel_r.right + 30.0, bottom: pill.bottom - 3.0 };
-        let ns_hov = Self::is_hov(self.right_mouse, ns_r);
-        if cfg.night_shift_enabled {
-            if let Some(hb) = solid_brush(&d2d, rgba(255, 168, 52, if ns_hov { 0.36 } else { 0.22 })) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ns_r, radiusX: 9.0, radiusY: 9.0 }, &hb); }
+        let cy = BAR_H_DIP * 0.5;
+        let hov_col = if light { rgba(0, 0, 0, 0.08) } else { rgba(255, 255, 255, 0.14) };
+        let draw_hov = |r: D2D_RECT_F, mouse: Option<(f32, f32)>| -> bool {
+            let h = mouse
+                .map(|(mx, my)| mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom)
+                .unwrap_or(false);
+            if h {
+                if let Some(hb) = solid_brush(&d2d, hov_col) {
+                    unsafe {
+                        d2d.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 },
+                            &hb,
+                        );
+                    }
+                }
             }
-        } else if cfg.dnd_enabled {
-            if let Some(hb) = solid_brush(&d2d, rgba(138, 92, 255, if ns_hov { 0.36 } else { 0.22 })) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ns_r, radiusX: 9.0, radiusY: 9.0 }, &hb); }
-            }
-        } else if ns_hov {
-            if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ns_r, radiusX: 9.0, radiusY: 9.0 }, &hb); }
-            }
-        }
-        let moon_col = if cfg.night_shift_enabled {
-            rgba(255, 184, 72, 1.0)
-        } else if cfg.dnd_enabled {
-            rgba(182, 142, 255, 1.0)
-        } else {
-            fg_sub
+            h
         };
-        draw_sf_moon(gfx, &d2d, (ns_r.left + ns_r.right) * 0.5, cy, 13.0, moon_col);
-        self.right_hits.push((ns_r, BarHit::NightShiftQuick));
 
-        // 3. Spotlight magnifying glass vector button
-        let sp_r = D2D_RECT_F { left: ns_r.right + 3.0, top: pill.top + 3.0, right: ns_r.right + 31.0, bottom: pill.bottom - 3.0 };
-        let sp_hov = Self::is_hov(self.right_mouse, sp_r);
-        if sp_hov {
-            if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sp_r, radiusX: 9.0, radiusY: 9.0 }, &hb); }
-            }
-        }
-        draw_sf_search(gfx, &d2d, (sp_r.left + sp_r.right) * 0.5, cy, 13.5, if sp_hov { rgba(ar, ag, ab, 1.0) } else { fg });
-        self.right_hits.push((sp_r, BarHit::Spotlight));
+        // ── LEFT SIDE: Aether Logo · Bold Active App · File · Edit · View · Go · Window ──
+        let mut x = 10.0f32;
+        let logo_r = D2D_RECT_F { left: x, top: 3.0, right: x + 28.0, bottom: BAR_H_DIP - 3.0 };
+        let logo_hov = draw_hov(logo_r, self.mouse_local);
+        draw_sf_sparkle(
+            gfx,
+            &d2d,
+            x + 14.0,
+            cy,
+            13.5,
+            if logo_hov { rgba(ar, ag, ab, 1.0) } else { fg },
+        );
+        self.hits.push((logo_r, BarHit::AetherMenu));
+        x = logo_r.right + 4.0;
 
-        // 4. Control Center dual-toggle vector button (with subtle emerald dot when Game Mode ON!)
-        let cc_r = D2D_RECT_F { left: sp_r.right + 3.0, top: pill.top + 3.0, right: sp_r.right + 31.0, bottom: pill.bottom - 3.0 };
-        let cc_hov = Self::is_hov(self.right_mouse, cc_r);
-        if cc_hov {
-            if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cc_r, radiusX: 9.0, radiusY: 9.0 }, &hb); }
+        // Bold Active Application Name
+        let app_txt = if self.active_app.trim().is_empty() {
+            "Aether Finder".to_string()
+        } else {
+            self.active_app.clone()
+        };
+        let (app_tw, _) = gfx.measure_text(&app_txt, 12.6, weight_bold());
+        let app_w = (app_tw + 14.0).clamp(52.0, 152.0);
+        let app_r = D2D_RECT_F { left: x, top: 3.0, right: x + app_w, bottom: BAR_H_DIP - 3.0 };
+        draw_hov(app_r, self.mouse_local);
+        draw_text_center(gfx, &d2d, &app_txt, app_r, 12.6, weight_bold(), fg);
+        self.hits.push((app_r, BarHit::AetherMenu));
+        x = app_r.right + 4.0;
+
+        // macOS Tahoe interactive menu items matching Yadokari Screenshot 1
+        let lang = cfg.language;
+        let menus: [(&str, BarHit); 5] = [
+            (tr(lang, "Archivo", "File"), BarHit::FileMenu),
+            (tr(lang, "Edición", "Edit"), BarHit::EditMenu),
+            (tr(lang, "Ver", "View"), BarHit::ViewMenu),
+            (tr(lang, "Ir", "Go"), BarHit::GoMenu),
+            (tr(lang, "Ventana", "Window"), BarHit::WindowMenu),
+        ];
+        // Stop well before center Dynamic Island safety margin
+        let left_limit = (self.w_dip * 0.5 - 220.0).max(320.0);
+        for (lbl, hit) in menus {
+            let (mw, _) = gfx.measure_text(lbl, 12.4, weight_medium());
+            let item_w = mw + 16.0;
+            if x + item_w > left_limit {
+                break;
             }
+            let mr = D2D_RECT_F { left: x, top: 3.0, right: x + item_w, bottom: BAR_H_DIP - 3.0 };
+            draw_hov(mr, self.mouse_local);
+            draw_text_center(gfx, &d2d, lbl, mr, 12.4, weight_medium(), fg_sub);
+            self.hits.push((mr, hit));
+            x = mr.right + 1.0;
         }
-        draw_sf_control_center(&d2d, (cc_r.left + cc_r.right) * 0.5, cy, 14.5, if cc_hov { rgba(ar, ag, ab, 1.0) } else { fg });
+
+        // ── RIGHT SIDE (Right-to-Left layout): Date & Clock · Control Center · Spotlight · Media · Volume · Tray « ──
+        let mut rx = self.w_dip - 10.0;
+
+        // 1. Formatted macOS Date & Clock (e.g. "Sáb 26 Dic  20:25" / "Sat Dec 26  20:25")
+        let date_time = format_menubar_datetime(lt, lang);
+        let (dt_w, _) = gfx.measure_text(&date_time, 12.3, weight_semibold());
+        let clk_w = (dt_w + 16.0).max(108.0);
+        let clk_r = D2D_RECT_F { left: rx - clk_w, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
+        draw_hov(clk_r, self.mouse_local);
+        draw_text_center(gfx, &d2d, &date_time, clk_r, 12.3, weight_semibold(), fg);
+        self.hits.push((clk_r, BarHit::ClockDate));
+        rx = clk_r.left - 4.0;
+
+        // 2. Control Center dual-toggle SF icon (with emerald Game Mode dot)
+        let cc_r = D2D_RECT_F { left: rx - 28.0, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
+        let cc_hov = draw_hov(cc_r, self.mouse_local);
+        draw_sf_control_center(
+            &d2d,
+            (cc_r.left + cc_r.right) * 0.5,
+            cy,
+            14.5,
+            if cc_hov { rgba(ar, ag, ab, 1.0) } else { fg },
+        );
         if cfg.block_win_key_in_games {
             if let Some(dot) = solid_brush(&d2d, rgba(48, 209, 88, 0.98)) {
                 unsafe {
-                    d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cc_r.right - 4.5, y: cc_r.top + 4.5 }, radiusX: 2.3, radiusY: 2.3 }, &dot);
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cc_r.right - 4.5, y: cc_r.top + 4.5 },
+                            radiusX: 2.3,
+                            radiusY: 2.3,
+                        },
+                        &dot,
+                    );
                 }
             }
         }
-        self.right_hits.push((cc_r, BarHit::ControlCenter));
+        self.hits.push((cc_r, BarHit::ControlCenter));
+        rx = cc_r.left - 3.0;
 
-        // 4. Crisp Clock pill
-        let clk_r = D2D_RECT_F { left: cc_r.right + 4.0, top: pill.top + 3.0, right: pill.right - 8.0, bottom: pill.bottom - 3.0 };
-        if Self::is_hov(self.right_mouse, clk_r) {
-            if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.10)) {
-                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: clk_r, radiusX: 10.0, radiusY: 10.0 }, &hb); }
-            }
-        }
-        draw_text_center(
+        // 3. Spotlight Search SF Magnifying Glass
+        let sp_r = D2D_RECT_F { left: rx - 28.0, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
+        let sp_hov = draw_hov(sp_r, self.mouse_local);
+        draw_sf_search(
             gfx,
             &d2d,
-            &format!("{:02}:{:02}", lt.wHour, lt.wMinute),
-            clk_r,
-            12.0,
-            weight_bold(),
+            (sp_r.left + sp_r.right) * 0.5,
+            cy,
+            14.0,
+            if sp_hov { rgba(ar, ag, ab, 1.0) } else { fg },
+        );
+        self.hits.push((sp_r, BarHit::Spotlight));
+        rx = sp_r.left - 3.0;
+
+        // 4. Now Playing Circle (`▶` / `⏸`) — matching Yadokari Screenshot 1!
+        let mp_r = D2D_RECT_F { left: rx - 28.0, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
+        let mp_hov = draw_hov(mp_r, self.mouse_local);
+        let mpcx = (mp_r.left + mp_r.right) * 0.5;
+        let ring_col = if live.media.is_playing {
+            rgba(ar, ag, ab, 0.96)
+        } else if mp_hov {
+            fg
+        } else {
+            fg_sub
+        };
+        if let Some(rb) = solid_brush(&d2d, ring_col) {
+            unsafe {
+                d2d.DrawEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: mpcx, y: cy }, radiusX: 7.4, radiusY: 7.4 },
+                    &rb,
+                    1.25,
+                    None,
+                );
+            }
+        }
+        draw_sf_play_pause(gfx, &d2d, mpcx + if live.media.is_playing { 0.0 } else { 0.6 }, cy, 8.6, live.media.is_playing, ring_col);
+        self.hits.push((mp_r, BarHit::MediaQuick));
+        rx = mp_r.left - 3.0;
+
+        // 5. Volume Speaker SF Symbol (wheel adjusts volume, click mutes!)
+        let vol_r = D2D_RECT_F { left: rx - 28.0, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
+        draw_hov(vol_r, self.mouse_local);
+        draw_sf_speaker(
+            gfx,
+            &d2d,
+            (vol_r.left + vol_r.right) * 0.5,
+            cy,
+            14.5,
+            live.master_volume,
+            live.master_muted,
             fg,
         );
-        self.right_hits.push((clk_r, BarHit::Clock));
+        self.hits.push((vol_r, BarHit::VolumeIcon));
+        rx = vol_r.left - 3.0;
 
-        if let Some(s) = self.right_surface.as_ref() {
+        // 6. Tray / Background Processes Chevron (`«`) matching Yadokari Screenshot 1!
+        let tr_r = D2D_RECT_F { left: rx - 24.0, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
+        draw_hov(tr_r, self.mouse_local);
+        draw_text_center(gfx, &d2d, "«", tr_r, 14.0, weight_semibold(), fg_sub);
+        self.hits.push((tr_r, BarHit::TrayChevron));
+
+        if let Some(s) = self.surface.as_ref() {
             unsafe { let _ = s.d2d.EndDraw(None, None); }
-            s.present_cached_pos_alpha(self.right_x, cur_y, alpha);
+            s.present_cached_pos_alpha(self.mon_rect.left, cur_y, alpha);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_message(
         &mut self,
         gfx: &mut GfxContext,
-        hwnd: HWND,
+        _hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -693,68 +658,58 @@ impl MenuBarWindow {
         media_svc: &MediaAudioService,
         actions: &mut Vec<AppAction>,
     ) {
-        let is_left = hwnd == self.left_hwnd;
         let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
         let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
 
         match msg {
             WM_MOUSEMOVE => {
-                if is_left {
-                    self.left_mouse = Some((lx, ly));
-                    self.left_dirty = true;
-                } else {
-                    self.right_mouse = Some((lx, ly));
-                    self.right_dirty = true;
-                }
+                self.mouse_local = Some((lx, ly));
+                self.dirty = true;
             }
             WM_MOUSEWHEEL => {
-                if !is_left {
-                    let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
-                    let next = menu_bar_wheel_volume(live.master_volume, delta);
-                    media_svc.send(AudioCommand::SetMasterVolume(next));
-                }
+                let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+                let next = menu_bar_wheel_volume(live.master_volume, delta);
+                media_svc.send(AudioCommand::SetMasterVolume(next));
             }
             WM_MBUTTONDOWN => {
-                if !is_left {
-                    media_svc.send(AudioCommand::ToggleMasterMute);
-                }
+                media_svc.send(AudioCommand::ToggleMasterMute);
             }
             WM_LBUTTONDOWN => {
-                let list = if is_left { &self.left_hits } else { &self.right_hits };
-                let hit = list
+                let hit = self
+                    .hits
                     .iter()
                     .find(|(r, _)| lx >= r.left && lx <= r.right && ly >= r.top && ly <= r.bottom)
-                    .map(|(_, h)| *h);
-                let Some(act) = hit else { return };
+                    .map(|(r, h)| (*r, *h));
+                let Some((hr, act)) = hit else { return };
                 let lang = cfg.language;
-                let anchor_y = self.base_y + self.h_px as i32;
+                let anchor_x = self.mon_rect.left + (hr.left * self.dpi_scale).round() as i32;
+                let anchor_y = self.mon_rect.top + self.h_px as i32 + 2;
+
                 match act {
                     BarHit::AetherMenu => {
                         let items = vec![
                             GlassMenuItem::item(1, tr(lang, "Ajustes de Aether Pro...", "Aether Pro Settings...")).with_shortcut("Ctrl+Alt+S"),
-                            GlassMenuItem::item(2, "Mission Control (Exposé)").with_shortcut("Ctrl+Alt+M"),
-                            GlassMenuItem::item(3, tr(lang, "Centro de Control iOS 26", "iOS 26 Control Center")).with_shortcut("Ctrl+Alt+N"),
+                            GlassMenuItem::item(12, tr(lang, "Apariencia y Liquid Glass...", "Appearance & Liquid Glass...")),
                             GlassMenuItem::separator(),
-                            GlassMenuItem::checked(7, tr(lang, "Luz Nocturna (Night Shift)", "Night Shift (Warm Display)"), cfg.night_shift_enabled),
-                            GlassMenuItem::checked(8, tr(lang, "Modo No Molestar (Enfoque)", "Do Not Disturb Focus"), cfg.dnd_enabled),
+                            GlassMenuItem::item(2, "Mission Control (Exposé)").with_shortcut("Ctrl+Alt+M"),
+                            GlassMenuItem::item(3, tr(lang, "Centro de Control", "Control Center")).with_shortcut("Ctrl+Alt+N"),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::checked(7, tr(lang, "Luz Nocturna (Night Shift)", "Night Shift"), cfg.night_shift_enabled),
+                            GlassMenuItem::checked(8, tr(lang, "No Molestar (Enfoque)", "Do Not Disturb"), cfg.dnd_enabled),
                             GlassMenuItem::separator(),
                             GlassMenuItem::item(9, tr(lang, "Energía: Alto Rendimiento", "Power: High Performance")),
                             GlassMenuItem::item(10, tr(lang, "Energía: Equilibrado", "Power: Balanced")),
                             GlassMenuItem::item(11, tr(lang, "Energía: Ahorro", "Power: Power Saver")),
                             GlassMenuItem::separator(),
-                            GlassMenuItem::item(4, tr(lang, "Bloquear pantalla (iOS 26)", "Lock Screen (iOS 26)")).with_shortcut("Ctrl+Alt+L"),
+                            GlassMenuItem::item(4, tr(lang, "Bloquear pantalla (iPhone)", "Lock Screen (iPhone)")).with_shortcut("Ctrl+Alt+L"),
                             GlassMenuItem::item(5, tr(lang, "Opciones de Energía...", "Power Options...")),
                             GlassMenuItem::separator(),
                             GlassMenuItem::item(6, tr(lang, "Salir y restaurar Windows", "Quit & Restore Windows")).destructive(),
                         ];
-                        if let Some(cmd) = show_glass_context_menu(
-                            gfx,
-                            POINT { x: self.left_x + (PAD * self.dpi_scale) as i32, y: anchor_y },
-                            cfg.accent_rgb(),
-                            &items,
-                        ) {
+                        if let Some(cmd) = show_glass_context_menu(gfx, POINT { x: anchor_x, y: anchor_y }, cfg.accent_rgb(), &items) {
                             match cmd {
                                 1 => actions.push(AppAction::OpenSettings),
+                                12 => actions.push(AppAction::OpenSettingsTab(1)),
                                 2 => actions.push(AppAction::ToggleMissionControl),
                                 3 => actions.push(AppAction::ToggleControlCenter),
                                 4 => actions.push(AppAction::LockPc),
@@ -765,6 +720,103 @@ impl MenuBarWindow {
                                 9 => actions.push(AppAction::SetPowerPlan(PowerPlan::HighPerformance)),
                                 10 => actions.push(AppAction::SetPowerPlan(PowerPlan::Balanced)),
                                 11 => actions.push(AppAction::SetPowerPlan(PowerPlan::PowerSaver)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    BarHit::FileMenu => {
+                        let items = vec![
+                            GlassMenuItem::item(1, tr(lang, "Nueva ventana de Finder", "New Finder Window")).with_shortcut("Win+E"),
+                            GlassMenuItem::item(2, tr(lang, "Nueva pestaña / ventana", "New Window")).with_shortcut("Ctrl+N"),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::item(3, tr(lang, "Captura Studio (PNG)", "Studio Screenshot")).with_shortcut("Ctrl+Alt+P"),
+                            GlassMenuItem::item(4, tr(lang, "Cuentagotas de color", "Color Picker")).with_shortcut("Ctrl+Alt+C"),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::item(5, tr(lang, "Cerrar pestaña activa", "Close Active Tab")).with_shortcut("Ctrl+W"),
+                        ];
+                        if let Some(cmd) = show_glass_context_menu(gfx, POINT { x: anchor_x, y: anchor_y }, cfg.accent_rgb(), &items) {
+                            match cmd {
+                                1 => actions.push(AppAction::OpenFinder),
+                                2 => send_ctrl_key(b'N'),
+                                3 => actions.push(AppAction::CaptureStudioScreenshot),
+                                4 => actions.push(AppAction::StartColorPicker),
+                                5 => send_ctrl_key(b'W'),
+                                _ => {}
+                            }
+                        }
+                    }
+                    BarHit::EditMenu => {
+                        let items = vec![
+                            GlassMenuItem::item(1, tr(lang, "Deshacer", "Undo")).with_shortcut("Ctrl+Z"),
+                            GlassMenuItem::item(2, tr(lang, "Rehacer", "Redo")).with_shortcut("Ctrl+Y"),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::item(3, tr(lang, "Cortar", "Cut")).with_shortcut("Ctrl+X"),
+                            GlassMenuItem::item(4, tr(lang, "Copiar", "Copy")).with_shortcut("Ctrl+C"),
+                            GlassMenuItem::item(5, tr(lang, "Pegar", "Paste")).with_shortcut("Ctrl+V"),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::item(6, tr(lang, "Historial del Portapapeles", "Clipboard History")).with_shortcut("Ctrl+Alt+V"),
+                        ];
+                        if let Some(cmd) = show_glass_context_menu(gfx, POINT { x: anchor_x, y: anchor_y }, cfg.accent_rgb(), &items) {
+                            match cmd {
+                                1 => send_ctrl_key(b'Z'),
+                                2 => send_ctrl_key(b'Y'),
+                                3 => send_ctrl_key(b'X'),
+                                4 => send_ctrl_key(b'C'),
+                                5 => send_ctrl_key(b'V'),
+                                6 => actions.push(AppAction::OpenSpotlightClipboard),
+                                _ => {}
+                            }
+                        }
+                    }
+                    BarHit::ViewMenu => {
+                        let items = vec![
+                            GlassMenuItem::checked(1, tr(lang, "Modo Oscuro", "Dark Mode"), !cfg.is_light_mode()),
+                            GlassMenuItem::checked(2, tr(lang, "Luz Nocturna", "Night Shift"), cfg.night_shift_enabled),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::checked(3, tr(lang, "Mostrar Widgets", "Show Widgets"), cfg.show_widgets).with_shortcut("Ctrl+Alt+W"),
+                            GlassMenuItem::checked(4, tr(lang, "Mostrar Fluid Dock", "Show Fluid Dock"), cfg.show_dock),
+                            GlassMenuItem::checked(5, tr(lang, "Mostrar Isla Dinámica", "Show Dynamic Island"), cfg.show_island),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::item(6, tr(lang, "Personalizar Liquid Glass...", "Customize Liquid Glass...")),
+                        ];
+                        if let Some(cmd) = show_glass_context_menu(gfx, POINT { x: anchor_x, y: anchor_y }, cfg.accent_rgb(), &items) {
+                            match cmd {
+                                1 => actions.push(AppAction::ToggleSystemDarkMode),
+                                2 => actions.push(AppAction::ToggleNightShift),
+                                3 => actions.push(AppAction::ToggleWidgets),
+                                4 => actions.push(AppAction::ToggleDock),
+                                5 => actions.push(AppAction::ToggleIsland),
+                                6 => actions.push(AppAction::OpenSettingsTab(1)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    BarHit::GoMenu => {
+                        let items = vec![
+                            GlassMenuItem::item(1, "Aether Finder").with_shortcut("Win+E"),
+                            GlassMenuItem::item(2, "Launchpad").with_shortcut("Win"),
+                            GlassMenuItem::item(3, "Spotlight").with_shortcut("Alt+Space"),
+                            GlassMenuItem::separator(),
+                            GlassMenuItem::item(4, tr(lang, "Descargas", "Downloads")),
+                            GlassMenuItem::item(5, tr(lang, "Documentos", "Documents")),
+                            GlassMenuItem::item(6, tr(lang, "Papelera", "Trash")),
+                        ];
+                        if let Some(cmd) = show_glass_context_menu(gfx, POINT { x: anchor_x, y: anchor_y }, cfg.accent_rgb(), &items) {
+                            match cmd {
+                                1 => actions.push(AppAction::OpenFinder),
+                                2 => actions.push(AppAction::OpenLaunchpad),
+                                3 => actions.push(AppAction::OpenSpotlight),
+                                4 => {
+                                    if let Ok(u) = std::env::var("USERPROFILE") {
+                                        launch_path(&format!("{u}\\Downloads"), "");
+                                    }
+                                }
+                                5 => {
+                                    if let Ok(u) = std::env::var("USERPROFILE") {
+                                        launch_path(&format!("{u}\\Documents"), "");
+                                    }
+                                }
+                                6 => actions.push(AppAction::OpenTrash),
                                 _ => {}
                             }
                         }
@@ -787,12 +839,7 @@ impl MenuBarWindow {
                             GlassMenuItem::separator(),
                             GlassMenuItem::item(5, "Mission Control (Exposé)").with_shortcut("Ctrl+Alt+M"),
                         ];
-                        if let Some(cmd) = show_glass_context_menu(
-                            gfx,
-                            POINT { x: self.left_x + (152.0 * self.dpi_scale) as i32, y: anchor_y },
-                            cfg.accent_rgb(),
-                            &items,
-                        ) {
+                        if let Some(cmd) = show_glass_context_menu(gfx, POINT { x: anchor_x, y: anchor_y }, cfg.accent_rgb(), &items) {
                             match cmd {
                                 1 => actions.push(AppAction::SnapWindow(0)),
                                 2 => actions.push(AppAction::SnapWindow(1)),
@@ -810,22 +857,53 @@ impl MenuBarWindow {
                             }
                         }
                     }
-                    BarHit::MissionControl => actions.push(AppAction::ToggleMissionControl),
-                    BarHit::Telemetry => actions.push(AppAction::OpenSettingsTab(3)),
-                    BarHit::NightShiftQuick => {
-                        if cfg.dnd_enabled && !cfg.night_shift_enabled {
-                            actions.push(AppAction::ToggleDoNotDisturb);
-                        } else {
-                            actions.push(AppAction::ToggleNightShift);
-                        }
-                    }
+                    BarHit::TrayChevron => actions.push(AppAction::ToggleTrayPopover),
+                    BarHit::VolumeIcon => media_svc.send(AudioCommand::ToggleMasterMute),
+                    BarHit::MediaQuick => media_svc.send(AudioCommand::MediaPlayPause),
                     BarHit::Spotlight => actions.push(AppAction::OpenSpotlight),
                     BarHit::ControlCenter => actions.push(AppAction::ToggleControlCenter),
-                    BarHit::Clock => actions.push(AppAction::ToggleExpandIsland),
+                    BarHit::ClockDate => actions.push(AppAction::ToggleExpandIsland),
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn send_ctrl_key(vk: u8) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_CONTROL, ..Default::default() } },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), ..Default::default() } },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk as u16), dwFlags: KEYEVENTF_KEYUP, ..Default::default() } },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_CONTROL, dwFlags: KEYEVENTF_KEYUP, ..Default::default() } },
+        },
+    ];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn format_menubar_datetime(lt: windows::Win32::Foundation::SYSTEMTIME, lang: Language) -> String {
+    let days_es = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+    let days_en = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let months_es = ["Ene", "Feb", "Mar", "Abr", "May", "Jun", "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"];
+    let months_en = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let di = (lt.wDayOfWeek as usize) % 7;
+    let mi = (lt.wMonth.saturating_sub(1) as usize) % 12;
+    match lang {
+        Language::Es => format!("{} {} {}  {:02}:{:02}", days_es[di], lt.wDay, months_es[mi], lt.wHour, lt.wMinute),
+        Language::En => format!("{} {} {}  {:02}:{:02}", days_en[di], months_en[mi], lt.wDay, lt.wHour, lt.wMinute),
     }
 }
 
@@ -854,12 +932,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dual_pills_leave_ample_center_space_for_dynamic_island() {
-        // Even on 1280px laptop screens, left + right floating pills must leave >520px
-        // in the middle so the expanded Dynamic Island (460px) never overlaps them.
-        let total_pills = LEFT_W_DIP + RIGHT_W_DIP + PAD * 4.0 + 16.0;
-        assert!(1280.0 - total_pills > 520.0, "Remaining center gap: {}", 1280.0 - total_pills);
-        assert!(PILL_H >= 28.0 && PILL_H <= 36.0);
+    fn tahoe_menu_bar_height_and_datetime_format_cleanly() {
+        assert!(BAR_H_DIP >= 28.0 && BAR_H_DIP <= 34.0);
+        let st = windows::Win32::Foundation::SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDayOfWeek: 1,
+            wDay: 14,
+            wHour: 10,
+            wMinute: 8,
+            ..Default::default()
+        };
+        assert_eq!(format_menubar_datetime(st, Language::En), "Mon Dec 14  10:08");
+        assert_eq!(format_menubar_datetime(st, Language::Es), "Lun 14 Dic  10:08");
     }
 
     #[test]

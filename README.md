@@ -1,6 +1,6 @@
-# Aether Interface Pro
+# Aether Interface Pro (v4.0.0 — macOS 26 Tahoe Liquid Glass)
 
-Una interfaz de escritorio para Windows con Dock, widgets, búsqueda, controles de sistema y asistencia por voz.
+Una interfaz de escritorio nativa a 240 Hz para Windows 10/11 en Rust + Direct2D con motor óptico Liquid Glass en tiempo real, Fluid Dock con iconos cristalinos (`Original`, `Oscuro`, `Transparente`, `Tintado`), Barra de Menú Tahoe completa, Centro de Control flotante modular, Isla Dinámica, Spotlight 7.0, Aether Finder, pantalla de bloqueo estilo iPhone multi-monitor, widgets y asistencia por voz local.
 
 ## Instalación
 
@@ -17,7 +17,7 @@ Si Windows solicita el instalador de una versión anterior, consulta la [versió
 | `Ctrl + Alt + N` | Centro de control |
 | `Ctrl + Alt + M` | Mission Control |
 | `Ctrl + Alt + P` | Captura de pantalla |
-| `Ctrl + Alt + L` | Bloquear Windows |
+| `Ctrl + Alt + L` | Pantalla de bloqueo estilo iPhone (multi-monitor) |
 | `Ctrl + Alt + Space` | Asistente de voz |
 | `Win + E` | Abrir Aether Finder |
 

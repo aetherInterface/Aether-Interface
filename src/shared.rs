@@ -260,8 +260,12 @@ impl SharedTimer {
 #[derive(Debug, Clone)]
 pub enum AppAction {
     OpenFinder,
+    OpenLaunchpad,
     OpenSettings,
     OpenSettingsTab(u8),
+    SetAppearanceMode(crate::config::AppearanceMode),
+    ToggleSystemDarkMode,
+    ApplyLiquidGlassStyle,
     OpenSpotlight,
     OpenSpotlightClipboard,
     ToggleControlCenter,

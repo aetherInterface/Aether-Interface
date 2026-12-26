@@ -21,6 +21,8 @@ mod hooks;
 mod icons_vec;
 mod island;
 mod launchpad;
+mod liquid_glass;
+mod lock_screen;
 mod macos_cursor;
 mod media_audio;
 mod menu_bar;
@@ -77,8 +79,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::alt_tab::AltTabSwitcher;
 use crate::color_picker::ColorPickerLoupe;
 use crate::config::{
-    default_widget_placements, tr, AppConfig, CustomPin, DockMaterial, Language, LockClockStyle,
-    ReminderItem, WidgetKind, WidgetSize,
+    default_widget_placements, tr, AppearanceMode, AppConfig, CustomPin, DockMaterial, Language,
+    LockClockStyle, ReminderItem, WidgetKind, WidgetSize,
 };
 use crate::context_menu::{show_glass_context_menu, GlassMenuItem};
 use crate::control_center::ControlCenterWindow;
@@ -93,6 +95,8 @@ use crate::hooks::{
 };
 use crate::island::IslandWindow;
 use crate::launchpad::LaunchpadWindow;
+use crate::liquid_glass::WallpaperGlassCache;
+use crate::lock_screen::LockScreenWindow;
 use crate::dates::format_local_date;
 use crate::media_audio::{format_net_speed, AudioCommand, MediaAudioService};
 use crate::menu_bar::MenuBarWindow;
@@ -108,11 +112,11 @@ use crate::shell::{
     copy_text_to_clipboard, empty_recycle_bin, enforce_desktop_icons_hidden_if_enabled,
     enforce_taskbar_hidden_if_enabled, focus_window_hwnd, foreground_top_bar_info,
     get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
-    is_foreground_true_fullscreen, launch_path, launch_snipping_tool, lock_workstation,
+    is_foreground_true_fullscreen, launch_path, launch_snipping_tool,
     open_recycle_bin, query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
     resume_wallpaper_engine_if_running, set_desktop_icons_visible, set_keep_awake,
-    set_start_with_windows, set_windows_power_plan, should_dock_auto_hide, snap_foreground_window,
-    snap_window_hwnd, unclip_cursor_if_stuck,
+    set_start_with_windows, set_windows_dark_mode, set_windows_power_plan, should_dock_auto_hide,
+    snap_foreground_window, snap_window_hwnd, unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
@@ -225,6 +229,8 @@ struct AppState {
     tray_capsule: TrayCapsuleWindow,
     downloads_stack: DownloadsStackPopup,
     color_picker: ColorPickerLoupe,
+    lock_screen: LockScreenWindow,
+    wallpaper_glass: WallpaperGlassCache,
     siri: SiriService,
     tray: TrayIcon,
     _hooks: Option<ShellHooks>,
@@ -263,6 +269,27 @@ pub fn dispatch_dock_preview_message(msg: u32, lparam: LPARAM) {
         if let Ok(mut opt) = cell.try_borrow_mut() {
             if let Some(app) = opt.as_deref_mut() {
                 app.dock_preview.handle_message(msg, lparam);
+            }
+        }
+    });
+}
+
+pub fn dispatch_lock_screen_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    APP.with(|cell| {
+        if let Ok(mut opt) = cell.try_borrow_mut() {
+            if let Some(app) = opt.as_deref_mut() {
+                let mut actions = Vec::new();
+                app.lock_screen.handle_message(
+                    hwnd,
+                    msg,
+                    wparam,
+                    lparam,
+                    &mut app.cfg,
+                    &app.media_svc,
+                    &mut actions,
+                );
+                app.pending_actions.extend(actions);
+                process_actions_inner(app);
             }
         }
     });
@@ -752,15 +779,29 @@ fn tick_frame(app: &mut AppState) -> bool {
         if app.settings.visible {
             app.settings.dirty = true;
         }
-        // Optional idle lock through Windows.
+        // Optional idle auto-lock using Aether iPhone Liquid Glass Lock Screen!
         if app.cfg.iphone_lock_screen
+            && !app.lock_screen.is_open()
             && app.cfg.lock_idle_minutes > 0
             && !app.is_true_fullscreen
             && !app.keep_awake
             && app.benchmark_until.is_none()
             && idle_time_secs() >= (app.cfg.lock_idle_minutes as u64) * 60
         {
-            lock_workstation();
+            app.lock_screen.lock(&app.gfx, &app.cfg);
+        }
+        // Keep active wallpaper blurred backdrop cache fresh for Liquid Glass Dock, Menu Bar & Settings
+        let mon = app.last_primary_mon;
+        if app.wallpaper_glass.ensure_fresh(
+            &app.gfx,
+            mon.right - mon.left,
+            mon.bottom - mon.top,
+            app.cfg.glass_blur,
+            false,
+        ) {
+            app.dock.mark_dirty();
+            app.menu_bar.mark_dirty();
+            app.settings.dirty = true;
         }
     }
 
@@ -815,7 +856,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         app.downloads_stack.visible || app.dock_preview.visible,
         app.is_true_fullscreen,
     );
-    app.dock.render_if_dirty(&mut app.gfx, &app.cfg);
+    app.dock.render_if_dirty(&mut app.gfx, &app.cfg, &app.wallpaper_glass);
     let hover_anchor = app.dock.hovered_running_anchor();
     let preview_blocked = app.is_true_fullscreen
         || app.downloads_stack.visible
@@ -855,6 +896,8 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.active_app_name,
         app.overlap_top_bar || app.mission_control.visible || app.launchpad.visible,
         app.is_true_fullscreen,
+        &app.wallpaper_glass,
+        app.island.hwnd,
     );
 
     app.widgets
@@ -871,7 +914,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         .map(|g| g.status.clone())
         .unwrap_or(UpdateStatus::Idle);
     app.settings
-        .render_if_dirty(&mut app.gfx, &app.cfg, &live_snap, &upd_status);
+        .render_if_dirty(&mut app.gfx, &app.cfg, &live_snap, &upd_status, &app.wallpaper_glass);
     app.spotlight.render_if_dirty(&mut app.gfx, &app.cfg);
     app.launchpad.render_if_dirty(&mut app.gfx, &app.cfg);
     app.mission_control.tick_and_render(&mut app.gfx, &app.cfg);
@@ -880,7 +923,11 @@ fn tick_frame(app: &mut AppState) -> bool {
         .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, app.keep_awake);
     app.power_dialog.tick_and_render(&mut app.gfx, &app.cfg);
     app.quick_look.tick_and_render(&mut app.gfx, &app.cfg);
-    app.finder.tick_and_render(&mut app.gfx, app.cfg.language, matches!(app.cfg.dock_material, DockMaterial::Obsidian));
+    app.finder.tick_and_render(&mut app.gfx, app.cfg.language, !app.cfg.is_light_mode());
+    if app.lock_screen.is_open() {
+        app.lock_screen
+            .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, &net_snap, &app.timer);
+    }
     app.osd_hud
         .tick_and_render(&mut app.gfx, &app.cfg, app.is_true_fullscreen);
     if let Some((_dst, lbl)) = app.snap_zones.tick_and_render(
@@ -1004,6 +1051,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.tray_capsule.is_animating()
         || app.downloads_stack.is_animating()
         || app.color_picker.is_animating()
+        || app.lock_screen.is_animating()
         || app.desktop_icons.is_animating()
 }
 
@@ -1031,6 +1079,7 @@ fn is_any_animating() -> bool {
                         || a.tray_capsule.is_animating()
                         || a.downloads_stack.is_animating()
                         || a.color_picker.is_animating()
+                        || a.lock_screen.is_animating()
                         || a.desktop_icons.is_animating()
                 })
             })
@@ -1184,7 +1233,7 @@ unsafe extern "system" fn host_wnd_proc(
                                 let cfg_file = config::config_path().to_string_lossy().to_string();
                                 app.quick_look.toggle_path(&cfg_file);
                             }
-                            23 => app.pending_actions.push(AppAction::OpenSettingsTab(4)),
+                            23 => app.pending_actions.push(AppAction::OpenSettingsTab(5)),
                             24 => {
                                 if app.timer.sw_elapsed_secs > 0.0 && !app.timer.sw_running {
                                     app.timer.sw_reset();
@@ -1204,6 +1253,7 @@ unsafe extern "system" fn host_wnd_proc(
                             }
                             25 => app.pending_actions.push(AppAction::OpenSettingsTab(0)),
                             26 => app.pending_actions.push(AppAction::OpenFinder),
+                            27 => app.pending_actions.push(AppAction::OpenSettingsTab(1)),
                             _ => app.pending_actions.push(AppAction::OpenSettings),
                         }
                         process_actions_inner(app);
@@ -1233,6 +1283,14 @@ unsafe extern "system" fn host_wnd_proc(
                                         app.cfg.custom_wallpaper_path.clear();
                                         app.cfg.wallpaper_accent_rgb = accent;
                                         app.cfg.save();
+                                        let mon = app.last_primary_mon;
+                                        app.wallpaper_glass.ensure_fresh(
+                                            &app.gfx,
+                                            mon.right - mon.left,
+                                            mon.bottom - mon.top,
+                                            app.cfg.glass_blur,
+                                            true,
+                                        );
                                         app.dock.refresh_apps(&app.gfx, &app.cfg);
                                         app.widgets.mark_all_dirty();
                                         app.island.mark_dirty();
@@ -1564,6 +1622,8 @@ fn main() {
             25
         } else if args.iter().any(|a| a == "--finder") {
             26
+        } else if args.iter().any(|a| a == "--settings-appearance") {
+            27
         } else {
             0
         };
@@ -1681,8 +1741,8 @@ fn main() {
     let gfx = GfxContext::new().expect("Direct2D init failed");
     let dock = DockWindow::new(&gfx, &cfg).expect("DockWindow init failed");
     let dock_preview = DockHoverPreview::new().expect("DockHoverPreview init failed");
-    let mut island = IslandWindow::new(&gfx, &cfg).expect("IslandWindow init failed");
     let menu_bar = MenuBarWindow::new(&cfg).expect("MenuBarWindow init failed");
+    let mut island = IslandWindow::new(&gfx, &cfg).expect("IslandWindow init failed");
     let mission_control = MissionControlWindow::new().expect("MissionControlWindow init failed");
     let osd_hud = OsdHudWindow::new().expect("OsdHudWindow init failed");
     let mut widgets = WidgetManager::new();
@@ -1705,6 +1765,16 @@ fn main() {
     let tray_capsule = TrayCapsuleWindow::new(&cfg).expect("TrayCapsuleWindow init failed");
     let downloads_stack = DownloadsStackPopup::new().expect("DownloadsStackPopup init failed");
     let color_picker = ColorPickerLoupe::new().expect("ColorPickerLoupe init failed");
+    let lock_screen = LockScreenWindow::new().expect("LockScreenWindow init failed");
+    let mut wallpaper_glass = WallpaperGlassCache::new();
+    let init_mon = get_primary_monitor_rect();
+    wallpaper_glass.ensure_fresh(
+        &gfx,
+        init_mon.right - init_mon.left,
+        init_mon.bottom - init_mon.top,
+        cfg.glass_blur,
+        true,
+    );
     let mut siri = SiriService::new(
         cfg.siri_enabled && !benchmark_mode,
         cfg.siri_wake_word,
@@ -1801,6 +1871,8 @@ fn main() {
         tray_capsule,
         downloads_stack,
         color_picker,
+        lock_screen,
+        wallpaper_glass,
         siri,
         tray,
         _hooks: hooks,

@@ -23,17 +23,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial};
+use crate::config::{tr, AppConfig};
 use crate::gfx::{
-    accent_contrast_fg, bitmap_and_accent_from_bytes, draw_ios26_glass_slider,
-    draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_soft_glow_ellipse,
-    draw_squircle_bitmap, draw_text_center, draw_text_left, linear_gradient_brush, rgba,
-    solid_brush, weight_bold, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+    accent_contrast_fg, bitmap_and_accent_from_bytes, d2d_bitmap_from_pbgra,
+    draw_liquid_glass_rim, draw_soft_glow_ellipse, draw_squircle_bitmap, draw_text_center,
+    draw_text_left, draw_text_right, linear_gradient_brush, rgba, solid_brush, weight_bold,
+    weight_medium, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::icons_vec::{
-    draw_sf_bluetooth, draw_sf_caffeine, draw_sf_capture, draw_sf_check, draw_sf_gamepad,
-    draw_sf_gear, draw_sf_headphones, draw_sf_lock, draw_sf_media_skip, draw_sf_mic, draw_sf_moon,
-    draw_sf_play_pause, draw_sf_power, draw_sf_sparkle, draw_sf_sun, draw_sf_wifi,
+    draw_sf_bluetooth, draw_sf_capture, draw_sf_check, draw_sf_dark_mode_half, draw_sf_eyedropper,
+    draw_sf_gamepad, draw_sf_headphones, draw_sf_lock, draw_sf_media_skip, draw_sf_mic,
+    draw_sf_moon, draw_sf_play_pause, draw_sf_power, draw_sf_sparkle, draw_sf_speaker, draw_sf_sun,
+    draw_sf_wifi, draw_sf_windows_grid,
+};
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, draw_liquid_glass_orb,
+    map_window_backdrop_src,
 };
 use crate::media_audio::{
     short_audio_device_label, AudioCommand, LiveSystemState, MediaAudioService,
@@ -44,9 +49,10 @@ use crate::shell::{
 };
 
 const CC_CLASS: &str = "AetherControlCenter26Wnd";
-const PANEL_W: f32 = 368.0;
-const PANEL_H: f32 = 472.0;
-const SHADOW_PAD: f32 = 16.0;
+const PANEL_W: f32 = 356.0;
+const PANEL_H: f32 = 524.0;
+const SHADOW_PAD: f32 = 18.0;
+const DRAWER_MAX_EXTRA: f32 = 232.0;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[repr(C)]
@@ -286,31 +292,20 @@ impl BrightnessController {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum BentoIcon {
-    Wifi,
-    Bluetooth,
-    Moon,
-    Caffeine,
-    Gamepad,
-    Lock,
-    Capture,
-    Power,
-}
-
 #[derive(Debug, Clone)]
 enum CcHit {
     Wifi,
     Bluetooth,
+    DarkModeToggle,
+    MissionControl,
     DoNotDisturb,
-    Caffeine,
     GameMode,
     LockPc,
     Screenshot,
+    ColorPicker,
     PowerDialog,
     NightShift,
     MicMuteToggle,
-    TaskManager,
     BrightnessSlider(D2D_RECT_F),
     VolumeSlider(D2D_RECT_F),
     VolumeMuteIcon,
@@ -321,8 +316,7 @@ enum CcHit {
     MediaPlayPause,
     MediaNext,
     Siri,
-    Settings,
-    ToggleTaskbar,
+    SettingsAppearance,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -331,11 +325,10 @@ enum DragSlider {
     Volume(D2D_RECT_F),
 }
 
-/// Floating Apple iOS 26 / macOS 26 Tahoe Liquid Glass Control Center!
-/// - Modular connectivity bento (Wi-Fi, Bluetooth, Focus/DND, Caffeine, Game Mode, Lock, Capture, Power).
-/// - Real DDC/CI + WMI Hardware Monitor Brightness slider + live WASAPI Master Volume slider.
-/// - 1-click Audio Output switcher + Compact Now Playing media controls.
-/// - 0.00 MB RAM when closed (lazily allocates & destroys Direct2D surface + album art).
+/// Floating macOS 26 Tahoe / Yadokari Detached Liquid Glass Control Center!
+/// - Every tile, pill, circular orb, and slider floats independently over real live-screen blurred glass.
+/// - Real DDC/CI + WMI Hardware Brightness + WASAPI Volume + Audio Output/Mic Drawer + Now Playing.
+/// - 0.00 MB RAM when closed (lazily allocates & destroys Direct2D surface, backdrop & album art).
 pub struct ControlCenterWindow {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
@@ -355,6 +348,8 @@ pub struct ControlCenterWindow {
     disp_vol: f32,
     sliders_init: bool,
     sliders_moving: bool,
+    orb_scales: [f32; 6],
+    orbs_moving: bool,
     last_anim: Instant,
     eq_phase: f32,
     last_eq_redraw: Instant,
@@ -363,6 +358,10 @@ pub struct ControlCenterWindow {
     dragging: Option<DragSlider>,
     optimistic_vol: Option<(f32, Instant)>,
     last_bright_sent: Instant,
+
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
+    backdrop_win_h_dip: f32,
 
     brightness: BrightnessController,
     album_bmp: Option<ID2D1Bitmap>,
@@ -425,6 +424,8 @@ impl ControlCenterWindow {
                 disp_vol: 0.5,
                 sliders_init: false,
                 sliders_moving: false,
+                orb_scales: [1.0; 6],
+                orbs_moving: false,
                 last_anim: Instant::now(),
                 eq_phase: 0.0,
                 last_eq_redraw: Instant::now(),
@@ -433,6 +434,9 @@ impl ControlCenterWindow {
                 dragging: None,
                 optimistic_vol: None,
                 last_bright_sent: Instant::now() - Duration::from_secs(1),
+                backdrop_pixels: None,
+                backdrop_bmp: None,
+                backdrop_win_h_dip: PANEL_H + SHADOW_PAD * 2.0 + DRAWER_MAX_EXTRA,
                 brightness: BrightnessController::start(),
                 album_bmp: None,
                 album_art_ver: 0,
@@ -444,7 +448,10 @@ impl ControlCenterWindow {
 
     pub fn is_animating(&self) -> bool {
         self.visible
-            && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35 || self.sliders_moving)
+            && (self.fade_alpha < 0.995
+                || self.slide_y.abs() > 0.35
+                || self.sliders_moving
+                || self.orbs_moving)
     }
 
     pub fn current_brightness_pct(&self) -> u8 {
@@ -475,24 +482,31 @@ impl ControlCenterWindow {
         let new_w = ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32;
         let new_h = ((self.panel_h + SHADOW_PAD * 2.0) * dpi).round() as u32;
 
-        let bottom_offset = if cfg.show_tray_capsule {
-            if cfg.hide_taskbar { 64.0 } else { 112.0 }
-        } else if cfg.hide_taskbar {
-            16.0
+        let x = (mon.right - new_w as i32 + (4.0 * dpi).round() as i32)
+            .min(mon.right - new_w as i32 - (2.0 * dpi).round() as i32)
+            .max(mon.left + 8);
+        // Anchor directly below the macOS Tahoe top Menu Bar (just like Yadokari!) when enabled!
+        let y = if cfg.show_menu_bar {
+            (mon.top + (22.0 * dpi).round() as i32).min(mon.bottom - new_h as i32 - 8).max(mon.top + 8)
         } else {
-            62.0
+            let bottom_offset = if cfg.show_tray_capsule {
+                if cfg.hide_taskbar { 64.0 } else { 112.0 }
+            } else if cfg.hide_taskbar {
+                16.0
+            } else {
+                62.0
+            };
+            (mon.bottom - new_h as i32 - (bottom_offset * dpi).round() as i32).max(mon.top + 28)
         };
-        let x = (mon.right - new_w as i32 - (6.0 * dpi).round() as i32).max(mon.left + 8);
-        let y = (mon.bottom - new_h as i32 - (bottom_offset * dpi).round() as i32)
-            .max(mon.top + 30);
 
-        let size_changed = new_w != self.w_px || new_h != self.h_px || x != self.anchor_x || y != self.anchor_y;
+        let size_changed =
+            new_w != self.w_px || new_h != self.h_px || x != self.anchor_x || y != self.anchor_y;
         self.w_px = new_w;
         self.h_px = new_h;
         self.anchor_x = x;
         self.anchor_y = y;
 
-        if size_changed {
+        if size_changed && self.visible {
             if let Some(s) = self.surface.as_mut() {
                 let _ = s.resize_if_needed(self.w_px, self.h_px, dpi);
             }
@@ -521,19 +535,44 @@ impl ControlCenterWindow {
     pub fn open(&mut self, cfg: &AppConfig) {
         self.audio_picker_open = false;
         self.panel_h = PANEL_H;
-        self.slide_y = 14.0;
-        self.fade_alpha = 0.08;
+        self.slide_y = if cfg.show_menu_bar { -14.0 } else { 14.0 };
+        self.fade_alpha = 0.06;
         self.sliders_init = false;
         self.sliders_moving = false;
+        self.orb_scales = [0.92; 6];
+        self.orbs_moving = true;
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.dragging = None;
+        self.backdrop_bmp = None;
+
+        // Compute anchor BEFORE ShowWindow so we capture the live desktop/apps directly behind!
+        self.sync_window_size_for_height(cfg, PANEL_H);
+        let cap_h_dip = PANEL_H + SHADOW_PAD * 2.0 + DRAWER_MAX_EXTRA;
+        self.backdrop_win_h_dip = cap_h_dip;
+        let cap_h_px = (cap_h_dip * self.dpi_scale).round() as i32;
+        let cap_rc = RECT {
+            left: self.anchor_x,
+            top: self.anchor_y,
+            right: self.anchor_x + self.w_px as i32,
+            bottom: self.anchor_y + cap_h_px,
+        };
+        self.backdrop_pixels = capture_screen_region_blurred(cap_rc, cfg.glass_blur);
+
         self.visible = true;
         self.dirty = true;
         self.brightness.request_read();
-        self.sync_window_size_for_height(cfg, PANEL_H);
 
         unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                self.anchor_x,
+                self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32,
+                self.w_px as i32,
+                self.h_px as i32,
+                SWP_SHOWWINDOW,
+            );
             let _ = ShowWindow(self.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.hwnd);
         }
@@ -555,6 +594,8 @@ impl ControlCenterWindow {
         self.hits.clear();
         self.album_bmp = None;
         self.album_art_ver = 0;
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
         self.surface = None; // 0.00 MB RAM while closed!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -666,6 +707,34 @@ impl ControlCenterWindow {
             self.dirty = true;
         }
 
+        let mut orbs_moved = false;
+        let orb_targets = [
+            (SHADOW_PAD + 37.0, SHADOW_PAD + 195.0),
+            (SHADOW_PAD + 131.0, SHADOW_PAD + 195.0),
+            (SHADOW_PAD + 225.0, SHADOW_PAD + 195.0),
+            (SHADOW_PAD + 319.0, SHADOW_PAD + 195.0),
+            (SHADOW_PAD + 37.0, SHADOW_PAD + 279.0),
+            (SHADOW_PAD + 123.0, SHADOW_PAD + 279.0),
+        ];
+        let k_orb = 1.0 - (-28.0 * dt).exp();
+        for (idx, (ocx, ocy)) in orb_targets.iter().enumerate() {
+            let hov = self
+                .mouse_local
+                .map(|(mx, my)| (mx - ocx).hypot(my - ocy) <= 37.5)
+                .unwrap_or(false);
+            let tgt = if hov { 1.065f32 } else { 1.0f32 };
+            if (tgt - self.orb_scales[idx]).abs() > 0.002 {
+                self.orb_scales[idx] += (tgt - self.orb_scales[idx]) * k_orb;
+                if (tgt - self.orb_scales[idx]).abs() <= 0.002 {
+                    self.orb_scales[idx] = tgt;
+                } else {
+                    orbs_moved = true;
+                }
+                self.dirty = true;
+            }
+        }
+        self.orbs_moving = orbs_moved;
+
         if !self.dirty {
             if anim_moved {
                 if let Some(s) = self.surface.as_ref() {
@@ -684,6 +753,13 @@ impl ControlCenterWindow {
                 self.surface = Some(s);
             } else {
                 return;
+            }
+        }
+
+        // Upload live blurred screen backdrop once per open session
+        if self.backdrop_bmp.is_none() {
+            if let (Some(s), Some((bw, bh, px))) = (self.surface.as_ref(), self.backdrop_pixels.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
             }
         }
 
@@ -711,369 +787,398 @@ impl ControlCenterWindow {
         let lang = cfg.language;
         let accent = cfg.accent_rgb();
         let [ar, ag, ab] = accent;
-        let light = cfg.dock_material == DockMaterial::FrostLight;
-        let fg = if light {
-            rgba(18, 20, 30, 0.95)
+        let light = cfg.is_light_mode();
+        let glass_op = cfg.glass_opacity;
+        let fg = if light { rgba(18, 22, 34, 0.94) } else { rgba(255, 255, 255, 0.96) };
+        let fg_sub = if light { rgba(18, 22, 34, 0.56) } else { rgba(255, 255, 255, 0.58) };
+        let _ = keep_awake;
+
+        let win_w_dip = PANEL_W + SHADOW_PAD * 2.0;
+        let cap_h_dip = self.backdrop_win_h_dip;
+        let bmp_dims = self.backdrop_pixels.as_ref().map(|(w, h, _)| (*w as f32, *h as f32));
+        let bd_for = |r: D2D_RECT_F| -> Option<(&ID2D1Bitmap, D2D_RECT_F)> {
+            let bmp = self.backdrop_bmp.as_ref()?;
+            let (bw, bh) = bmp_dims?;
+            Some((bmp, map_window_backdrop_src(r, win_w_dip, cap_h_dip, bw, bh)))
+        };
+
+        let ox = SHADOW_PAD;
+        let oy = SHADOW_PAD;
+        let gap = 10.0;
+
+        // ── ROW 1: Left Stacked Detached Bluetooth + Wi-Fi Pills & Right 2×2 Now Playing Glass Squircle ──
+        let left_w = 172.0;
+        let pill_h = 69.0;
+        let bt_r = D2D_RECT_F { left: ox, top: oy, right: ox + left_w, bottom: oy + pill_h };
+        let wf_r = D2D_RECT_F { left: ox, top: bt_r.bottom + gap, right: ox + left_w, bottom: bt_r.bottom + gap + pill_h };
+
+        for (r, is_bt, title_s, sub_s, hit) in [
+            (bt_r, true, "Bluetooth", tr(lang, "Activado", "On"), CcHit::Bluetooth),
+            (wf_r, false, "Wi-Fi", tr(lang, "Conectado", "Connected"), CcHit::Wifi),
+        ] {
+            let hov = self.is_hov(r);
+            draw_liquid_glass_capsule(gfx, &d2d, bd_for(r), r, 24.0, glass_op, light, accent, None, hov);
+            let cy = (r.top + r.bottom) * 0.5;
+            let bx = r.left + 31.0;
+            // Glowing circular macOS Tahoe blue connectivity orb badge
+            if let Some(cb) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: bx, y: cy - 19.0 },
+                D2D_POINT_2F { x: bx, y: cy + 19.0 },
+                rgba(38, 152, 255, 0.96),
+                rgba(10, 118, 246, 0.98),
+            ) {
+                unsafe {
+                    d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: bx, y: cy }, radiusX: 19.0, radiusY: 19.0 }, &cb);
+                }
+            }
+            if is_bt {
+                draw_sf_bluetooth(gfx, &d2d, bx, cy, 18.0, rgba(255, 255, 255, 0.98));
+            } else {
+                draw_sf_wifi(gfx, &d2d, bx, cy, 18.0, rgba(255, 255, 255, 0.98));
+            }
+            draw_text_left(
+                gfx,
+                &d2d,
+                title_s,
+                D2D_RECT_F { left: bx + 28.0, top: r.top + 14.0, right: r.right - 12.0, bottom: r.top + 36.0 },
+                13.5,
+                weight_semibold(),
+                fg,
+            );
+            draw_text_left(
+                gfx,
+                &d2d,
+                sub_s,
+                D2D_RECT_F { left: bx + 28.0, top: r.top + 36.0, right: r.right - 12.0, bottom: r.bottom - 12.0 },
+                11.2,
+                weight_normal(),
+                fg_sub,
+            );
+            self.hits.push((r, hit));
+        }
+
+        // Right 2×2 Now Playing Detached Liquid Glass Squircle
+        let med_r = D2D_RECT_F {
+            left: bt_r.right + gap,
+            top: oy,
+            right: ox + PANEL_W,
+            bottom: wf_r.bottom,
+        };
+        draw_liquid_glass_capsule(gfx, &d2d, bd_for(med_r), med_r, 24.0, glass_op, light, accent, None, self.is_hov(med_r));
+        let [mr, mg, mb_c] = self.album_accent;
+        if live.media.has_session {
+            draw_soft_glow_ellipse(&d2d, med_r.left + 44.0, med_r.top + 40.0, 58.0, 42.0, mr, mg, mb_c, 0.24);
+        }
+        let art_r = D2D_RECT_F {
+            left: med_r.left + 14.0,
+            top: med_r.top + 14.0,
+            right: med_r.left + 62.0,
+            bottom: med_r.top + 62.0,
+        };
+        if let Some(abmp) = &self.album_bmp {
+            draw_squircle_bitmap(gfx, &d2d, abmp, art_r, 12.0, 1.0);
         } else {
-            rgba(255, 255, 255, 0.96)
-        };
-        let fg_sub = if light {
-            rgba(18, 20, 30, 0.56)
+            if let Some(fb) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: art_r.left, y: art_r.top },
+                D2D_POINT_2F { x: art_r.right, y: art_r.bottom },
+                rgba(ar, ag, ab, 0.72),
+                rgba(138, 86, 255, 0.62),
+            ) {
+                unsafe {
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: art_r, radiusX: 12.0, radiusY: 12.0 }, &fb);
+                }
+            }
+            draw_text_center(gfx, &d2d, "♪", art_r, 20.0, weight_bold(), rgba(255, 255, 255, 0.96));
+        }
+
+        // Top-right 4-bar live audio visualizer inside Now Playing card
+        if live.media.is_playing {
+            let eq_x = med_r.right - 34.0;
+            let eq_base_y = med_r.top + 32.0;
+            if let Some(eb) = solid_brush(&d2d, rgba(mr.max(120), mg.max(150), mb_c.max(200), 0.95)) {
+                for b in 0..4 {
+                    let h = 4.0 + ((self.eq_phase + b as f32 * 1.15).sin() * 0.5 + 0.5) * 11.0;
+                    let r = D2D_RECT_F {
+                        left: eq_x + b as f32 * 5.0,
+                        top: eq_base_y - h,
+                        right: eq_x + b as f32 * 5.0 + 2.8,
+                        bottom: eq_base_y,
+                    };
+                    unsafe {
+                        d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 1.4, radiusY: 1.4 }, &eb);
+                    }
+                }
+            }
+        }
+
+        let title = if live.media.has_session && !live.media.title.is_empty() {
+            live.media.title.as_str()
         } else {
-            rgba(255, 255, 255, 0.54)
+            tr(lang, "Sin música", "Not Playing")
         };
-
-        let card = D2D_RECT_F {
-            left: SHADOW_PAD,
-            top: SHADOW_PAD,
-            right: SHADOW_PAD + PANEL_W,
-            bottom: SHADOW_PAD + self.panel_h,
+        let artist = if live.media.has_session && !live.media.artist.is_empty() {
+            live.media.artist.as_str()
+        } else {
+            tr(lang, "Abre Spotify", "Open media")
         };
-
-        // 1. iOS 26 / macOS 26 Liquid Glass Optical Master Surface
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, accent, light);
-
-        // 2. Top Header Strip
         draw_text_left(
             gfx,
             &d2d,
-            tr(lang, "Centro de Control", "Control Center"),
-            D2D_RECT_F { left: card.left + 18.0, top: card.top + 12.0, right: card.left + 210.0, bottom: card.top + 32.0 },
-            13.6,
-            weight_bold(),
+            title,
+            D2D_RECT_F { left: med_r.left + 14.0, top: art_r.bottom + 8.0, right: med_r.right - 12.0, bottom: art_r.bottom + 28.0 },
+            12.8,
+            weight_semibold(),
             fg,
         );
-        let badge_txt = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(
-            live.telemetry.gpu_util_pct,
-            live.telemetry.gpu_temp_c,
-        ) {
-            gpu_s
-        } else if live.telemetry.has_battery {
-            format!(
-                "CPU {:.0}% · BAT {}%{}",
-                live.telemetry.sys_cpu_pct,
-                live.telemetry.battery_pct,
-                if live.telemetry.is_charging { " AC" } else { "" }
-            )
-        } else {
-            format!(
-                "CPU {:.0}% · RAM {}%",
-                live.telemetry.sys_cpu_pct, live.telemetry.sys_ram_pct
-            )
-        };
-        let badge_r = D2D_RECT_F {
-            left: card.right - 146.0,
-            top: card.top + 12.0,
-            right: card.right - 16.0,
-            bottom: card.top + 32.0,
-        };
-        let badge_hov = self.is_hov(badge_r);
-        if let Some(bb) = solid_brush(
+        draw_text_left(
+            gfx,
             &d2d,
-            rgba(255, 255, 255, if light { if badge_hov { 0.60 } else { 0.42 } } else if badge_hov { 0.15 } else { 0.08 }),
-        ) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: badge_r, radiusX: 10.0, radiusY: 10.0 },
-                    &bb,
-                );
-            }
-        }
-        draw_text_center(gfx, &d2d, &badge_txt, badge_r, 9.8, weight_semibold(), if badge_hov { fg } else { fg_sub });
-        self.hits.push((badge_r, CcHit::TaskManager));
+            artist,
+            D2D_RECT_F { left: med_r.left + 14.0, top: art_r.bottom + 27.0, right: med_r.right - 12.0, bottom: art_r.bottom + 44.0 },
+            10.6,
+            weight_normal(),
+            fg_sub,
+        );
 
-        // 3. Top Modular Bento Grid (2 Glass Sub-Cards Side by Side: 164 × 132 each!)
-        let pad = 14.0;
-        let gap = 10.0;
-        let sub_w = (PANEL_W - pad * 2.0 - gap) * 0.5;
-        let top_y = card.top + 42.0;
-        let sub_h = 132.0;
+        let tr_cy = med_r.bottom - 22.0;
+        let tr_cx = (med_r.left + med_r.right) * 0.5;
+        let prev_r = D2D_RECT_F { left: tr_cx - 60.0, top: tr_cy - 15.0, right: tr_cx - 26.0, bottom: tr_cy + 15.0 };
+        let play_r = D2D_RECT_F { left: tr_cx - 19.0, top: tr_cy - 17.0, right: tr_cx + 19.0, bottom: tr_cy + 17.0 };
+        let next_r = D2D_RECT_F { left: tr_cx + 26.0, top: tr_cy - 15.0, right: tr_cx + 60.0, bottom: tr_cy + 15.0 };
 
-        let left_box = D2D_RECT_F {
-            left: card.left + pad,
-            top: top_y,
-            right: card.left + pad + sub_w,
-            bottom: top_y + sub_h,
-        };
-        let right_box = D2D_RECT_F {
-            left: left_box.right + gap,
-            top: top_y,
-            right: card.right - pad,
-            bottom: top_y + sub_h,
-        };
-
-        for box_r in [left_box, right_box] {
-            if let Some(sb) = solid_brush(
-                &d2d,
-                if light { rgba(255, 255, 255, 0.46) } else { rgba(255, 255, 255, 0.065) },
-            ) {
-                unsafe {
-                    d2d.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: box_r, radiusX: 20.0, radiusY: 20.0 },
-                        &sb,
-                    );
+        for (r, is_next, act) in [(prev_r, false, CcHit::MediaPrev), (next_r, true, CcHit::MediaNext)] {
+            if self.is_hov(r) {
+                if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.35 } else { 0.14 })) {
+                    unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 }, &hb); }
                 }
             }
-            draw_liquid_glass_rim(&d2d, box_r, 20.0, 0.28, 0.08, 0.14, 0.9);
+            draw_sf_media_skip(gfx, &d2d, (r.left + r.right) * 0.5, tr_cy, 15.5, is_next, fg);
+            self.hits.push((r, act));
         }
-
-        // Left 2×2 Connectivity & Focus Tiles (Pure Direct2D Apple SF Symbols Vectors!)
-        let left_tiles: [(BentoIcon, &str, bool, [u8; 3], CcHit); 4] = [
-            (BentoIcon::Wifi, "Wi-Fi", true, [10, 132, 255], CcHit::Wifi),
-            (BentoIcon::Bluetooth, "Bluetooth", true, [56, 152, 255], CcHit::Bluetooth),
-            (
-                BentoIcon::Moon,
-                tr(lang, "No Molestar", "Focus DND"),
-                cfg.dnd_enabled,
-                [138, 92, 255],
-                CcHit::DoNotDisturb,
-            ),
-            (
-                BentoIcon::Caffeine,
-                tr(lang, "Modo Café", "Caffeine"),
-                keep_awake,
-                [255, 159, 10],
-                CcHit::Caffeine,
-            ),
-        ];
-        self.draw_bento_2x2(gfx, &d2d, left_box, &left_tiles, light);
-
-        // Right 2×2 System & Power Tiles (Pure Direct2D Apple SF Symbols Vectors!)
-        let right_tiles: [(BentoIcon, &str, bool, [u8; 3], CcHit); 4] = [
-            (
-                BentoIcon::Gamepad,
-                tr(lang, "Modo Juego", "Game Mode"),
-                cfg.block_win_key_in_games,
-                [48, 209, 88],
-                CcHit::GameMode,
-            ),
-            (BentoIcon::Lock, tr(lang, "Bloquear", "Lock iOS"), false, accent, CcHit::LockPc),
-            (BentoIcon::Capture, tr(lang, "Captura", "Capture"), false, [64, 200, 224], CcHit::Screenshot),
-            (BentoIcon::Power, tr(lang, "Energía", "Power"), false, [255, 69, 58], CcHit::PowerDialog),
-        ];
-        self.draw_bento_2x2(gfx, &d2d, right_box, &right_tiles, light);
-
-        // 4. Dual Tactile iOS 26 Liquid Glass Pill Sliders (Display Brightness + Master Volume!)
-        let sl_box = D2D_RECT_F {
-            left: card.left + pad,
-            top: left_box.bottom + gap,
-            right: card.right - pad,
-            bottom: left_box.bottom + gap + 104.0,
-        };
-        if let Some(sb) = solid_brush(
-            &d2d,
-            if light { rgba(255, 255, 255, 0.46) } else { rgba(255, 255, 255, 0.065) },
-        ) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: sl_box, radiusX: 20.0, radiusY: 20.0 },
-                    &sb,
-                );
+        if self.is_hov(play_r) {
+            if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, if light { 0.42 } else { 0.18 })) {
+                unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: tr_cx, y: tr_cy }, radiusX: 17.0, radiusY: 17.0 }, &hb); }
             }
         }
-        draw_liquid_glass_rim(&d2d, sl_box, 20.0, 0.28, 0.08, 0.14, 0.9);
+        draw_sf_play_pause(gfx, &d2d, tr_cx, tr_cy, 18.0, live.media.is_playing, fg);
+        self.hits.push((play_r, CcHit::MediaPlayPause));
 
-        let ns_w = 54.0;
-        let bright_r = D2D_RECT_F {
-            left: sl_box.left + 10.0,
-            top: sl_box.top + 11.0,
-            right: sl_box.right - 10.0 - ns_w - 8.0,
-            bottom: sl_box.top + 47.0,
-        };
-        let b_val = self.brightness.value();
-        draw_ios26_glass_slider(
-            gfx,
-            &d2d,
-            bright_r,
-            self.disp_bright,
-            "SUN",
-            &format!("{}%", (b_val * 100.0).round() as i32),
-            [255, 204, 64],
-            self.is_hov(bright_r),
-        );
-        self.hits.push((bright_r, CcHit::BrightnessSlider(bright_r)));
+        // ── ROW 2: 4 Detached Circular Liquid Glass Orbs (Dark/Light · Night Shift · Mission Control · Game Mode) ──
+        let row2_cy = med_r.bottom + gap + 37.0;
+        let orb_centers_x = [ox + 37.0, ox + 131.0, ox + 225.0, ox + 319.0];
+        let row2_specs: [(usize, bool, [u8; 3], CcHit); 4] = [
+            (0, light, [255, 255, 255], CcHit::DarkModeToggle),
+            (1, cfg.night_shift_enabled, [255, 159, 10], CcHit::NightShift),
+            (2, false, accent, CcHit::MissionControl),
+            (3, cfg.block_win_key_in_games, [48, 209, 88], CcHit::GameMode),
+        ];
+        for (slot_i, active, col, hit) in row2_specs {
+            let cx = orb_centers_x[slot_i];
+            let rad = 37.0 * self.orb_scales[slot_i];
+            let orb_r = D2D_RECT_F { left: cx - rad, top: row2_cy - rad, right: cx + rad, bottom: row2_cy + rad };
+            let hov = self.mouse_local.map(|(mx, my)| (mx - cx).hypot(my - row2_cy) <= 37.5).unwrap_or(false);
+            let tint = if active {
+                Some(rgba(col[0], col[1], col[2], if slot_i == 0 { 0.85 } else { 0.78 }))
+            } else {
+                None
+            };
+            draw_liquid_glass_orb(gfx, &d2d, bd_for(orb_r), cx, row2_cy, rad, glass_op, light, accent, tint, hov);
+            let ic = if active { accent_contrast_fg(col) } else { fg };
+            match slot_i {
+                0 => draw_sf_dark_mode_half(gfx, &d2d, cx, row2_cy, 25.0, ic),
+                1 => draw_sf_sun(gfx, &d2d, cx, row2_cy, 24.0, ic),
+                2 => draw_sf_windows_grid(&d2d, cx, row2_cy, 23.0, ic),
+                _ => draw_sf_gamepad(gfx, &d2d, cx, row2_cy, 25.0, ic),
+            }
+            self.hits.push((orb_r, hit));
+        }
 
-        // Tactile iOS 26 Night Shift Hardware Warm-Filter Toggle Pill beside Brightness!
-        let ns_r = D2D_RECT_F {
-            left: bright_r.right + 8.0,
-            top: sl_box.top + 11.0,
-            right: sl_box.right - 10.0,
-            bottom: sl_box.top + 47.0,
+        // ── ROW 3: Capture Orb + Color Picker Orb + Wide Floating `☾ Focus` Liquid Glass Pill ──
+        let row3_cy = row2_cy + 37.0 + gap + 37.0;
+        for (idx, cx, is_cap, hit) in [
+            (4usize, ox + 37.0, true, CcHit::Screenshot),
+            (5usize, ox + 123.0, false, CcHit::ColorPicker),
+        ] {
+            let rad = 37.0 * self.orb_scales[idx];
+            let orb_r = D2D_RECT_F { left: cx - rad, top: row3_cy - rad, right: cx + rad, bottom: row3_cy + rad };
+            let hov = self.mouse_local.map(|(mx, my)| (mx - cx).hypot(my - row3_cy) <= 37.5).unwrap_or(false);
+            draw_liquid_glass_orb(gfx, &d2d, bd_for(orb_r), cx, row3_cy, rad, glass_op, light, accent, None, hov);
+            if is_cap {
+                draw_sf_capture(gfx, &d2d, cx, row3_cy, 24.0, fg);
+            } else {
+                draw_sf_eyedropper(gfx, &d2d, cx, row3_cy, 24.0, fg);
+            }
+            self.hits.push((orb_r, hit));
+        }
+
+        let focus_r = D2D_RECT_F {
+            left: ox + 172.0,
+            top: row3_cy - 37.0,
+            right: ox + PANEL_W,
+            bottom: row3_cy + 37.0,
         };
-        let ns_on = cfg.night_shift_enabled;
-        let ns_hov = self.is_hov(ns_r);
-        let ns_bg = if ns_on {
-            rgba(255, 159, 10, if ns_hov { 0.96 } else { 0.86 })
+        let dnd_on = cfg.dnd_enabled;
+        let focus_tint = if dnd_on { Some(rgba(128, 88, 255, 0.72)) } else { None };
+        draw_liquid_glass_capsule(gfx, &d2d, bd_for(focus_r), focus_r, 37.0, glass_op, light, accent, focus_tint, self.is_hov(focus_r));
+        let f_bx = focus_r.left + 35.0;
+        let f_badge_bg = if dnd_on {
+            rgba(255, 255, 255, 0.94)
         } else if light {
-            rgba(255, 255, 255, if ns_hov { 0.72 } else { 0.50 })
+            rgba(20, 24, 38, 0.10)
         } else {
-            rgba(255, 255, 255, if ns_hov { 0.16 } else { 0.09 })
+            rgba(255, 255, 255, 0.14)
         };
-        if let Some(nb) = solid_brush(&d2d, ns_bg) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: ns_r, radiusX: 18.0, radiusY: 18.0 },
-                    &nb,
-                );
-            }
+        if let Some(fb) = solid_brush(&d2d, f_badge_bg) {
+            unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: f_bx, y: row3_cy }, radiusX: 19.0, radiusY: 19.0 }, &fb); }
         }
-        if ns_on {
-            draw_soft_glow_ellipse(&d2d, (ns_r.left + ns_r.right) * 0.5, (ns_r.top + ns_r.bottom) * 0.5, 30.0, 20.0, 255, 168, 48, 0.34);
-        }
-        draw_liquid_glass_rim(&d2d, ns_r, 18.0, if ns_on { 0.54 } else { 0.24 }, 0.08, 0.14, 0.9);
-        draw_sf_sun(
+        draw_sf_moon(
             gfx,
             &d2d,
-            (ns_r.left + ns_r.right) * 0.5,
-            (ns_r.top + ns_r.bottom) * 0.5,
-            16.0,
-            if ns_on { rgba(255, 255, 255, 0.99) } else { rgba(255, 196, 92, 0.90) },
+            f_bx,
+            row3_cy,
+            18.0,
+            if dnd_on { rgba(112, 70, 238, 0.98) } else { fg },
         );
-        self.hits.push((ns_r, CcHit::NightShift));
+        let focus_fg = if dnd_on { rgba(255, 255, 255, 0.98) } else { fg };
+        draw_text_left(
+            gfx,
+            &d2d,
+            tr(lang, "Enfoque", "Focus"),
+            D2D_RECT_F { left: f_bx + 28.0, top: focus_r.top + 16.0, right: focus_r.right - 14.0, bottom: focus_r.top + 38.0 },
+            14.0,
+            weight_semibold(),
+            focus_fg,
+        );
+        draw_text_left(
+            gfx,
+            &d2d,
+            if dnd_on { tr(lang, "No Molestar", "Do Not Disturb") } else { tr(lang, "Desactivado", "Off") },
+            D2D_RECT_F { left: f_bx + 28.0, top: focus_r.top + 39.0, right: focus_r.right - 14.0, bottom: focus_r.bottom - 14.0 },
+            11.0,
+            weight_normal(),
+            if dnd_on { rgba(255, 255, 255, 0.78) } else { fg_sub },
+        );
+        self.hits.push((focus_r, CcHit::DoNotDisturb));
 
-        let vol_r = D2D_RECT_F {
-            left: sl_box.left + 10.0,
-            top: sl_box.top + 57.0,
-            right: sl_box.right - 10.0 - ns_w - 8.0,
-            bottom: sl_box.top + 93.0,
+        // ── ROW 4: Full-Width Detached `Display` Liquid Glass Capsule (Thin White Track + Circular Thumb!) ──
+        let disp_r = D2D_RECT_F {
+            left: ox,
+            top: focus_r.bottom + gap,
+            right: ox + PANEL_W,
+            bottom: focus_r.bottom + gap + 68.0,
         };
-        let muted = live.master_muted || eff_vol <= 0.004;
-        let vol_icon = if muted {
-            "VOL_MUTE"
-        } else if eff_vol > 0.48 {
-            "VOL_HIGH"
+        draw_liquid_glass_capsule(gfx, &d2d, bd_for(disp_r), disp_r, 24.0, glass_op, light, accent, None, self.is_hov(disp_r));
+        draw_text_left(
+            gfx,
+            &d2d,
+            tr(lang, "Pantalla", "Display"),
+            D2D_RECT_F { left: disp_r.left + 16.0, top: disp_r.top + 10.0, right: disp_r.right - 64.0, bottom: disp_r.top + 28.0 },
+            12.5,
+            weight_semibold(),
+            fg,
+        );
+        let b_val = self.brightness.value();
+        draw_text_right(
+            gfx,
+            &d2d,
+            &format!("{}%", (b_val * 100.0).round() as i32),
+            D2D_RECT_F { left: disp_r.right - 64.0, top: disp_r.top + 10.0, right: disp_r.right - 16.0, bottom: disp_r.top + 28.0 },
+            11.2,
+            weight_medium(),
+            fg_sub,
+        );
+        let b_track_r = D2D_RECT_F {
+            left: disp_r.left + 38.0,
+            top: disp_r.top + 34.0,
+            right: disp_r.right - 38.0,
+            bottom: disp_r.bottom - 10.0,
+        };
+        let b_cy = (b_track_r.top + b_track_r.bottom) * 0.5;
+        draw_sf_sun(gfx, &d2d, disp_r.left + 21.0, b_cy, 12.5, fg_sub);
+        draw_sf_sun(gfx, &d2d, disp_r.right - 21.0, b_cy, 16.5, fg);
+        draw_tahoe_thin_slider(&d2d, b_track_r, self.disp_bright, light, self.is_hov(disp_r));
+        self.hits.push((b_track_r, CcHit::BrightnessSlider(b_track_r)));
+
+        // ── ROW 5: Full-Width Detached `Sound` Liquid Glass Capsule + Right Audio Output Picker Orb ──
+        let snd_top = disp_r.bottom + gap;
+        let snd_r = D2D_RECT_F {
+            left: ox,
+            top: snd_top,
+            right: ox + PANEL_W,
+            bottom: snd_top + 68.0,
+        };
+        draw_liquid_glass_capsule(gfx, &d2d, bd_for(snd_r), snd_r, 24.0, glass_op, light, accent, None, self.is_hov(snd_r));
+        let dev_short = if live.output_device_name.is_empty() {
+            tr(lang, "Sonido", "Sound").to_string()
         } else {
-            "VOL_LOW"
+            format!("{} · {}", tr(lang, "Sonido", "Sound"), short_audio_device_label(&live.output_device_name))
         };
+        draw_text_left(
+            gfx,
+            &d2d,
+            &dev_short,
+            D2D_RECT_F { left: snd_r.left + 16.0, top: snd_r.top + 10.0, right: snd_r.right - 74.0, bottom: snd_r.top + 28.0 },
+            12.2,
+            weight_semibold(),
+            fg,
+        );
+        let muted = live.master_muted || eff_vol <= 0.004;
         let vol_lbl = if muted {
             tr(lang, "Silencio", "Muted").to_string()
         } else {
             format!("{}%", (eff_vol * 100.0).round() as i32)
         };
-        draw_ios26_glass_slider(
+        draw_text_right(
             gfx,
             &d2d,
-            vol_r,
-            self.disp_vol,
-            vol_icon,
             &vol_lbl,
-            accent,
-            self.is_hov(vol_r),
+            D2D_RECT_F { left: snd_r.right - 84.0, top: snd_r.top + 10.0, right: snd_r.right - 46.0, bottom: snd_r.top + 28.0 },
+            11.0,
+            weight_medium(),
+            fg_sub,
         );
-        let mute_hit = D2D_RECT_F { right: vol_r.left + 36.0, ..vol_r };
+
+        let v_track_r = D2D_RECT_F {
+            left: snd_r.left + 38.0,
+            top: snd_r.top + 34.0,
+            right: snd_r.right - 56.0,
+            bottom: snd_r.bottom - 10.0,
+        };
+        let v_cy = (v_track_r.top + v_track_r.bottom) * 0.5;
+        let mute_hit = D2D_RECT_F { left: snd_r.left + 6.0, top: snd_r.top + 28.0, right: snd_r.left + 36.0, bottom: snd_r.bottom - 6.0 };
+        draw_sf_speaker(gfx, &d2d, snd_r.left + 21.0, v_cy, 15.0, eff_vol, muted, fg);
+        draw_tahoe_thin_slider(&d2d, v_track_r, self.disp_vol, light, self.is_hov(snd_r));
         self.hits.push((mute_hit, CcHit::VolumeMuteIcon));
-        self.hits.push((vol_r, CcHit::VolumeSlider(vol_r)));
+        self.hits.push((v_track_r, CcHit::VolumeSlider(v_track_r)));
 
-        // Symmetric 1-Click Quick Mic Mute Pill beside Volume Slider (mirrors Night Shift above!)
-        let mic_r = D2D_RECT_F {
-            left: vol_r.right + 8.0,
-            top: sl_box.top + 57.0,
-            right: sl_box.right - 10.0,
-            bottom: sl_box.top + 93.0,
+        // Right-inside Audio Output / Mic Switcher circular button
+        let out_btn = D2D_RECT_F {
+            left: snd_r.right - 44.0,
+            top: snd_r.top + 16.0,
+            right: snd_r.right - 10.0,
+            bottom: snd_r.top + 50.0,
         };
-        let mic_muted = live.mic_muted;
-        let mic_hov = self.is_hov(mic_r);
-        let mic_bg = if mic_muted {
-            rgba(255, 69, 58, if mic_hov { 0.96 } else { 0.84 })
-        } else if light {
-            rgba(255, 255, 255, if mic_hov { 0.72 } else { 0.50 })
-        } else {
-            rgba(255, 255, 255, if mic_hov { 0.16 } else { 0.09 })
-        };
-        if let Some(mb) = solid_brush(&d2d, mic_bg) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: mic_r, radiusX: 18.0, radiusY: 18.0 },
-                    &mb,
-                );
-            }
-        }
-        if mic_muted {
-            draw_soft_glow_ellipse(&d2d, (mic_r.left + mic_r.right) * 0.5, (mic_r.top + mic_r.bottom) * 0.5, 30.0, 20.0, 255, 69, 58, 0.34);
-        }
-        draw_liquid_glass_rim(&d2d, mic_r, 18.0, if mic_muted { 0.54 } else { 0.24 }, 0.08, 0.14, 0.9);
-        draw_sf_mic(
-            gfx,
-            &d2d,
-            (mic_r.left + mic_r.right) * 0.5,
-            (mic_r.top + mic_r.bottom) * 0.5,
-            15.5,
-            mic_muted,
-            if mic_muted { rgba(255, 255, 255, 0.99) } else if light { rgba(22, 26, 36, 0.88) } else { rgba(235, 240, 250, 0.90) },
-        );
-        self.hits.push((mic_r, CcHit::MicMuteToggle));
-
-        // 5. Audio Output Quick Switcher Pill (1-Click Switch between Headphones / Speakers!)
-        let out_r = D2D_RECT_F {
-            left: card.left + pad,
-            top: sl_box.bottom + gap,
-            right: card.right - pad,
-            bottom: sl_box.bottom + gap + 40.0,
-        };
-        let out_hov = self.is_hov(out_r);
+        let out_cx = (out_btn.left + out_btn.right) * 0.5;
+        let out_cy = (out_btn.top + out_btn.bottom) * 0.5;
+        let out_hov = self.is_hov(out_btn);
         if let Some(ob) = solid_brush(
             &d2d,
-            if light {
-                rgba(255, 255, 255, if out_hov { 0.64 } else { 0.46 })
+            if self.audio_picker_open {
+                rgba(ar, ag, ab, 0.85)
+            } else if light {
+                rgba(20, 24, 38, if out_hov { 0.18 } else { 0.10 })
             } else {
-                rgba(255, 255, 255, if out_hov { 0.12 } else { 0.065 })
+                rgba(255, 255, 255, if out_hov { 0.24 } else { 0.13 })
             },
         ) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: out_r, radiusX: 16.0, radiusY: 16.0 },
-                    &ob,
-                );
-            }
+            unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: out_cx, y: out_cy }, radiusX: 16.5, radiusY: 16.5 }, &ob); }
         }
-        draw_liquid_glass_rim(&d2d, out_r, 16.0, 0.28, 0.08, 0.14, 0.9);
-        let dev_name = if live.output_device_name.is_empty() {
-            tr(lang, "Salida de audio predeterminada", "Default Audio Output").to_string()
-        } else {
-            short_audio_device_label(&live.output_device_name)
-        };
-        draw_sf_headphones(
-            gfx,
-            &d2d,
-            out_r.left + 21.0,
-            (out_r.top + out_r.bottom) * 0.5,
-            16.5,
-            if self.audio_picker_open { rgba(ar, ag, ab, 1.0) } else { fg },
-        );
-        draw_text_left(
-            gfx,
-            &d2d,
-            &dev_name,
-            D2D_RECT_F { left: out_r.left + 38.0, top: out_r.top, right: out_r.right - 92.0, bottom: out_r.bottom },
-            11.4,
-            weight_semibold(),
-            fg,
-        );
+        draw_sf_headphones(gfx, &d2d, out_cx, out_cy, 16.0, if self.audio_picker_open { rgba(255, 255, 255, 0.98) } else { fg });
         let has_picker_devices = live.output_devices.len() + live.input_devices.len() > 0;
-        let switch_lbl = if self.audio_picker_open {
-            tr(lang, "Cerrar ˄", "Close ˄")
-        } else if has_picker_devices {
-            tr(lang, "Audio ⌄", "Audio ⌄")
-        } else {
-            tr(lang, "Sonido ›", "Sound ›")
-        };
-        let sw_pill = D2D_RECT_F {
-            left: out_r.right - 84.0,
-            top: out_r.top + 7.0,
-            right: out_r.right - 8.0,
-            bottom: out_r.bottom - 7.0,
-        };
-        if let Some(sb) = solid_brush(&d2d, rgba(ar, ag, ab, if self.audio_picker_open { 0.36 } else { 0.22 })) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: sw_pill, radiusX: 11.0, radiusY: 11.0 },
-                    &sb,
-                );
-            }
-        }
-        draw_text_center(gfx, &d2d, switch_lbl, sw_pill, 10.2, weight_semibold(), rgba(ar, ag, ab, 1.0));
         self.hits.push((
-            out_r,
+            out_btn,
             if has_picker_devices {
                 CcHit::ToggleAudioPicker
             } else {
@@ -1081,75 +1186,46 @@ impl ControlCenterWindow {
             },
         ));
 
-        // 5b. Expandable Inline Liquid Glass Audio Output & Input Drawer!
-        let mut cursor_y = out_r.bottom + gap;
+        // ── Optional Detached Audio Output & Microphone Drawer ──
+        let mut cursor_y = snd_r.bottom + gap;
         if self.audio_picker_open && drawer_h > 0.0 {
             let dr_r = D2D_RECT_F {
-                left: card.left + pad,
+                left: ox,
                 top: cursor_y,
-                right: card.right - pad,
+                right: ox + PANEL_W,
                 bottom: cursor_y + drawer_h,
             };
-            if let Some(db) = solid_brush(
-                &d2d,
-                if light { rgba(255, 255, 255, 0.56) } else { rgba(255, 255, 255, 0.055) },
-            ) {
-                unsafe {
-                    d2d.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: dr_r, radiusX: 18.0, radiusY: 18.0 },
-                        &db,
-                    );
-                }
-            }
-            draw_liquid_glass_rim(&d2d, dr_r, 18.0, 0.28, 0.08, 0.14, 0.9);
+            draw_liquid_glass_capsule(gfx, &d2d, bd_for(dr_r), dr_r, 22.0, glass_op, light, accent, None, false);
 
             let mut dy = dr_r.top + 8.0;
-            // Output devices section
             if !live.output_devices.is_empty() {
                 draw_text_left(
                     gfx,
                     &d2d,
                     tr(lang, "SALIDA DE AUDIO", "AUDIO OUTPUT"),
-                    D2D_RECT_F { left: dr_r.left + 12.0, top: dy, right: dr_r.right - 12.0, bottom: dy + 15.0 },
+                    D2D_RECT_F { left: dr_r.left + 14.0, top: dy, right: dr_r.right - 14.0, bottom: dy + 15.0 },
                     8.8,
                     weight_bold(),
                     fg_sub,
                 );
                 dy += 17.0;
                 for dev in live.output_devices.iter().take(4) {
-                    let row_r = D2D_RECT_F {
-                        left: dr_r.left + 6.0,
-                        top: dy,
-                        right: dr_r.right - 6.0,
-                        bottom: dy + 25.0,
-                    };
+                    let row_r = D2D_RECT_F { left: dr_r.left + 8.0, top: dy, right: dr_r.right - 8.0, bottom: dy + 25.0 };
                     let hov = self.is_hov(row_r);
                     if dev.is_default || hov {
                         let c = if dev.is_default {
-                            rgba(ar, ag, ab, 0.24)
+                            rgba(ar, ag, ab, 0.28)
                         } else if light {
-                            rgba(255, 255, 255, 0.58)
+                            rgba(255, 255, 255, 0.52)
                         } else {
-                            rgba(255, 255, 255, 0.09)
+                            rgba(255, 255, 255, 0.11)
                         };
                         if let Some(rb) = solid_brush(&d2d, c) {
-                            unsafe {
-                                d2d.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT { rect: row_r, radiusX: 9.0, radiusY: 9.0 },
-                                    &rb,
-                                );
-                            }
+                            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 10.0, radiusY: 10.0 }, &rb); }
                         }
                     }
                     let rcy = (row_r.top + row_r.bottom) * 0.5;
-                    draw_sf_headphones(
-                        gfx,
-                        &d2d,
-                        row_r.left + 14.0,
-                        rcy,
-                        13.0,
-                        if dev.is_default { rgba(ar, ag, ab, 1.0) } else { fg_sub },
-                    );
+                    draw_sf_headphones(gfx, &d2d, row_r.left + 14.0, rcy, 13.0, if dev.is_default { rgba(ar, ag, ab, 1.0) } else { fg_sub });
                     draw_text_left(
                         gfx,
                         &d2d,
@@ -1166,54 +1242,35 @@ impl ControlCenterWindow {
                     dy += 27.0;
                 }
             }
-            // Input devices section (Microphones)
             if !live.input_devices.is_empty() {
                 dy += 2.0;
                 draw_text_left(
                     gfx,
                     &d2d,
                     tr(lang, "MICRÓFONO", "MICROPHONE"),
-                    D2D_RECT_F { left: dr_r.left + 12.0, top: dy, right: dr_r.right - 12.0, bottom: dy + 15.0 },
+                    D2D_RECT_F { left: dr_r.left + 14.0, top: dy, right: dr_r.right - 14.0, bottom: dy + 15.0 },
                     8.8,
                     weight_bold(),
                     fg_sub,
                 );
                 dy += 17.0;
                 for dev in live.input_devices.iter().take(3) {
-                    let row_r = D2D_RECT_F {
-                        left: dr_r.left + 6.0,
-                        top: dy,
-                        right: dr_r.right - 6.0,
-                        bottom: dy + 25.0,
-                    };
+                    let row_r = D2D_RECT_F { left: dr_r.left + 8.0, top: dy, right: dr_r.right - 8.0, bottom: dy + 25.0 };
                     let hov = self.is_hov(row_r);
                     if dev.is_default || hov {
                         let c = if dev.is_default {
-                            rgba(48, 209, 88, 0.22)
+                            rgba(48, 209, 88, 0.24)
                         } else if light {
-                            rgba(255, 255, 255, 0.58)
+                            rgba(255, 255, 255, 0.52)
                         } else {
-                            rgba(255, 255, 255, 0.09)
+                            rgba(255, 255, 255, 0.11)
                         };
                         if let Some(rb) = solid_brush(&d2d, c) {
-                            unsafe {
-                                d2d.FillRoundedRectangle(
-                                    &D2D1_ROUNDED_RECT { rect: row_r, radiusX: 9.0, radiusY: 9.0 },
-                                    &rb,
-                                );
-                            }
+                            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row_r, radiusX: 10.0, radiusY: 10.0 }, &rb); }
                         }
                     }
                     let rcy = (row_r.top + row_r.bottom) * 0.5;
-                    draw_sf_mic(
-                        gfx,
-                        &d2d,
-                        row_r.left + 14.0,
-                        rcy,
-                        13.0,
-                        false,
-                        if dev.is_default { rgba(48, 209, 88, 1.0) } else { fg_sub },
-                    );
+                    draw_sf_mic(gfx, &d2d, row_r.left + 14.0, rcy, 13.0, false, if dev.is_default { rgba(48, 209, 88, 1.0) } else { fg_sub });
                     draw_text_left(
                         gfx,
                         &d2d,
@@ -1233,212 +1290,42 @@ impl ControlCenterWindow {
             cursor_y = dr_r.bottom + 8.0;
         }
 
-        // 6. Compact iOS 26 Now Playing Liquid Glass Card
-        let med_r = D2D_RECT_F {
-            left: card.left + pad,
-            top: cursor_y,
-            right: card.right - pad,
-            bottom: cursor_y + 76.0,
-        };
-        if let Some(mb) = solid_brush(
-            &d2d,
-            if light { rgba(255, 255, 255, 0.46) } else { rgba(255, 255, 255, 0.065) },
-        ) {
-            unsafe {
-                d2d.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT { rect: med_r, radiusX: 20.0, radiusY: 20.0 },
-                    &mb,
-                );
-            }
-        }
-        let [mr, mg, mb_c] = self.album_accent;
-        if live.media.has_session {
-            draw_soft_glow_ellipse(&d2d, med_r.left + 44.0, med_r.top + 38.0, 62.0, 34.0, mr, mg, mb_c, 0.22);
-        }
-        draw_liquid_glass_rim(&d2d, med_r, 20.0, 0.28, 0.08, 0.14, 0.9);
+        // ── ROW 6: Floating Footer Glass Row (Siri · Mic Mute · `Edit Controls` Pill · Lock iOS · Power) ──
+        let fcy = cursor_y + 20.0;
+        let siri_r = D2D_RECT_F { left: ox, top: cursor_y, right: ox + 40.0, bottom: cursor_y + 40.0 };
+        let mic_r = D2D_RECT_F { left: ox + 48.0, top: cursor_y, right: ox + 88.0, bottom: cursor_y + 40.0 };
+        let edit_r = D2D_RECT_F { left: ox + 96.0, top: cursor_y, right: ox + 260.0, bottom: cursor_y + 40.0 };
+        let lock_r = D2D_RECT_F { left: ox + 268.0, top: cursor_y, right: ox + 308.0, bottom: cursor_y + 40.0 };
+        let pwr_r = D2D_RECT_F { left: ox + 316.0, top: cursor_y, right: ox + 356.0, bottom: cursor_y + 40.0 };
 
-        let art_r = D2D_RECT_F {
-            left: med_r.left + 12.0,
-            top: med_r.top + 12.0,
-            right: med_r.left + 64.0,
-            bottom: med_r.top + 64.0,
-        };
-        if let Some(abmp) = &self.album_bmp {
-            draw_squircle_bitmap(gfx, &d2d, abmp, art_r, 12.0, 1.0);
-        } else {
-            if let Some(fb) = linear_gradient_brush(
-                &d2d,
-                D2D_POINT_2F { x: art_r.left, y: art_r.top },
-                D2D_POINT_2F { x: art_r.right, y: art_r.bottom },
-                rgba(ar, ag, ab, 0.62),
-                rgba(138, 86, 255, 0.52),
-            ) {
-                unsafe {
-                    d2d.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT { rect: art_r, radiusX: 12.0, radiusY: 12.0 },
-                        &fb,
-                    );
-                }
-            }
-            draw_text_center(gfx, &d2d, "♪", art_r, 20.0, weight_bold(), rgba(255, 255, 255, 0.96));
-        }
+        draw_liquid_glass_orb(gfx, &d2d, bd_for(siri_r), ox + 20.0, fcy, 20.0, glass_op, light, accent, Some(rgba(120, 118, 255, 0.44)), self.is_hov(siri_r));
+        draw_sf_sparkle(gfx, &d2d, ox + 20.0, fcy, 16.0, rgba(255, 255, 255, 0.98));
+        self.hits.push((siri_r, CcHit::Siri));
 
-        let title = if live.media.has_session && !live.media.title.is_empty() {
-            live.media.title.as_str()
-        } else {
-            tr(lang, "Sin reproducción activa", "Nothing Playing")
-        };
-        let artist = if live.media.has_session && !live.media.artist.is_empty() {
-            live.media.artist.as_str()
-        } else {
-            tr(lang, "Abre Spotify o música", "Open Spotify or media")
-        };
-        draw_text_left(
+        let mic_tint = if live.mic_muted { Some(rgba(255, 69, 58, 0.84)) } else { None };
+        draw_liquid_glass_orb(gfx, &d2d, bd_for(mic_r), ox + 68.0, fcy, 20.0, glass_op, light, accent, mic_tint, self.is_hov(mic_r));
+        draw_sf_mic(gfx, &d2d, ox + 68.0, fcy, 15.5, live.mic_muted, if live.mic_muted { rgba(255, 255, 255, 0.98) } else { fg });
+        self.hits.push((mic_r, CcHit::MicMuteToggle));
+
+        draw_liquid_glass_capsule(gfx, &d2d, bd_for(edit_r), edit_r, 20.0, glass_op, light, accent, None, self.is_hov(edit_r));
+        draw_text_center(
             gfx,
             &d2d,
-            title,
-            D2D_RECT_F { left: art_r.right + 12.0, top: med_r.top + 15.0, right: med_r.right - 114.0, bottom: med_r.top + 37.0 },
-            12.6,
+            tr(lang, "Personalizar", "Edit Controls"),
+            edit_r,
+            12.2,
             weight_semibold(),
             fg,
         );
-        draw_text_left(
-            gfx,
-            &d2d,
-            artist,
-            D2D_RECT_F { left: art_r.right + 12.0, top: med_r.top + 38.0, right: med_r.right - 114.0, bottom: med_r.top + 58.0 },
-            10.6,
-            weight_normal(),
-            fg_sub,
-        );
+        self.hits.push((edit_r, CcHit::SettingsAppearance));
 
-        // Live 4-bar Apple Music spectrum equalizer badge when actively playing
-        if live.media.is_playing {
-            let eq_x = art_r.right + 12.0;
-            let eq_base_y = med_r.bottom - 11.0;
-            if let Some(eb) = solid_brush(&d2d, rgba(mr.max(80), mg.max(120), mb_c.max(160), 0.94)) {
-                for b in 0..4 {
-                    let h = 3.5 + ((self.eq_phase + b as f32 * 1.15).sin() * 0.5 + 0.5) * 7.5;
-                    let r = D2D_RECT_F {
-                        left: eq_x + b as f32 * 4.2,
-                        top: eq_base_y - h,
-                        right: eq_x + b as f32 * 4.2 + 2.4,
-                        bottom: eq_base_y,
-                    };
-                    unsafe {
-                        d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 1.2, radiusY: 1.2 }, &eb);
-                    }
-                }
-            }
-        }
+        draw_liquid_glass_orb(gfx, &d2d, bd_for(lock_r), ox + 288.0, fcy, 20.0, glass_op, light, accent, None, self.is_hov(lock_r));
+        draw_sf_lock(gfx, &d2d, ox + 288.0, fcy, 15.5, fg);
+        self.hits.push((lock_r, CcHit::LockPc));
 
-        // Media transport buttons (Pure Direct2D Apple SF Symbols Vectors!)
-        let mcy = (med_r.top + med_r.bottom) * 0.5;
-        let prev_r = D2D_RECT_F { left: med_r.right - 108.0, top: mcy - 15.0, right: med_r.right - 78.0, bottom: mcy + 15.0 };
-        let play_r = D2D_RECT_F { left: med_r.right - 74.0, top: mcy - 17.0, right: med_r.right - 40.0, bottom: mcy + 17.0 };
-        let next_r = D2D_RECT_F { left: med_r.right - 36.0, top: mcy - 15.0, right: med_r.right - 8.0, bottom: mcy + 15.0 };
-
-        for (r, is_next, act) in [
-            (prev_r, false, CcHit::MediaPrev),
-            (next_r, true, CcHit::MediaNext),
-        ] {
-            if self.is_hov(r) {
-                if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.14)) {
-                    unsafe {
-                        d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 10.0, radiusY: 10.0 }, &hb);
-                    }
-                }
-            }
-            draw_sf_media_skip(gfx, &d2d, (r.left + r.right) * 0.5, mcy, 15.5, is_next, fg);
-            self.hits.push((r, act));
-        }
-
-        let pcx = (play_r.left + play_r.right) * 0.5;
-        if let Some(pb) = solid_brush(&d2d, if self.is_hov(play_r) { rgba(255, 255, 255, 1.0) } else { rgba(255, 255, 255, 0.90) }) {
-            unsafe {
-                d2d.FillEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: pcx, y: mcy }, radiusX: 16.5, radiusY: 16.5 },
-                    &pb,
-                );
-            }
-        }
-        draw_sf_play_pause(gfx, &d2d, pcx, mcy, 16.5, live.media.is_playing, rgba(14, 16, 24, 0.96));
-        self.hits.push((play_r, CcHit::MediaPlayPause));
-
-        // 7. Bottom Footer Quick Pills (Siri · Ajustes · Barra Win) with Vector Icons
-        let fy = med_r.bottom + gap;
-        let btn_w = (PANEL_W - pad * 2.0 - 12.0) / 3.0;
-        let foot_btns = [
-            (0, "Siri", CcHit::Siri, 1u8),
-            (1, tr(lang, "Ajustes", "Settings"), CcHit::Settings, 2u8),
-            (
-                2,
-                if cfg.hide_taskbar {
-                    tr(lang, "Barra Win", "Win Bar")
-                } else {
-                    tr(lang, "Ocultar Win", "Hide Bar")
-                },
-                CcHit::ToggleTaskbar,
-                0u8,
-            ),
-        ];
-        for (i, lbl, act, icon_kind) in foot_btns {
-            let bx = card.left + pad + i as f32 * (btn_w + 6.0);
-            let br = D2D_RECT_F { left: bx, top: fy, right: bx + btn_w, bottom: fy + 32.0 };
-            let hov = self.is_hov(br);
-            if icon_kind == 1 {
-                if let Some(sb) = linear_gradient_brush(
-                    &d2d,
-                    D2D_POINT_2F { x: br.left, y: br.top },
-                    D2D_POINT_2F { x: br.right, y: br.bottom },
-                    rgba(76, 178, 255, if hov { 0.42 } else { 0.26 }),
-                    rgba(218, 86, 224, if hov { 0.42 } else { 0.26 }),
-                ) {
-                    unsafe {
-                        d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 14.0, radiusY: 14.0 }, &sb);
-                    }
-                }
-            } else if let Some(bb) = solid_brush(
-                &d2d,
-                if light {
-                    rgba(255, 255, 255, if hov { 0.68 } else { 0.48 })
-                } else {
-                    rgba(255, 255, 255, if hov { 0.14 } else { 0.075 })
-                },
-            ) {
-                unsafe {
-                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: br, radiusX: 14.0, radiusY: 14.0 }, &bb);
-                }
-            }
-            draw_liquid_glass_rim(&d2d, br, 14.0, 0.28, 0.08, 0.14, 0.85);
-            let bcy = (br.top + br.bottom) * 0.5;
-            if icon_kind == 1 {
-                draw_sf_sparkle(gfx, &d2d, br.left + 27.0, bcy, 13.0, rgba(255, 255, 255, 0.98));
-                draw_text_left(
-                    gfx,
-                    &d2d,
-                    lbl,
-                    D2D_RECT_F { left: br.left + 38.0, top: br.top, right: br.right - 6.0, bottom: br.bottom },
-                    11.0,
-                    weight_semibold(),
-                    fg,
-                );
-            } else if icon_kind == 2 {
-                draw_sf_gear(gfx, &d2d, br.left + 21.0, bcy, 13.5, fg);
-                draw_text_left(
-                    gfx,
-                    &d2d,
-                    lbl,
-                    D2D_RECT_F { left: br.left + 33.0, top: br.top, right: br.right - 6.0, bottom: br.bottom },
-                    11.0,
-                    weight_semibold(),
-                    fg,
-                );
-            } else {
-                draw_text_center(gfx, &d2d, lbl, br, 11.0, weight_semibold(), fg);
-            }
-            self.hits.push((br, act));
-        }
+        draw_liquid_glass_orb(gfx, &d2d, bd_for(pwr_r), ox + 336.0, fcy, 20.0, glass_op, light, accent, None, self.is_hov(pwr_r));
+        draw_sf_power(gfx, &d2d, ox + 336.0, fcy, 15.5, rgba(255, 92, 84, 0.98));
+        self.hits.push((pwr_r, CcHit::PowerDialog));
 
         if let Some(s) = self.surface.as_ref() {
             let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
@@ -1447,100 +1334,6 @@ impl ControlCenterWindow {
                 let _ = s.d2d.EndDraw(None, None);
             }
             s.present_cached_pos_alpha(self.anchor_x, dy, a);
-        }
-    }
-
-    fn draw_bento_2x2(
-        &mut self,
-        gfx: &mut GfxContext,
-        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
-        box_r: D2D_RECT_F,
-        tiles: &[(BentoIcon, &str, bool, [u8; 3], CcHit); 4],
-        light: bool,
-    ) {
-        let pad = 8.0;
-        let gap = 7.0;
-        let cell_w = ((box_r.right - box_r.left) - pad * 2.0 - gap) * 0.5;
-        let cell_h = ((box_r.bottom - box_r.top) - pad * 2.0 - gap) * 0.5;
-
-        for (i, (icon, label, active, color, act)) in tiles.iter().enumerate() {
-            let col = (i % 2) as f32;
-            let row = (i / 2) as f32;
-            let r = D2D_RECT_F {
-                left: box_r.left + pad + col * (cell_w + gap),
-                top: box_r.top + pad + row * (cell_h + gap),
-                right: box_r.left + pad + col * (cell_w + gap) + cell_w,
-                bottom: box_r.top + pad + row * (cell_h + gap) + cell_h,
-            };
-            let hov = self.is_hov(r);
-            let [cr, cg, cb] = *color;
-
-            if *active {
-                let cx = (r.left + r.right) * 0.5;
-                let cy = (r.top + r.bottom) * 0.5;
-                draw_soft_glow_ellipse(d2d, cx, cy, cell_w * 0.60, cell_h * 0.55, cr, cg, cb, 0.24);
-                if let Some(bg) = linear_gradient_brush(
-                    d2d,
-                    D2D_POINT_2F { x: r.left, y: r.top },
-                    D2D_POINT_2F { x: r.right, y: r.bottom },
-                    rgba(cr, cg, cb, if hov { 0.96 } else { 0.88 }),
-                    rgba(
-                        (cr as f32 * 0.78) as u8,
-                        (cg as f32 * 0.78) as u8,
-                        (cb as f32 * 0.84) as u8,
-                        if hov { 0.98 } else { 0.92 },
-                    ),
-                ) {
-                    unsafe {
-                        d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 15.0, radiusY: 15.0 }, &bg);
-                    }
-                }
-                draw_liquid_glass_rim(d2d, r, 15.0, 0.48, 0.14, 0.22, 0.95);
-            } else {
-                if let Some(bg) = solid_brush(
-                    d2d,
-                    if light {
-                        rgba(255, 255, 255, if hov { 0.74 } else { 0.52 })
-                    } else {
-                        rgba(255, 255, 255, if hov { 0.14 } else { 0.075 })
-                    },
-                ) {
-                    unsafe {
-                        d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 15.0, radiusY: 15.0 }, &bg);
-                    }
-                }
-                draw_liquid_glass_rim(d2d, r, 15.0, 0.24, 0.07, 0.12, 0.8);
-            }
-
-            let txt_col = if *active {
-                accent_contrast_fg(*color)
-            } else if light {
-                rgba(20, 22, 32, 0.92)
-            } else {
-                rgba(255, 255, 255, 0.92)
-            };
-            let icx = (r.left + r.right) * 0.5;
-            let icy = r.top + 19.0;
-            match icon {
-                BentoIcon::Wifi => draw_sf_wifi(gfx, d2d, icx, icy, 17.5, txt_col),
-                BentoIcon::Bluetooth => draw_sf_bluetooth(gfx, d2d, icx, icy, 17.5, txt_col),
-                BentoIcon::Moon => draw_sf_moon(gfx, d2d, icx, icy, 16.5, txt_col),
-                BentoIcon::Caffeine => draw_sf_caffeine(gfx, d2d, icx, icy, 16.5, txt_col),
-                BentoIcon::Gamepad => draw_sf_gamepad(gfx, d2d, icx, icy, 17.5, txt_col),
-                BentoIcon::Lock => draw_sf_lock(gfx, d2d, icx, icy, 16.5, txt_col),
-                BentoIcon::Capture => draw_sf_capture(gfx, d2d, icx, icy, 16.5, txt_col),
-                BentoIcon::Power => draw_sf_power(gfx, d2d, icx, icy, 16.5, if *active { txt_col } else { rgba(255, 92, 84, 0.96) }),
-            }
-            draw_text_center(
-                gfx,
-                d2d,
-                label,
-                D2D_RECT_F { left: r.left + 2.0, top: r.top + 32.0, right: r.right - 2.0, bottom: r.bottom - 3.0 },
-                9.4,
-                weight_semibold(),
-                txt_col,
-            );
-            self.hits.push((r, act.clone()));
         }
     }
 
@@ -1673,12 +1466,16 @@ impl ControlCenterWindow {
                             self.close();
                             launch_path("ms-settings:bluetooth", "");
                         }
-                        CcHit::DoNotDisturb => {
-                            actions.push(AppAction::ToggleDoNotDisturb);
+                        CcHit::DarkModeToggle => {
+                            actions.push(AppAction::ToggleSystemDarkMode);
                             self.dirty = true;
                         }
-                        CcHit::Caffeine => {
-                            actions.push(AppAction::ToggleKeepAwake);
+                        CcHit::MissionControl => {
+                            self.close();
+                            actions.push(AppAction::ToggleMissionControl);
+                        }
+                        CcHit::DoNotDisturb => {
+                            actions.push(AppAction::ToggleDoNotDisturb);
                             self.dirty = true;
                         }
                         CcHit::GameMode => {
@@ -1693,6 +1490,10 @@ impl ControlCenterWindow {
                             self.close();
                             actions.push(AppAction::CaptureStudioScreenshot);
                         }
+                        CcHit::ColorPicker => {
+                            self.close();
+                            actions.push(AppAction::StartColorPicker);
+                        }
                         CcHit::PowerDialog => {
                             self.close();
                             actions.push(AppAction::OpenPowerDialog);
@@ -1704,10 +1505,6 @@ impl ControlCenterWindow {
                         CcHit::MicMuteToggle => {
                             media_svc.send(AudioCommand::ToggleMicMute);
                             self.dirty = true;
-                        }
-                        CcHit::TaskManager => {
-                            self.close();
-                            launch_path("taskmgr.exe", "");
                         }
                         CcHit::BrightnessSlider(r) => {
                             let drag = DragSlider::Brightness(r);
@@ -1750,13 +1547,9 @@ impl ControlCenterWindow {
                             self.close();
                             actions.push(AppAction::TriggerSiri);
                         }
-                        CcHit::Settings => {
+                        CcHit::SettingsAppearance => {
                             self.close();
-                            actions.push(AppAction::OpenSettings);
-                        }
-                        CcHit::ToggleTaskbar => {
-                            actions.push(AppAction::ToggleTaskbar);
-                            self.dirty = true;
+                            actions.push(AppAction::OpenSettingsTab(1));
                         }
                     }
                 }
@@ -1764,6 +1557,52 @@ impl ControlCenterWindow {
             _ => {}
         }
     }
+}
+
+/// Sleek Yadokari / macOS 26 Tahoe thin-track glass slider with pure-white bar + glowing circular thumb!
+fn draw_tahoe_thin_slider(
+    d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    track: D2D_RECT_F,
+    value: f32,
+    light: bool,
+    hovered: bool,
+) {
+    let v = value.clamp(0.0, 1.0);
+    let cy = (track.top + track.bottom) * 0.5;
+    let bar_h = 6.0;
+    let rail = D2D_RECT_F {
+        left: track.left,
+        top: cy - bar_h * 0.5,
+        right: track.right,
+        bottom: cy + bar_h * 0.5,
+    };
+    let rail_col = if light { rgba(20, 24, 38, 0.16) } else { rgba(255, 255, 255, 0.20) };
+    if let Some(rb) = solid_brush(d2d, rail_col) {
+        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rail, radiusX: 3.0, radiusY: 3.0 }, &rb); }
+    }
+    let span = (track.right - track.left).max(1.0);
+    let thumb_x = track.left + span * v;
+    let fill_r = D2D_RECT_F { left: rail.left, top: rail.top, right: thumb_x.max(rail.left + 6.0), bottom: rail.bottom };
+    let fill_col = if light { rgba(255, 255, 255, 0.96) } else { rgba(255, 255, 255, 0.94) };
+    if let Some(fb) = solid_brush(d2d, fill_col) {
+        unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fill_r, radiusX: 3.0, radiusY: 3.0 }, &fb); }
+    }
+    let tr = if hovered { 10.2 } else { 9.2 };
+    if let Some(sh) = solid_brush(d2d, rgba(0, 0, 0, 0.28)) {
+        unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: thumb_x, y: cy + 1.4 }, radiusX: tr + 0.6, radiusY: tr + 0.6 }, &sh); }
+    }
+    if let Some(tb) = solid_brush(d2d, rgba(255, 255, 255, 0.99)) {
+        unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: thumb_x, y: cy }, radiusX: tr, radiusY: tr }, &tb); }
+    }
+    draw_liquid_glass_rim(
+        d2d,
+        D2D_RECT_F { left: thumb_x - tr, top: cy - tr, right: thumb_x + tr, bottom: cy + tr },
+        tr,
+        0.9,
+        0.3,
+        0.5,
+        0.8,
+    );
 }
 
 unsafe extern "system" fn control_center_wnd_proc(

@@ -12,8 +12,8 @@ impl SettingsWindow {
             gfx,
             d2d,
             title,
-            D2D_RECT_F { left: content.left, top: content.top, right: content.right - 44.0, bottom: content.top + 30.0 },
-            22.0,
+            D2D_RECT_F { left: content.left + 70.0, top: content.top - 3.0, right: content.right - 44.0, bottom: content.top + 27.0 },
+            21.0,
             weight_bold(),
             rgba(255, 255, 255, 0.98),
         );
@@ -21,12 +21,407 @@ impl SettingsWindow {
             gfx,
             d2d,
             subtitle,
-            D2D_RECT_F { left: content.left, top: content.top + 30.0, right: content.right - 44.0, bottom: content.top + 48.0 },
+            D2D_RECT_F { left: content.left, top: content.top + 31.0, right: content.right - 44.0, bottom: content.top + 49.0 },
             12.2,
             weight_normal(),
             rgba(255, 255, 255, 0.50),
         );
-        content.top + 64.0
+        content.top + 62.0
+    }
+
+    /// Yadokari Screenshot 4 — Authentic macOS 26 Tahoe Appearance & Live Liquid Glass Studio!
+    pub(super) fn render_appearance_tab(
+        &mut self,
+        gfx: &mut GfxContext,
+        d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+        cfg: &AppConfig,
+        c: D2D_RECT_F,
+    ) {
+        let lang = cfg.language;
+        let w = c.right - c.left;
+        let accent = cfg.accent_rgb();
+        let [ar, ag, ab] = accent;
+        let mut y = self.draw_header(
+            gfx,
+            d2d,
+            c,
+            tr(lang, "Apariencia", "Appearance"),
+            tr(
+                lang,
+                "Tema Claro/Oscuro en vivo, motor óptico Liquid Glass y estilos de iconos macOS 26",
+                "Live Light/Dark theme, real-time Liquid Glass optics & macOS 26 icon styles",
+            ),
+        );
+
+        // ── 1. Appearance Mode Visual Desktop Cards (Light | Dark | Auto) ──
+        let mode_h = 104.0;
+        self.draw_group_box(d2d, c.left, y, w, mode_h);
+        draw_text_left(
+            gfx,
+            d2d,
+            tr(lang, "Modo de interfaz", "Appearance"),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 10.0, right: c.left + 190.0, bottom: y + 34.0 },
+            13.6,
+            weight_semibold(),
+            rgba(255, 255, 255, 0.94),
+        );
+        draw_text_left(
+            gfx,
+            d2d,
+            tr(lang, "Sincroniza Windows y Aether", "Syncs Windows & Aether live"),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 36.0, right: c.left + 210.0, bottom: y + 56.0 },
+            11.0,
+            weight_normal(),
+            rgba(255, 255, 255, 0.48),
+        );
+
+        let card_w = 104.0;
+        let card_h = 64.0;
+        let card_gap = 12.0;
+        let cards_start_x = c.right - 16.0 - (card_w * 3.0 + card_gap * 2.0);
+        for (i, &mode) in AppearanceMode::all().iter().enumerate() {
+            let cx = cards_start_x + i as f32 * (card_w + card_gap);
+            let cr = D2D_RECT_F { left: cx, top: y + 12.0, right: cx + card_w, bottom: y + 12.0 + card_h };
+            let active = cfg.appearance_mode == mode;
+            let hov = self.is_hovered(cr);
+
+            // Miniature macOS desktop preview thumbnail
+            let (bg0, bg1) = match mode {
+                AppearanceMode::Light => (rgba(218, 232, 252, 0.98), rgba(164, 202, 248, 0.98)),
+                AppearanceMode::Dark => (rgba(24, 34, 58, 0.98), rgba(10, 14, 26, 0.98)),
+                AppearanceMode::Auto => (rgba(182, 208, 246, 0.98), rgba(18, 24, 42, 0.98)),
+            };
+            let crr = D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 };
+            if let Some(bg) = linear_gradient_brush(
+                d2d,
+                D2D_POINT_2F { x: cr.left, y: cr.top },
+                D2D_POINT_2F { x: cr.right, y: cr.bottom },
+                bg0,
+                bg1,
+            ) {
+                unsafe { d2d.FillRoundedRectangle(&crr, &bg); }
+            }
+            // Mini top bar + miniature window + mini dock inside card
+            let bar_c = if mode == AppearanceMode::Light { rgba(255, 255, 255, 0.72) } else { rgba(18, 22, 32, 0.72) };
+            if let Some(bb) = solid_brush(d2d, bar_c) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: cr.left + 4.0, top: cr.top + 4.0, right: cr.right - 4.0, bottom: cr.top + 10.0 },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        &bb,
+                    );
+                }
+            }
+            let win_c = if mode == AppearanceMode::Light { rgba(255, 255, 255, 0.90) } else { rgba(34, 38, 52, 0.90) };
+            if let Some(wb) = solid_brush(d2d, win_c) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: cr.left + 16.0, top: cr.top + 16.0, right: cr.right - 16.0, bottom: cr.bottom - 16.0 },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        &wb,
+                    );
+                }
+            }
+            if let Some(db) = solid_brush(d2d, rgba(255, 255, 255, 0.42)) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F { left: cr.left + 22.0, top: cr.bottom - 10.0, right: cr.right - 22.0, bottom: cr.bottom - 4.0 },
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        &db,
+                    );
+                }
+            }
+            // Active ring
+            if active || hov {
+                if let Some(bd) = solid_brush(d2d, if active { rgba(ar, ag, ab, 0.98) } else { rgba(255, 255, 255, 0.42) }) {
+                    unsafe { d2d.DrawRoundedRectangle(&crr, &bd, if active { 2.2 } else { 1.1 }, None); }
+                }
+            }
+            draw_text_center(
+                gfx,
+                d2d,
+                mode.label(lang),
+                D2D_RECT_F { left: cx, top: cr.bottom + 3.0, right: cx + card_w, bottom: y + mode_h - 3.0 },
+                11.4,
+                if active { weight_semibold() } else { weight_normal() },
+                if active { rgba(255, 255, 255, 0.98) } else { rgba(255, 255, 255, 0.64) },
+            );
+            self.hits.push(HitItem {
+                rect: D2D_RECT_F { bottom: y + mode_h - 2.0, ..cr },
+                action: ControlAction::SetAppearanceMode(mode),
+            });
+        }
+        y += mode_h + 14.0;
+
+        // ── 2. LIVE Interactive `Glass` Preview Studio Card + Glass Blur & Glass Opacity Sliders ──
+        let glass_h = 228.0;
+        self.draw_group_box(d2d, c.left, y, w, glass_h);
+        draw_text_left(
+            gfx,
+            d2d,
+            tr(lang, "Cristal óptico (Liquid Glass)", "Glass"),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 8.0, right: c.right - 16.0, bottom: y + 28.0 },
+            13.2,
+            weight_bold(),
+            rgba(255, 255, 255, 0.96),
+        );
+
+        // Live Wallpaper + Real-Time Blurred Mini Glass Dock Preview Banner!
+        let prev_r = D2D_RECT_F {
+            left: c.left + 16.0,
+            top: y + 34.0,
+            right: c.right - 16.0,
+            bottom: y + 132.0,
+        };
+        if let Some(sharp) = self.preview_sharp_bmp.as_ref() {
+            draw_cover_squircle_bitmap(gfx, d2d, sharp, prev_r, 14.0, 1.0);
+        } else if let Some(fb) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: prev_r.left, y: prev_r.top },
+            D2D_POINT_2F { x: prev_r.right, y: prev_r.bottom },
+            rgba(24, 72, 168, 0.96),
+            rgba(18, 22, 46, 0.98),
+        ) {
+            unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: prev_r, radiusX: 14.0, radiusY: 14.0 }, &fb); }
+        }
+        draw_liquid_glass_rim(d2d, prev_r, 14.0, 0.34, 0.12, 0.20, 0.95);
+
+        // Mini Liquid Glass Dock floating right on top of the live wallpaper preview!
+        let mini_dock_w = 248.0;
+        let mini_dock_h = 42.0;
+        let mini_cx = (prev_r.left + prev_r.right) * 0.5;
+        let mini_dock = D2D_RECT_F {
+            left: mini_cx - mini_dock_w * 0.5,
+            top: prev_r.bottom - mini_dock_h - 14.0,
+            right: mini_cx + mini_dock_w * 0.5,
+            bottom: prev_r.bottom - 14.0,
+        };
+        let mini_bd = self.preview_blur_bmp.as_ref().map(|bmp| {
+            let sz = unsafe { bmp.GetSize() };
+            let u0 = ((mini_dock.left - prev_r.left) / (prev_r.right - prev_r.left).max(1.0)).clamp(0.0, 1.0);
+            let v0 = ((mini_dock.top - prev_r.top) / (prev_r.bottom - prev_r.top).max(1.0)).clamp(0.0, 1.0);
+            let u1 = ((mini_dock.right - prev_r.left) / (prev_r.right - prev_r.left).max(1.0)).clamp(0.0, 1.0);
+            let v1 = ((mini_dock.bottom - prev_r.top) / (prev_r.bottom - prev_r.top).max(1.0)).clamp(0.0, 1.0);
+            (
+                bmp,
+                D2D_RECT_F { left: u0 * sz.width, top: v0 * sz.height, right: u1 * sz.width, bottom: v1 * sz.height },
+            )
+        });
+        draw_liquid_glass_capsule(
+            gfx,
+            d2d,
+            mini_bd,
+            mini_dock,
+            16.0,
+            cfg.glass_opacity,
+            cfg.is_light_mode(),
+            accent,
+            None,
+            false,
+        );
+        // 6 live mini icon tiles inside the preview Dock reflecting `cfg.icon_style`!
+        let sample_cols = [
+            rgba(56, 152, 255, 0.96),
+            rgba(138, 92, 255, 0.96),
+            rgba(48, 209, 88, 0.96),
+            rgba(255, 159, 10, 0.96),
+            rgba(255, 69, 58, 0.96),
+            rgba(150, 162, 184, 0.94),
+        ];
+        for (i, &sc) in sample_cols.iter().enumerate() {
+            let ix = mini_dock.left + 16.0 + i as f32 * 37.5;
+            let ir = D2D_RECT_F { left: ix, top: mini_dock.top + 7.0, right: ix + 28.0, bottom: mini_dock.top + 35.0 };
+            let (fill_c, rim_a) = match cfg.icon_style {
+                IconStyle::Transparent => (rgba(255, 255, 255, 0.24), 0.72),
+                IconStyle::Dark => (rgba(24, 28, 38, 0.95), 0.34),
+                IconStyle::Tinted => (rgba(ar, ag, ab, 0.40), 0.65),
+                IconStyle::Default => (sc, 0.36),
+            };
+            if let Some(ib) = solid_brush(d2d, fill_c) {
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ir, radiusX: 7.0, radiusY: 7.0 }, &ib); }
+            }
+            // Inner miniature emblem dot
+            let dot_c = match cfg.icon_style {
+                IconStyle::Transparent => rgba(255, 255, 255, 0.92),
+                IconStyle::Dark => sc,
+                IconStyle::Tinted => rgba(246, 250, 255, 0.92),
+                IconStyle::Default => rgba(255, 255, 255, 0.88),
+            };
+            if let Some(db) = solid_brush(d2d, dot_c) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: (ir.left + ir.right) * 0.5, y: (ir.top + ir.bottom) * 0.5 },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        &db,
+                    );
+                }
+            }
+            draw_liquid_glass_rim(d2d, ir, 7.0, rim_a, 0.16, 0.30, 0.85);
+        }
+
+        // Glass Blur & Glass Opacity Live Sliders
+        let sy1 = self.draw_slider_in_group(
+            gfx,
+            d2d,
+            c.left,
+            prev_r.bottom + 8.0,
+            w,
+            tr(lang, "Desenfoque de cristal (Glass blur)", "Glass blur"),
+            &format!("{}%", (cfg.glass_blur * 100.0).round() as i32),
+            cfg.glass_blur,
+            SliderKind::GlassBlur,
+            rgba(ar, ag, ab, 1.0),
+            false,
+        );
+        let _ = self.draw_slider_in_group(
+            gfx,
+            d2d,
+            c.left,
+            sy1,
+            w,
+            tr(lang, "Opacidad de cristal (Glass opacity)", "Glass opacity"),
+            &format!("{}%", (cfg.glass_opacity * 100.0).round() as i32),
+            cfg.glass_opacity,
+            SliderKind::GlassOpacity,
+            rgba(ar, ag, ab, 1.0),
+            true,
+        );
+        y += glass_h + 14.0;
+
+        // ── 3. Icons Section: Rainbow + 8 Color Swatches & 4 Visual Icon Style Cards (Default | Dark | Transparent | Tinted) ──
+        let icons_h = 228.0;
+        self.draw_group_box(d2d, c.left, y, w, icons_h);
+        draw_text_left(
+            gfx,
+            d2d,
+            tr(lang, "Color de acento e iconos", "Icons & Accent Colour"),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 10.0, right: c.left + 260.0, bottom: y + 32.0 },
+            13.2,
+            weight_bold(),
+            rgba(255, 255, 255, 0.96),
+        );
+
+        // Rainbow + 8 Color Swatches aligned on top-right row (matching Yadokari Screenshot 4!)
+        let sw_all = AccentTheme::all();
+        let sw_step = 28.0;
+        let sw_start = c.right - 16.0 - (sw_all.len() as f32 * sw_step) + 14.0;
+        let sw_cy = y + 24.0;
+        for (i, &th) in sw_all.iter().enumerate() {
+            let sx = sw_start + i as f32 * sw_step;
+            let active = cfg.accent_theme == th;
+            let hit_r = D2D_RECT_F { left: sx - 12.0, top: sw_cy - 12.0, right: sx + 12.0, bottom: sw_cy + 12.0 };
+            if th == AccentTheme::MatchWallpaper {
+                if let Some(rb) = linear_gradient_brush(
+                    d2d,
+                    D2D_POINT_2F { x: sx - 9.0, y: sw_cy - 9.0 },
+                    D2D_POINT_2F { x: sx + 9.0, y: sw_cy + 9.0 },
+                    rgba(255, 92, 138, 1.0),
+                    rgba(56, 189, 248, 1.0),
+                ) {
+                    unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sw_cy }, radiusX: 9.0, radiusY: 9.0 }, &rb); }
+                }
+            } else {
+                let [r, g, b] = th.rgb(cfg.wallpaper_accent_rgb);
+                if let Some(sb) = solid_brush(d2d, rgba(r, g, b, 1.0)) {
+                    unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sw_cy }, radiusX: 9.0, radiusY: 9.0 }, &sb); }
+                }
+            }
+            if active {
+                if let Some(ring) = solid_brush(d2d, rgba(255, 255, 255, 0.96)) {
+                    unsafe { d2d.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sw_cy }, radiusX: 11.4, radiusY: 11.4 }, &ring, 1.8, None); }
+                }
+            }
+            self.hits.push(HitItem { rect: hit_r, action: ControlAction::SetAccentTheme(th) });
+        }
+
+        // 4 Visual Icon Style Preview Cards (`Default | Dark | Transparent | Tinted`)
+        let style_top = y + 52.0;
+        let s_gap = 12.0;
+        let s_w = (w - 32.0 - s_gap * 3.0) / 4.0;
+        let s_h = 112.0;
+        for (i, &st) in IconStyle::all().iter().enumerate() {
+            let sx = c.left + 16.0 + i as f32 * (s_w + s_gap);
+            let sr = D2D_RECT_F { left: sx, top: style_top, right: sx + s_w, bottom: style_top + s_h };
+            let active = cfg.icon_style == st;
+            let hov = self.is_hovered(sr);
+            let srr = D2D1_ROUNDED_RECT { rect: sr, radiusX: 14.0, radiusY: 14.0 };
+            if let Some(bg) = linear_gradient_brush(
+                d2d,
+                D2D_POINT_2F { x: sr.left, y: sr.top },
+                D2D_POINT_2F { x: sr.left, y: sr.bottom },
+                rgba(255, 255, 255, if active { 0.14 } else if hov { 0.09 } else { 0.05 }),
+                rgba(255, 255, 255, if active { 0.07 } else { 0.025 }),
+            ) {
+                unsafe { d2d.FillRoundedRectangle(&srr, &bg); }
+            }
+            if active {
+                if let Some(bd) = solid_brush(d2d, rgba(ar, ag, ab, 0.98)) {
+                    unsafe { d2d.DrawRoundedRectangle(&srr, &bd, 2.0, None); }
+                }
+            } else {
+                draw_liquid_glass_rim(d2d, sr, 14.0, 0.24, 0.08, 0.14, 0.9);
+            }
+
+            // Miniature macOS squircle icon sample centered inside card
+            let icx = (sr.left + sr.right) * 0.5;
+            let icy = sr.top + 46.0;
+            let tile = D2D_RECT_F { left: icx - 24.0, top: icy - 24.0, right: icx + 24.0, bottom: icy + 24.0 };
+            let trr = D2D1_ROUNDED_RECT { rect: tile, radiusX: 12.0, radiusY: 12.0 };
+            let (t0, t1, glyph_c) = match st {
+                IconStyle::Default => (rgba(72, 168, 255, 0.98), rgba(26, 108, 240, 0.98), rgba(255, 255, 255, 0.96)),
+                IconStyle::Dark => (rgba(34, 38, 50, 0.98), rgba(14, 16, 24, 0.99), rgba(72, 178, 255, 0.98)),
+                IconStyle::Transparent => (rgba(255, 255, 255, 0.24), rgba(56, 68, 92, 0.34), rgba(248, 251, 255, 0.96)),
+                IconStyle::Tinted => (rgba(ar, ag, ab, 0.42), rgba((ar / 3).max(16), (ag / 3).max(18), (ab / 3).max(26), 0.56), rgba(248, 251, 255, 0.96)),
+            };
+            if let Some(tb) = linear_gradient_brush(
+                d2d,
+                D2D_POINT_2F { x: tile.left, y: tile.top },
+                D2D_POINT_2F { x: tile.right, y: tile.bottom },
+                t0,
+                t1,
+            ) {
+                unsafe { d2d.FillRoundedRectangle(&trr, &tb); }
+            }
+            draw_liquid_glass_rim(d2d, tile, 12.0, if matches!(st, IconStyle::Transparent | IconStyle::Tinted) { 0.72 } else { 0.36 }, 0.16, 0.32, 1.0);
+            draw_sf_sparkle(gfx, d2d, icx, icy, 22.0, glyph_c);
+
+            draw_text_center(
+                gfx,
+                d2d,
+                st.label(lang),
+                D2D_RECT_F { left: sr.left + 4.0, top: sr.bottom - 28.0, right: sr.right - 4.0, bottom: sr.bottom - 6.0 },
+                11.8,
+                if active { weight_semibold() } else { weight_normal() },
+                if active { rgba(255, 255, 255, 0.98) } else { rgba(255, 255, 255, 0.68) },
+            );
+            self.hits.push(HitItem { rect: sr, action: ControlAction::SetIconStyle(st) });
+        }
+
+        // Launchpad quick toggle row at bottom of Icons card
+        let _ = self.draw_toggle_in_group(
+            gfx,
+            d2d,
+            c.left,
+            style_top + s_h + 12.0,
+            w,
+            tr(lang, "Mostrar botón Launchpad en el Dock", "Show Launchpad button in Dock"),
+            "",
+            cfg.dock_show_launchpad,
+            ControlAction::ToggleDockLaunchpad,
+            true,
+        );
     }
 
     /// Elevated Apple Sequoia Liquid Glass Settings section card container
@@ -1785,7 +2180,7 @@ impl SettingsWindow {
         let clk_y = c.bottom - 86.0;
         draw_text_left(
             gfx, d2d,
-            tr(lang, "El bloqueo usa la pantalla segura de Windows", "Lock uses the Windows secure screen"),
+            tr(lang, "Pantalla de bloqueo iPhone Liquid Glass multimonitor con tu fondo activo", "Multi-monitor iPhone Liquid Glass Lock Screen using your active wallpaper"),
             D2D_RECT_F { left: c.left + 2.0, top: clk_y, right: c.right, bottom: clk_y + 34.0 },
             12.0, weight_medium(), rgba(255, 255, 255, 0.70),
         );
@@ -1799,9 +2194,9 @@ impl SettingsWindow {
             ControlAction::ImportWallpaper,
         );
         let lock_lbl = if cfg.iphone_lock_screen {
-            tr(lang, "Auto bloqueo: ON", "Auto lock: ON")
+            tr(lang, "Bloqueo iPhone: ON", "iPhone Lock: ON")
         } else {
-            tr(lang, "Auto bloqueo: OFF", "Auto lock: OFF")
+            tr(lang, "Bloqueo iPhone: OFF", "iPhone Lock: OFF")
         };
         self.draw_button(
             gfx, d2d,

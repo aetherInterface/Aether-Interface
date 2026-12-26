@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, UpdateLayeredWindow, HICON, ULW_ALPHA,
 };
 
-use crate::config::{IconTint, WidgetStyle};
+use crate::config::{IconStyle, IconTint, WidgetStyle};
 
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -633,6 +633,7 @@ pub fn draw_ios26_liquid_glass_panel(
 }
 
 /// Renders an authentic iOS 26 Control Center chunky Liquid Glass tactile pill slider.
+#[allow(dead_code)]
 pub fn draw_ios26_glass_slider(
     gfx: &mut GfxContext,
     d2d: &ID2D1RenderTarget,
@@ -1545,7 +1546,16 @@ pub fn extract_app_icon_bitmap(
     wallpaper_accent: [u8; 3],
     macos_icons: bool,
 ) -> Option<ID2D1Bitmap> {
-    extract_app_icon_with_index(gfx, d2d, file_path, 0, tint, wallpaper_accent, macos_icons)
+    extract_app_icon_styled(
+        gfx,
+        d2d,
+        file_path,
+        0,
+        IconStyle::Default,
+        tint,
+        wallpaper_accent,
+        macos_icons,
+    )
 }
 
 pub fn extract_app_icon_with_index(
@@ -1557,18 +1567,49 @@ pub fn extract_app_icon_with_index(
     wallpaper_accent: [u8; 3],
     macos_icons: bool,
 ) -> Option<ID2D1Bitmap> {
+    extract_app_icon_styled(
+        gfx,
+        d2d,
+        file_path,
+        icon_index,
+        IconStyle::Default,
+        tint,
+        wallpaper_accent,
+        macos_icons,
+    )
+}
+
+/// Extracts and renders an app icon using macOS 26 Tahoe / Yadokari 4-style pipeline:
+/// `Default` (full color), `Dark` (deep obsidian glass tile), `Transparent` (crystal clear frosted monochrome glass!),
+/// or `Tinted` (accent-tinted translucent monochrome glass).
+#[allow(clippy::too_many_arguments)]
+pub fn extract_app_icon_styled(
+    gfx: &GfxContext,
+    d2d: &ID2D1RenderTarget,
+    file_path: &str,
+    icon_index: i32,
+    icon_style: IconStyle,
+    tint: IconTint,
+    accent_rgb: [u8; 3],
+    macos_icons: bool,
+) -> Option<ID2D1Bitmap> {
     if file_path.is_empty() {
         return None;
     }
-    let tint_rgb = tint.tint_rgb(wallpaper_accent);
+    let tint_rgb = match icon_style {
+        IconStyle::Tinted => Some(accent_rgb),
+        _ => tint.tint_rgb(accent_rgb),
+    };
     let low_path = file_path.to_lowercase();
     if low_path.starts_with("shell:") {
         if macos_icons {
-            if let Some(custom) = build_macos_app_icon(gfx, d2d, file_path, tint_rgb) {
+            if let Some(custom) = build_macos_app_icon(gfx, d2d, file_path, tint_rgb, icon_style) {
                 return Some(custom);
             }
         }
-        if let Some(bmp) = bitmap_from_shell_item_image(gfx, d2d, file_path, tint_rgb, macos_icons) {
+        if let Some(bmp) =
+            bitmap_from_shell_item_image(gfx, d2d, file_path, tint_rgb, macos_icons, icon_style)
+        {
             return Some(bmp);
         }
     }
@@ -1576,12 +1617,12 @@ pub fn extract_app_icon_with_index(
         if Path::new(file_path).is_dir() {
             return build_macos_folder_icon(gfx, d2d, tint_rgb);
         }
-        if let Some(custom) = build_macos_app_icon(gfx, d2d, file_path, tint_rgb) {
+        if let Some(custom) = build_macos_app_icon(gfx, d2d, file_path, tint_rgb, icon_style) {
             return Some(custom);
         }
     }
     let hicon = extract_best_hicon(file_path, icon_index)?;
-    let bmp = bitmap_from_hicon(gfx, d2d, hicon, tint_rgb, macos_icons);
+    let bmp = bitmap_from_hicon(gfx, d2d, hicon, tint_rgb, macos_icons, icon_style);
     unsafe {
         let _ = DestroyIcon(hicon);
     }
@@ -1787,6 +1828,7 @@ fn build_macos_app_icon(
     d2d: &ID2D1RenderTarget,
     file_path: &str,
     tint_rgb: Option<[u8; 3]>,
+    icon_style: IconStyle,
 ) -> Option<ID2D1Bitmap> {
     let low_full = file_path.to_lowercase();
     let stem = Path::new(file_path)
@@ -2040,7 +2082,68 @@ fn build_macos_app_icon(
         }
     }
 
-    if let Some([tr, tg, tb]) = tint_rgb {
+    if icon_style == IconStyle::Transparent {
+        if kind == 1 {
+            // Iconic Yadokari / macOS 26 Tahoe Clear Frosted Glass Finder Face!
+            let squircle_inward = |u: f32, v: f32| -> f32 {
+                let nx = ((u - 0.5) * 2.0).abs();
+                let ny = ((v - 0.5) * 2.0).abs();
+                1.0 - (nx.powf(4.6) + ny.powf(4.6)).powf(1.0 / 4.6)
+            };
+            for y in 0..sz {
+                let v = (y as f32 + 0.5) * inv;
+                for x in 0..sz {
+                    let u = (x as f32 + 0.5) * inv;
+                    let split = 0.50 + 0.045 * ((v - 0.52) * 3.1).sin();
+                    let right_half = u >= split && u < 0.86 && v > 0.14 && v < 0.86;
+                    let mut r = if right_half { 244.0 } else { 42.0 + (1.0 - v) * 36.0 };
+                    let mut g = if right_half { 248.0 } else { 50.0 + (1.0 - v) * 40.0 };
+                    let mut b = if right_half { 255.0 } else { 64.0 + (1.0 - v) * 48.0 };
+                    let mut a = if right_half { 0.86 } else { 0.36 + (1.0 - v) * 0.08 };
+
+                    // Etched eyes & crisp Finder smile arc!
+                    let eye_l = ((u - 0.32).powi(2) * 1.4 + (v - 0.38).powi(2)).sqrt();
+                    let eye_r = ((u - 0.68).powi(2) * 1.4 + (v - 0.38).powi(2)).sqrt();
+                    let sx = u - 0.50;
+                    let sy = v - 0.58;
+                    let smile_y = 0.13 - sx * sx * 1.35;
+                    let on_smile = sx.abs() < 0.25 && (sy - smile_y).abs() < 0.026;
+                    if eye_l < 0.040 || eye_r < 0.040 || on_smile {
+                        if right_half {
+                            r = 46.0; g = 56.0; b = 74.0; a = 0.88;
+                        } else {
+                            r = 250.0; g = 252.0; b = 255.0; a = 0.96;
+                        }
+                    }
+
+                    // Specular Liquid Glass curved bevel rim
+                    let d_in = squircle_inward(u, v);
+                    if d_in > 0.0 && d_in < 0.062 {
+                        let rim = (1.0 - d_in / 0.062).powf(1.4);
+                        r = r * (1.0 - rim * 0.72) + 255.0 * (rim * 0.72);
+                        g = g * (1.0 - rim * 0.72) + 255.0 * (rim * 0.72);
+                        b = b * (1.0 - rim * 0.72) + 255.0 * (rim * 0.72);
+                        a = (a + rim * 0.44).min(0.95);
+                    }
+                    let af = a.clamp(0.0, 1.0);
+                    let i = ((y * sz + x) * 4) as usize;
+                    pixels[i] = (b.clamp(0.0, 255.0) * af).round() as u8;
+                    pixels[i + 1] = (g.clamp(0.0, 255.0) * af).round() as u8;
+                    pixels[i + 2] = (r.clamp(0.0, 255.0) * af).round() as u8;
+                    pixels[i + 3] = (af * 255.0).round() as u8;
+                }
+            }
+        } else {
+            let (_, _, glass) = stylize_transparent_glass_icon(&pixels, sz, sz, None);
+            pixels = glass;
+        }
+    } else if icon_style == IconStyle::Dark {
+        let (_, _, dark_px) = stylize_dark_glass_icon(&pixels, sz, sz);
+        pixels = dark_px;
+    } else if icon_style == IconStyle::Tinted {
+        let (_, _, tinted) = stylize_transparent_glass_icon(&pixels, sz, sz, tint_rgb);
+        pixels = tinted;
+    } else if let Some([tr, tg, tb]) = tint_rgb {
         for chunk in pixels.as_chunks_mut::<4>().0 {
             let b = chunk[0] as f32 / 255.0;
             let g = chunk[1] as f32 / 255.0;
@@ -2328,6 +2431,243 @@ fn frame_as_macos_squircle_tile(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8
     (sz, sz, dst)
 }
 
+/// Transforms ANY app icon into an authentic **macOS 26 Tahoe / Yadokari Transparent Clear Glass Icon**:
+/// crystal-clear frosted squircle tile with prismatic curved specular bevel rim + luminous pearl-white
+/// (or accent-tinted) monochrome silhouette glyph!
+fn stylize_transparent_glass_icon(
+    src: &[u8],
+    w: u32,
+    h: u32,
+    tint_rgb: Option<[u8; 3]>,
+) -> (u32, u32, Vec<u8>) {
+    let sz: u32 = 128;
+    let mut dst = vec![0u8; (sz * sz * 4) as usize];
+    let inv = 1.0 / (sz as f32);
+
+    // Detect if source icon has transparent corners or is a full-bleed square plate
+    let mut corner_total = 0u32;
+    let mut corner_opaque = 0u32;
+    let mut bg_r = 0.0f32;
+    let mut bg_g = 0.0f32;
+    let mut bg_b = 0.0f32;
+    let c0 = (w as f32 * 0.08) as u32;
+    let c1 = (w as f32 * 0.16) as u32;
+    for &(ox, oy) in &[
+        (c0, c0),
+        (w.saturating_sub(c1), c0),
+        (c0, h.saturating_sub(c1)),
+        (w.saturating_sub(c1), h.saturating_sub(c1)),
+    ] {
+        for dy in 0..(c1.saturating_sub(c0).max(1)) {
+            for dx in 0..(c1.saturating_sub(c0).max(1)) {
+                let x = (ox + dx).min(w - 1);
+                let y = (oy + dy).min(h - 1);
+                let i = ((y * w + x) * 4) as usize;
+                let a = src[i + 3];
+                corner_total += 1;
+                if a > 190 {
+                    corner_opaque += 1;
+                    let af = (a as f32 / 255.0).max(0.01);
+                    bg_b += (src[i] as f32 / af).min(255.0);
+                    bg_g += (src[i + 1] as f32 / af).min(255.0);
+                    bg_r += (src[i + 2] as f32 / af).min(255.0);
+                }
+            }
+        }
+    }
+    let full_bleed = (corner_opaque as f32 / corner_total.max(1) as f32) >= 0.72;
+    if corner_opaque > 0 {
+        let inv_c = 1.0 / corner_opaque as f32;
+        bg_r *= inv_c;
+        bg_g *= inv_c;
+        bg_b *= inv_c;
+    }
+
+    let (gr_tint, gg_tint, gb_tint) = if let Some([tr, tg, tb]) = tint_rgb {
+        (
+            (tr as f32 * 0.65 + 255.0 * 0.35).min(255.0),
+            (tg as f32 * 0.65 + 255.0 * 0.35).min(255.0),
+            (tb as f32 * 0.65 + 255.0 * 0.35).min(255.0),
+        )
+    } else {
+        (246.0, 250.0, 255.0)
+    };
+    let (plate_r, plate_g, plate_b) = if let Some([tr, tg, tb]) = tint_rgb {
+        (tr as f32 * 0.35 + 24.0, tg as f32 * 0.35 + 28.0, tb as f32 * 0.35 + 38.0)
+    } else {
+        (36.0, 44.0, 58.0)
+    };
+
+    let squircle_inward = |u: f32, v: f32| -> f32 {
+        let nx = ((u - 0.5) * 2.0).abs();
+        let ny = ((v - 0.5) * 2.0).abs();
+        1.0 - (nx.powf(4.6) + ny.powf(4.6)).powf(1.0 / 4.6)
+    };
+
+    let pad = if full_bleed { 0.08 } else { 0.16 };
+    let span = 1.0 - pad * 2.0;
+
+    let sample_glyph_strength = |su: f32, sv: f32| -> (f32, f32) {
+        if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) {
+            return (0.0, 0.0);
+        }
+        let p = sample_pbgra_bilinear(src, w, h, su, sv);
+        let a = (p[3] / 255.0).clamp(0.0, 1.0);
+        if a < 0.04 {
+            return (0.0, 0.0);
+        }
+        let b = (p[0] / a).clamp(0.0, 255.0);
+        let g = (p[1] / a).clamp(0.0, 255.0);
+        let r = (p[2] / a).clamp(0.0, 255.0);
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+        if full_bleed {
+            // Measure color distance from the plate's corner background so the foreground emblem shines crisp white!
+            let dr = (r - bg_r).abs();
+            let dg = (g - bg_g).abs();
+            let db = (b - bg_b).abs();
+            let dist = ((dr * dr + dg * dg + db * db).sqrt() / 220.0).clamp(0.0, 1.0);
+            // Smoothly fade near outer border so glass rim stays pristine
+            let edge = su.min(1.0 - su).min(sv).min(1.0 - sv);
+            let edge_mask = ((edge - 0.03) / 0.09).clamp(0.0, 1.0);
+            let mask = ((dist - 0.14) / 0.34).clamp(0.0, 1.0) * edge_mask * a;
+            let tone = (0.72 + lum * 0.28).clamp(0.60, 1.0);
+            (mask, tone)
+        } else {
+            // Transparent-edge logo: keep crisp silhouette with internal luminance carving (eyes, waves, details!)
+            let tone = (0.58 + lum * 0.42).clamp(0.48, 1.0);
+            (a, tone)
+        }
+    };
+
+    for y in 0..sz {
+        let v = (y as f32 + 0.5) * inv;
+        for x in 0..sz {
+            let u = (x as f32 + 0.5) * inv;
+
+            // 1. Frosted crystal-clear glass squircle base (alpha ~0.34..0.48 so live blurred dock shines right through!)
+            let mut a = 0.34 + (1.0 - v) * 0.08;
+            let mut r = plate_r + (1.0 - v) * 34.0;
+            let mut g = plate_g + (1.0 - v) * 38.0;
+            let mut b = plate_b + (1.0 - v) * 46.0;
+
+            // Upper optical glass dome sheen
+            if v < 0.48 {
+                let sh = (1.0 - v / 0.48).powi(2);
+                r += sh * 72.0;
+                g += sh * 78.0;
+                b += sh * 88.0;
+                a += sh * 0.14;
+            }
+
+            // Curved superellipse prismatic Liquid Glass specular bevel rim (brighter top-left & bottom-right!)
+            let d_in = squircle_inward(u, v);
+            if d_in > 0.0 && d_in < 0.062 {
+                let rim = (1.0 - d_in / 0.062).powf(1.4);
+                let diag = (1.0 - ((u + v - 1.0).abs() * 0.85)).clamp(0.35, 1.0);
+                let corner_boost = if (u < 0.45 && v < 0.45) || (u > 0.55 && v > 0.55) {
+                    1.0
+                } else {
+                    0.52
+                };
+                let k = rim * diag * corner_boost;
+                r = r * (1.0 - k * 0.78) + 255.0 * (k * 0.78);
+                g = g * (1.0 - k * 0.78) + 255.0 * (k * 0.78);
+                b = b * (1.0 - k * 0.78) + 255.0 * (k * 0.78);
+                a = (a + k * 0.46).min(0.94);
+            }
+
+            // 2. Soft drop shadow underneath the monochrome glyph for floating optical depth
+            let su_sh = (u - pad) / span;
+            let sv_sh = (v - 0.028 - pad) / span;
+            let (sh_m, _) = sample_glyph_strength(su_sh, sv_sh);
+            if sh_m > 0.02 {
+                let sa = sh_m * 0.36;
+                r *= 1.0 - sa;
+                g *= 1.0 - sa;
+                b *= 1.0 - sa;
+                a = (a + sa * 0.28).min(0.96);
+            }
+
+            // 3. Crisp luminous pearl-white / tinted glass glyph centered inside!
+            let su = (u - pad) / span;
+            let sv = (v - pad) / span;
+            let (gm, tone) = sample_glyph_strength(su, sv);
+            if gm > 0.01 {
+                let ga = (gm * 0.94).clamp(0.0, 0.96);
+                let nr = gr_tint * tone;
+                let ng = gg_tint * tone;
+                let nb = gb_tint * tone;
+                // Porter-Duff source-over in straight space then premultiply
+                let out_a = ga + a * (1.0 - ga);
+                if out_a > 0.001 {
+                    r = (nr * ga + r * a * (1.0 - ga)) / out_a;
+                    g = (ng * ga + g * a * (1.0 - ga)) / out_a;
+                    b = (nb * ga + b * a * (1.0 - ga)) / out_a;
+                    a = out_a;
+                }
+            }
+
+            let af = a.clamp(0.0, 1.0);
+            let i = ((y * sz + x) * 4) as usize;
+            dst[i] = (b.clamp(0.0, 255.0) * af).round() as u8;
+            dst[i + 1] = (g.clamp(0.0, 255.0) * af).round() as u8;
+            dst[i + 2] = (r.clamp(0.0, 255.0) * af).round() as u8;
+            dst[i + 3] = (af * 255.0).round() as u8;
+        }
+    }
+    (sz, sz, dst)
+}
+
+/// Transforms an icon into an authentic **macOS 26 Dark Mode Glass Icon** (deep obsidian tile + vivid emblem).
+fn stylize_dark_glass_icon(src: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
+    let sz: u32 = 128;
+    let mut dst = vec![0u8; (sz * sz * 4) as usize];
+    let inv = 1.0 / (sz as f32);
+    let squircle_inward = |u: f32, v: f32| -> f32 {
+        let nx = ((u - 0.5) * 2.0).abs();
+        let ny = ((v - 0.5) * 2.0).abs();
+        1.0 - (nx.powf(4.6) + ny.powf(4.6)).powf(1.0 / 4.6)
+    };
+    let pad = 0.14f32;
+    let span = 1.0 - pad * 2.0;
+
+    for y in 0..sz {
+        let v = (y as f32 + 0.5) * inv;
+        for x in 0..sz {
+            let u = (x as f32 + 0.5) * inv;
+            let mut r = 28.0 * (1.0 - v) + 12.0 * v;
+            let mut g = 30.0 * (1.0 - v) + 14.0 * v;
+            let mut b = 38.0 * (1.0 - v) + 20.0 * v;
+            let d_in = squircle_inward(u, v);
+            if d_in > 0.0 && d_in < 0.048 {
+                let rim = (1.0 - d_in / 0.048) * if v < 0.5 { 54.0 } else { 22.0 };
+                r = (r + rim).min(255.0);
+                g = (g + rim).min(255.0);
+                b = (b + rim).min(255.0);
+            }
+            let su = (u - pad) / span;
+            let sv = (v - pad) / span;
+            if (0.0..=1.0).contains(&su) && (0.0..=1.0).contains(&sv) {
+                let fg = sample_pbgra_bilinear(src, w, h, su, sv);
+                let fa = (fg[3] / 255.0).clamp(0.0, 1.0);
+                // Slightly boost bright colors so dark icons pop vibrantly
+                let fr = (fg[2] * 1.08).min(255.0 * fa);
+                let fg_c = (fg[1] * 1.08).min(255.0 * fa);
+                let fb = (fg[0] * 1.08).min(255.0 * fa);
+                r = fr + r * (1.0 - fa);
+                g = fg_c + g * (1.0 - fa);
+                b = fb + b * (1.0 - fa);
+            }
+            let i = ((y * sz + x) * 4) as usize;
+            dst[i] = b.clamp(0.0, 255.0) as u8;
+            dst[i + 1] = g.clamp(0.0, 255.0) as u8;
+            dst[i + 2] = r.clamp(0.0, 255.0) as u8;
+            dst[i + 3] = 255;
+        }
+    }
+    (sz, sz, dst)
+}
+
 /// Extracts a crisp 128×128 icon directly from Windows `IShellItemImageFactory` for any
 /// `shell:AppsFolder\<AUMID>` UWP/MSIX/Microsoft Store/NVIDIA Control Panel app and frames it in macOS 26 style!
 fn bitmap_from_shell_item_image(
@@ -2336,6 +2676,7 @@ fn bitmap_from_shell_item_image(
     parsing_path: &str,
     tint_rgb: Option<[u8; 3]>,
     macos_icons: bool,
+    icon_style: IconStyle,
 ) -> Option<ID2D1Bitmap> {
     let wpath = wide(parsing_path);
     unsafe {
@@ -2386,7 +2727,7 @@ fn bitmap_from_shell_item_image(
         });
         let _ = DeleteObject(hbmp);
         let (w, h, pixels) = decoded?;
-        finalize_icon_pixels(gfx, d2d, w, h, pixels, tint_rgb, macos_icons)
+        finalize_icon_pixels(gfx, d2d, w, h, pixels, tint_rgb, macos_icons, icon_style)
     }
 }
 
@@ -2396,6 +2737,7 @@ fn bitmap_from_hicon(
     hicon: HICON,
     tint_rgb: Option<[u8; 3]>,
     macos_icons: bool,
+    icon_style: IconStyle,
 ) -> Option<ID2D1Bitmap> {
     unsafe {
         let wic_bmp = gfx.wic.CreateBitmapFromHICON(hicon).ok()?;
@@ -2422,10 +2764,11 @@ fn bitmap_from_hicon(
         converter
             .CopyPixels(std::ptr::null(), stride, &mut pixels)
             .ok()?;
-        finalize_icon_pixels(gfx, d2d, w, h, pixels, tint_rgb, macos_icons)
+        finalize_icon_pixels(gfx, d2d, w, h, pixels, tint_rgb, macos_icons, icon_style)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_icon_pixels(
     gfx: &GfxContext,
     d2d: &ID2D1RenderTarget,
@@ -2434,6 +2777,7 @@ fn finalize_icon_pixels(
     pixels: Vec<u8>,
     tint_rgb: Option<[u8; 3]>,
     macos_icons: bool,
+    icon_style: IconStyle,
 ) -> Option<ID2D1Bitmap> {
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0u32, 0u32);
     for y in 0..h {
@@ -2473,28 +2817,49 @@ fn finalize_icon_pixels(
         return None;
     };
 
-    if macos_icons {
-        let (fw, fh, framed) = frame_as_macos_squircle_tile(&out_pixels, out_w, out_h);
-        out_w = fw;
-        out_h = fh;
-        out_pixels = framed;
-    }
-
-    if let Some([tr, tg, tb]) = tint_rgb {
-        for chunk in out_pixels.as_chunks_mut::<4>().0 {
-            let a = chunk[3] as f32 / 255.0;
-            if a > 0.004 {
-                let b = (chunk[0] as f32 / 255.0) / a;
-                let g = (chunk[1] as f32 / 255.0) / a;
-                let r = (chunk[2] as f32 / 255.0) / a;
-                let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
-                let factor = 0.25 + 0.85 * lum;
-                let nr = ((tr as f32 / 255.0) * factor).min(1.0);
-                let ng = ((tg as f32 / 255.0) * factor).min(1.0);
-                let nb = ((tb as f32 / 255.0) * factor).min(1.0);
-                chunk[2] = ((nr * a) * 255.0).round() as u8;
-                chunk[1] = ((ng * a) * 255.0).round() as u8;
-                chunk[0] = ((nb * a) * 255.0).round() as u8;
+    match icon_style {
+        IconStyle::Transparent => {
+            let (fw, fh, glass) = stylize_transparent_glass_icon(&out_pixels, out_w, out_h, None);
+            out_w = fw;
+            out_h = fh;
+            out_pixels = glass;
+        }
+        IconStyle::Tinted => {
+            let (fw, fh, tinted) = stylize_transparent_glass_icon(&out_pixels, out_w, out_h, tint_rgb);
+            out_w = fw;
+            out_h = fh;
+            out_pixels = tinted;
+        }
+        IconStyle::Dark => {
+            let (fw, fh, dark_px) = stylize_dark_glass_icon(&out_pixels, out_w, out_h);
+            out_w = fw;
+            out_h = fh;
+            out_pixels = dark_px;
+        }
+        IconStyle::Default => {
+            if macos_icons {
+                let (fw, fh, framed) = frame_as_macos_squircle_tile(&out_pixels, out_w, out_h);
+                out_w = fw;
+                out_h = fh;
+                out_pixels = framed;
+            }
+            if let Some([tr, tg, tb]) = tint_rgb {
+                for chunk in out_pixels.as_chunks_mut::<4>().0 {
+                    let a = chunk[3] as f32 / 255.0;
+                    if a > 0.004 {
+                        let b = (chunk[0] as f32 / 255.0) / a;
+                        let g = (chunk[1] as f32 / 255.0) / a;
+                        let r = (chunk[2] as f32 / 255.0) / a;
+                        let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+                        let factor = 0.25 + 0.85 * lum;
+                        let nr = ((tr as f32 / 255.0) * factor).min(1.0);
+                        let ng = ((tg as f32 / 255.0) * factor).min(1.0);
+                        let nb = ((tb as f32 / 255.0) * factor).min(1.0);
+                        chunk[2] = ((nr * a) * 255.0).round() as u8;
+                        chunk[1] = ((ng * a) * 255.0).round() as u8;
+                        chunk[0] = ((nb * a) * 255.0).round() as u8;
+                    }
+                }
             }
         }
     }
