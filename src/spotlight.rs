@@ -886,9 +886,9 @@ impl SpotlightWindow {
                 AppAction::ToggleGameModeWinLock,
             ),
             (
-                tr(lang, "Explorador de Aether", "Aether Finder"),
-                tr(lang, "Abre el explorador de archivos", "Open the file browser"),
-                "FINDER",
+                tr(lang, "Explorador de archivos", "File Explorer"),
+                tr(lang, "Abrir el Explorador nativo de Windows (Win+E)", "Open native Windows File Explorer (Win+E)"),
+                "WIN",
                 [10, 132, 255],
                 AppAction::OpenFinder,
             ),

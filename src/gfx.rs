@@ -1902,48 +1902,43 @@ fn build_macos_app_icon(
             let u = x as f32 * inv;
             let (mut r, mut g, mut b): (f32, f32, f32) = match kind {
                 1 => {
-                    // Iconic macOS Finder blue/ice-white dual-tone face
-                    let split = 0.50 + 0.045 * ((v - 0.52) * 3.1).sin();
-                    let left_side = u < split;
-                    let (mut br, mut bg, mut bb) = if left_side {
-                        // Vibrant macOS Finder sky-to-royal blue
-                        (
-                            46.0 + 30.0 * (1.0 - v),
-                            154.0 + 48.0 * (1.0 - v),
-                            252.0,
-                        )
-                    } else {
-                        // Clean frosted pearl-ice right half
-                        (
-                            226.0 + 22.0 * (1.0 - v),
-                            238.0 + 14.0 * (1.0 - v),
-                            254.0,
-                        )
-                    };
-                    // Subtle center nose crease shadow
-                    let dist_split = (u - split).abs();
-                    if dist_split < 0.018 && v > 0.22 && v < 0.72 {
-                        let s = 1.0 - dist_split / 0.018;
-                        br *= 1.0 - 0.16 * s;
-                        bg *= 1.0 - 0.16 * s;
-                        bb *= 1.0 - 0.12 * s;
+                    // Sleek Windows 11 / Tahoe Glass File Explorer Folder (golden-amber 3D folder + sky-blue front clasp)
+                    let mut br = 28.0 + (1.0 - v) * 18.0;
+                    let mut bg = 34.0 + (1.0 - v) * 20.0;
+                    let mut bb = 48.0 + (1.0 - v) * 26.0;
+
+                    // Back folder tab & upper rear lip (rich warm amber-gold)
+                    let in_tab = u >= 0.14 && u <= 0.46 && v >= 0.21 && v <= 0.36;
+                    let in_back = u >= 0.14 && u <= 0.86 && v >= 0.28 && v <= 0.78;
+                    if in_tab || in_back {
+                        br = 236.0 - v * 28.0;
+                        bg = 166.0 - v * 34.0;
+                        bb = 34.0;
                     }
-                    // Minimal dark-blue eyes
-                    let eye_l = ((u - 0.30).powi(2) * 1.4 + (v - 0.37).powi(2)).sqrt();
-                    let eye_r = ((u - 0.70).powi(2) * 1.4 + (v - 0.37).powi(2)).sqrt();
-                    if eye_l < 0.042 || eye_r < 0.042 {
-                        br = 18.0;
-                        bg = 36.0;
-                        bb = 78.0;
+                    // Crisp white inner document sheet peeking above front pocket
+                    if u >= 0.20 && u <= 0.80 && v >= 0.31 && v <= 0.42 {
+                        br = 246.0;
+                        bg = 250.0;
+                        bb = 255.0;
                     }
-                    // Friendly smooth Finder smile arc
-                    let sx = u - 0.50;
-                    let sy = v - 0.58;
-                    let smile_y = 0.14 - sx * sx * 1.35;
-                    if sx.abs() < 0.27 && (sy - smile_y).abs() < 0.024 {
-                        br = 18.0;
-                        bg = 44.0;
-                        bb = 94.0;
+                    // Front folder body (luminous golden-yellow gradient)
+                    if u >= 0.13 && u <= 0.87 && v >= 0.37 && v <= 0.80 {
+                        let t = ((v - 0.37) / 0.43).clamp(0.0, 1.0);
+                        br = 255.0 - t * 14.0;
+                        bg = 212.0 - t * 38.0;
+                        bb = 72.0 - t * 28.0;
+                        if (v - 0.37) < 0.022 {
+                            br = 255.0;
+                            bg = 238.0;
+                            bb = 152.0;
+                        }
+                    }
+                    // Signature Windows 11 File Explorer vibrant sky-blue bottom clasp clip!
+                    if u >= 0.33 && u <= 0.67 && v >= 0.56 && v <= 0.80 {
+                        let bt = ((v - 0.56) / 0.24).clamp(0.0, 1.0);
+                        br = 38.0 - bt * 16.0;
+                        bg = 162.0 - bt * 38.0;
+                        bb = 252.0 - bt * 20.0;
                     }
                     (br, bg, bb)
                 }
@@ -2116,7 +2111,7 @@ fn build_macos_app_icon(
 
     if icon_style == IconStyle::Transparent {
         if kind == 1 {
-            // Iconic Yadokari / macOS 26 Tahoe Clear Frosted Glass Finder Face!
+            // Crystal-clear frosted glass File Explorer Folder glyph!
             let squircle_inward = |u: f32, v: f32| -> f32 {
                 let nx = ((u - 0.5) * 2.0).abs();
                 let ny = ((v - 0.5) * 2.0).abs();
@@ -2126,29 +2121,23 @@ fn build_macos_app_icon(
                 let v = (y as f32 + 0.5) * inv;
                 for x in 0..sz {
                     let u = (x as f32 + 0.5) * inv;
-                    let split = 0.50 + 0.045 * ((v - 0.52) * 3.1).sin();
-                    let right_half = u >= split && u < 0.86 && v > 0.14 && v < 0.86;
-                    let mut r = if right_half { 244.0 } else { 42.0 + (1.0 - v) * 36.0 };
-                    let mut g = if right_half { 248.0 } else { 50.0 + (1.0 - v) * 40.0 };
-                    let mut b = if right_half { 255.0 } else { 64.0 + (1.0 - v) * 48.0 };
-                    let mut a = if right_half { 0.86 } else { 0.36 + (1.0 - v) * 0.08 };
+                    let mut r = 42.0 + (1.0 - v) * 34.0;
+                    let mut g = 50.0 + (1.0 - v) * 38.0;
+                    let mut b = 66.0 + (1.0 - v) * 46.0;
+                    let mut a = 0.36 + (1.0 - v) * 0.08;
 
-                    // Etched eyes & crisp Finder smile arc!
-                    let eye_l = ((u - 0.32).powi(2) * 1.4 + (v - 0.38).powi(2)).sqrt();
-                    let eye_r = ((u - 0.68).powi(2) * 1.4 + (v - 0.38).powi(2)).sqrt();
-                    let sx = u - 0.50;
-                    let sy = v - 0.58;
-                    let smile_y = 0.13 - sx * sx * 1.35;
-                    let on_smile = sx.abs() < 0.25 && (sy - smile_y).abs() < 0.026;
-                    if eye_l < 0.040 || eye_r < 0.040 || on_smile {
-                        if right_half {
-                            r = 46.0; g = 56.0; b = 74.0; a = 0.88;
-                        } else {
-                            r = 250.0; g = 252.0; b = 255.0; a = 0.96;
-                        }
+                    let in_tab = u >= 0.18 && u <= 0.46 && v >= 0.24 && v <= 0.38;
+                    let in_back = u >= 0.18 && u <= 0.82 && v >= 0.31 && v <= 0.76;
+                    let in_front = u >= 0.17 && u <= 0.83 && v >= 0.40 && v <= 0.77;
+                    if in_front {
+                        r = 248.0; g = 251.0; b = 255.0; a = 0.90;
+                    } else if in_tab || in_back {
+                        r = 216.0; g = 228.0; b = 248.0; a = 0.66;
+                    }
+                    if u >= 0.36 && u <= 0.64 && v >= 0.57 && v <= 0.77 {
+                        r = 148.0; g = 206.0; b = 255.0; a = 0.95;
                     }
 
-                    // Specular Liquid Glass curved bevel rim
                     let d_in = squircle_inward(u, v);
                     if d_in > 0.0 && d_in < 0.062 {
                         let rim = (1.0 - d_in / 0.062).powf(1.4);

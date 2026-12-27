@@ -999,7 +999,7 @@ fn short_exe_label(exe_path: &str, fallback_title: &str) -> String {
         return fallback_title.to_string();
     }
     match stem.to_lowercase().as_str() {
-        "explorer" => "Finder".into(),
+        "explorer" => "Explorador".into(),
         "brave" => "Brave".into(),
         "chrome" => "Chrome".into(),
         "msedge" => "Edge".into(),
@@ -1071,7 +1071,7 @@ mod tests {
 
     #[test]
     fn alttab_short_exe_label_maps_popular_apps_and_capitalizes() {
-        assert_eq!(short_exe_label(r"C:\Windows\explorer.exe", "x"), "Finder");
+        assert_eq!(short_exe_label(r"C:\Windows\explorer.exe", "x"), "Explorador");
         assert_eq!(short_exe_label(r"C:\Games\RocketLeague.exe", "x"), "Rocket League");
         assert_eq!(short_exe_label(r"C:\App\blender.exe", "x"), "Blender");
         assert_eq!(short_exe_label("", "Untitled"), "Untitled");

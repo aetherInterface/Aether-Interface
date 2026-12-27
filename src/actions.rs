@@ -8,7 +8,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.spotlight.close();
                 app.control_center.close();
                 app.launchpad.close();
-                app.finder.open(crate::finder::home(), None);
+                launch_path("explorer.exe", "");
             }
             AppAction::OpenSettings => {
                 if app.lock_screen.is_open() { continue; }

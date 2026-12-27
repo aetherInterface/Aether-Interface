@@ -10,8 +10,11 @@ mod dates;
 mod desktop_icons;
 mod dock;
 mod dock_preview;
+#[allow(dead_code)]
 mod finder;
+#[allow(dead_code)]
 mod finder_agent;
+#[allow(dead_code)]
 mod finder_runtime;
 #[cfg(debug_assertions)]
 mod finder_preview;
@@ -878,6 +881,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.media_svc,
         &app.siri.ui,
         app.is_true_fullscreen,
+        app.overlap_top_bar || app.mission_control.visible || app.launchpad.visible,
     );
     if app.control_center.visible {
         app.media_svc.set_high_rate(true);
@@ -1154,14 +1158,13 @@ unsafe extern "system" fn host_wnd_proc(
     match msg {
         finder::OPEN_REQUEST => {
             let requests = finder::take_requests();
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(app) = opt.as_deref_mut() {
-                        if wparam.0 == 1 { app.finder.open(finder::home(), None); }
-                        for (path, selected) in requests { app.finder.open(path, selected); }
-                    }
+            if requests.is_empty() {
+                launch_path("explorer.exe", "");
+            } else {
+                for (path, _) in requests {
+                    launch_path(&path.to_string_lossy(), "");
                 }
-            });
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1527,7 +1530,8 @@ fn main() {
     let raw: Vec<_> = std::env::args_os().collect();
     let args: Vec<String> = raw.iter().map(|s| s.to_string_lossy().into_owned()).collect();
     if args.iter().any(|a| a == "--finder-agent") {
-        finder_agent::run();
+        // Aether Finder replacement is retired in favor of native Windows File Explorer: clean up & exit!
+        let _ = finder::association::disable();
         return;
     }
 
@@ -1584,9 +1588,13 @@ fn main() {
         return;
     }
     if let Some(i) = args.iter().position(|a| a == "--finder-path") {
+        let _ = finder::association::disable();
+        finder_agent::stop();
         if let Some(path) = raw.get(i + 1).map(|p| std::path::PathBuf::from(p).components().collect::<std::path::PathBuf>())
             .filter(|p| p.is_absolute()) {
-            finder_runtime::start(path);
+            launch_path(&path.to_string_lossy(), "");
+        } else {
+            launch_path("explorer.exe", "");
         }
         return;
     }
@@ -1682,10 +1690,10 @@ fn main() {
         return;
     }
 
-    if !benchmark_mode && !no_hide_mode {
-        if let Err(e) = finder::association::enable(false) { diagnostics::log(&format!("Finder: {e}")); }
-        else if finder::association::active() { finder_agent::ensure_running(); }
-        else { finder_agent::stop(); }
+    // Always ensure native Windows File Explorer owns all folders, drives, and Win+E!
+    if !benchmark_mode {
+        let _ = finder::association::disable();
+        finder_agent::stop();
     }
 
     let prev_hook = std::panic::take_hook();
@@ -1919,7 +1927,7 @@ fn main() {
         last_net_refresh: now,
         hot_corner_state: None,
         should_dodge_dock: false,
-        active_app_name: "Finder".to_string(),
+        active_app_name: "Escritorio".to_string(),
         overlap_top_bar: false,
         is_true_fullscreen: false,
         prev_true_fullscreen: false,
@@ -1938,7 +1946,7 @@ fn main() {
         *cell.borrow_mut() = Some(app);
     });
     if args.iter().any(|a| a == "--finder") {
-        unsafe { let _ = PostMessageW(host_hwnd, finder::OPEN_REQUEST, WPARAM(1), LPARAM(0)); }
+        launch_path("explorer.exe", "");
     }
 
     // Hybrid 240 Hz VSync (`DwmFlush`) + Zero-CPU Blocking Idle Loop

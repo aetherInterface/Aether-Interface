@@ -1068,17 +1068,108 @@ pub fn should_dock_auto_hide(
 /// Returns `(active_app_label, should_hide_top_bar)` for the macOS 26 Floating Menu Bar.
 /// `should_hide_top_bar` is `true` whenever a maximized window or top-overlapping window occupies
 /// the primary monitor top strip, guaranteeing the Menu Bar NEVER covers browser tabs or app headers!
+/// Returns true if ANY visible, non-minimized normal application window on the primary monitor
+/// extends into the top Menu Bar / Dynamic Island strip (`rc.top < threshold`).
+/// Ensures maximized apps on Monitor 1 NEVER have their tabs or Close/Max/Min buttons covered
+/// even when focus moves to Monitor 2 or a floating dialog!
+fn primary_monitor_has_top_overlap(own_pid: u32, primary: RECT, threshold: i32) -> bool {
+    struct TopOverlapCtx {
+        own_pid: u32,
+        primary: RECT,
+        threshold: i32,
+        found: bool,
+    }
+    unsafe extern "system" fn enum_top_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut TopOverlapCtx);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "XamlExplorerHostIslandWindow"
+        ) || is_live_wallpaper_window(hwnd, pid)
+        {
+            return BOOL(1);
+        }
+        let mut rc = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut rc as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            let _ = GetWindowRect(hwnd, &mut rc);
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 160 || h < 100 {
+            return BOOL(1);
+        }
+        let on_primary = rc.right > ctx.primary.left + 80
+            && rc.left < ctx.primary.right - 80
+            && rc.bottom > ctx.primary.top + 60;
+        if on_primary && rc.top < ctx.threshold {
+            ctx.found = true;
+            return BOOL(0); // Found top-overlapping window -> early exit!
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = TopOverlapCtx {
+        own_pid,
+        primary,
+        threshold,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_top_proc), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
 pub fn foreground_top_bar_info(own_pid: u32, bar_h_px: i32) -> (String, bool) {
     unsafe {
         let primary = get_primary_monitor_rect();
+        let threshold = primary.top + (bar_h_px.max(24) - 4);
+        let overlap_top = primary_monitor_has_top_overlap(own_pid, primary, threshold);
+
         let fg = GetForegroundWindow();
         if fg.0.is_null() || !IsWindowVisible(fg).as_bool() {
-            return ("Finder".to_string(), false);
+            return ("Escritorio".to_string(), overlap_top);
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(fg, Some(&mut pid));
         if pid == 0 || pid == own_pid {
-            return ("Aether".to_string(), false);
+            return ("Aether".to_string(), overlap_top);
         }
         let mut cls_buf = [0u16; 64];
         let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
@@ -1088,7 +1179,7 @@ pub fn foreground_top_bar_info(own_pid: u32, bar_h_px: i32) -> (String, bool) {
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
         ) || is_live_wallpaper_window(fg, pid)
         {
-            return ("Finder".to_string(), false);
+            return ("Escritorio".to_string(), overlap_top);
         }
 
         let app_name = get_process_exe_path(pid)
@@ -1099,22 +1190,6 @@ pub fn foreground_top_bar_info(own_pid: u32, bar_h_px: i32) -> (String, bool) {
             })
             .unwrap_or_else(|| "Windows".to_string());
 
-        let mut rc = RECT::default();
-        if DwmGetWindowAttribute(
-            fg,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut rc as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_err()
-        {
-            let _ = GetWindowRect(fg, &mut rc);
-        }
-        let on_primary = rc.right > primary.left + 80 && rc.left < primary.right - 80;
-        // Only treat a window as overlapping the Menu Bar if its top edge actually intrudes
-        // into the bar zone (windows maximized inside our reserved Work Area start at top >= bar_h_px!).
-        let threshold = primary.top + (bar_h_px.max(24) - 4);
-        let overlap_top = on_primary && rc.top < threshold;
         (app_name, overlap_top)
     }
 }
@@ -1178,7 +1253,7 @@ fn friendly_app_name(path: &str) -> String {
         "msedge" => "Edge".into(),
         "firefox" => "Firefox".into(),
         "brave" => "Brave".into(),
-        "explorer" => "Finder".into(),
+        "explorer" => "Explorador".into(),
         "code" => "VS Code".into(),
         "spotify" => "Spotify".into(),
         "discord" => "Discord".into(),
@@ -1273,7 +1348,23 @@ pub fn collect_dock_apps(cfg: &AppConfig) -> Vec<AppEntry> {
                         fresh
                     }
                 };
-                for (display_name, target, args) in resolved {
+                for (mut display_name, mut target, mut args) in resolved {
+                    let t_low = target.to_lowercase();
+                    let d_low = display_name.to_lowercase();
+                    // Canonicalize Windows File Explorer taskbar pins (CLSID / %windir%\explorer.exe) so we NEVER
+                    // show two separate File Explorer icons in the Dock!
+                    if t_low.ends_with("\\explorer.exe")
+                        || t_low == "explorer.exe"
+                        || t_low.contains("52205fd8-5dfb-447d-801a-d0b52f2e83e1")
+                        || d_low == "file explorer"
+                        || d_low == "explorador de archivos"
+                    {
+                        target = r"C:\Windows\explorer.exe".to_string();
+                        args.clear();
+                        if d_low == "finder" {
+                            display_name = "Explorador de archivos".to_string();
+                        }
+                    }
                     let id = target.to_lowercase();
                     if hidden_set.contains(&id) || index_by_id.contains_key(&id) {
                         continue;
@@ -1297,7 +1388,7 @@ pub fn collect_dock_apps(cfg: &AppConfig) -> Vec<AppEntry> {
 
     if entries.is_empty() && cfg.custom_pins.is_empty() {
         let defaults = [
-            ("Finder", r"C:\Windows\explorer.exe"),
+            ("Explorador de archivos", r"C:\Windows\explorer.exe"),
             ("Notas", r"C:\Windows\System32\notepad.exe"),
         ];
         for (name, path) in defaults {
@@ -1514,7 +1605,6 @@ pub fn activate_or_launch_app(entry: &AppEntry) -> bool {
 
 pub fn launch_path(target_path: &str, args: &str) {
     if args.is_empty() {
-        let path = std::path::Path::new(target_path);
         use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
             FOLDERID_Music, FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Profile};
         let known = match target_path.to_ascii_lowercase().as_str() {
@@ -1524,16 +1614,21 @@ pub fn launch_path(target_path: &str, args: &str) {
             "shell:profile" => Some(FOLDERID_Profile), _ => None,
         };
         if let Some(folder) = known.and_then(|id| known_folder(&id)) {
-            if crate::finder::request_open(folder, None) { return; }
+            let op = wide("open");
+            let explorer = wide("explorer.exe");
+            let fstr = wide(&folder.to_string_lossy());
+            unsafe {
+                ShellExecuteW(
+                    HWND::default(),
+                    PCWSTR(op.as_ptr()),
+                    PCWSTR(explorer.as_ptr()),
+                    PCWSTR(fstr.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+            return;
         }
-        let windows_explorer = std::env::var_os("WINDIR")
-            .map(std::path::PathBuf::from).map(|p| p.join("explorer.exe"));
-        let explorer = target_path.eq_ignore_ascii_case("explorer.exe")
-            || target_path.eq_ignore_ascii_case("explorer")
-            || windows_explorer.as_ref().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(target_path));
-        if explorer && crate::finder::request_open(crate::finder::home(), None) { return; }
-        if path.is_absolute() && path.is_dir() &&
-            crate::finder::request_open(path.to_path_buf(), None) { return; }
     }
     let op = wide("open");
     // Native UWP / MSIX / Microsoft Store / AppsFolder entries launch reliably via `explorer.exe shell:AppsFolder\<AUMID>`
@@ -1582,12 +1677,6 @@ pub fn close_app_windows(entry: &AppEntry) {
 }
 
 pub fn open_file_location(target_path: &str) {
-    let path = std::path::Path::new(target_path);
-    if path.is_absolute() {
-        if let Some(parent) = path.parent() {
-            if crate::finder::request_open(parent.to_path_buf(), Some(path.to_path_buf())) { return; }
-        }
-    }
     let op = wide("open");
     let explorer = wide("explorer.exe");
     let args = wide(&format!("/select,\"{}\"", target_path));
@@ -1784,7 +1873,7 @@ pub fn index_installed_apps() -> Vec<IndexedApp> {
 
     // 3. Ensure core macOS-friendly Windows utilities are always available (without duplicating AppsFolder entries).
     let builtins = [
-        ("Finder / Explorador", "Archivos", r"C:\Windows\explorer.exe", "", &["explorador de archivos", "file explorer"][..]),
+        ("Explorador de archivos", "Archivos", r"C:\Windows\explorer.exe", "", &["explorador de archivos", "file explorer", "finder"][..]),
         ("Terminal", "Consola", r"C:\Windows\System32\cmd.exe", "", &["terminal", "windows terminal"][..]),
         ("Bloc de notas", "Texto", r"C:\Windows\System32\notepad.exe", "", &["bloc de notas", "notepad"][..]),
         ("Calculadora", "Utilidad", r"C:\Windows\System32\calc.exe", "", &["calculadora", "calculator"][..]),

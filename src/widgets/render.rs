@@ -1888,7 +1888,7 @@ pub(super) fn render_ios_quick_launch(
     let lang = cfg.language;
 
     let tiles = [
-        ("Finder", "F", rgba(52, 152, 255, 0.96), rgba(26, 98, 226, 0.96)),
+        (tr(lang, "Archivos", "Files"), "F", rgba(52, 152, 255, 0.96), rgba(26, 98, 226, 0.96)),
         ("Terminal", ">_", rgba(42, 46, 60, 0.98), rgba(18, 20, 28, 0.98)),
         ("Spotlight", "", rgba(98, 132, 255, 0.96), rgba(138, 72, 242, 0.96)),
         (tr(lang, "Ajustes", "Settings"), "", rgba(118, 126, 146, 0.96), rgba(62, 68, 84, 0.96)),

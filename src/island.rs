@@ -236,6 +236,10 @@ pub struct IslandWindow {
     animating: bool,
     visible: bool,
     hidden_for_fs: bool,
+    hide_progress: f32,
+    slid_hidden: bool,
+    slide_moved: bool,
+    reveal_until: Option<Instant>,
 }
 
 impl IslandWindow {
@@ -313,8 +317,8 @@ impl IslandWindow {
                 notifications: Vec::new(),
                 show_notifications: false,
                 shelf_files: Vec::new(),
-                cur_w: 152.0,
-                cur_h: 34.0,
+                cur_w: 150.0,
+                cur_h: 30.0,
                 vel_w: 0.0,
                 vel_h: 0.0,
                 tab_pill_idx: 0.0,
@@ -352,6 +356,10 @@ impl IslandWindow {
                 animating: false,
                 visible: cfg.show_island,
                 hidden_for_fs: false,
+                hide_progress: 0.0,
+                slid_hidden: false,
+                slide_moved: false,
+                reveal_until: None,
             })
         }
     }
@@ -440,6 +448,7 @@ impl IslandWindow {
         media_svc: &MediaAudioService,
         siri: &SiriUiState,
         is_true_fullscreen: bool,
+        overlap_top_bar: bool,
     ) {
         if !self.visible {
             self.animating = false;
@@ -489,14 +498,16 @@ impl IslandWindow {
         let lx = (pt.x - self.win_x) as f32 / self.dpi_scale;
         let ly = (pt.y - self.win_y) as f32 / self.dpi_scale;
 
-        let in_pill = lx >= self.pill_rect.left - 6.0
+        let in_pill = self.hide_progress < 0.55
+            && lx >= self.pill_rect.left - 6.0
             && lx <= self.pill_rect.right + 6.0
             && ly >= self.pill_rect.top - 6.0
             && ly <= self.pill_rect.bottom + 6.0;
 
         set_click_through(
             self.hwnd,
-            !in_pill && self.dragging_slider.is_none() && self.dragging_seek.is_none(),
+            self.hide_progress > 0.55
+                || (!in_pill && self.dragging_slider.is_none() && self.dragging_seek.is_none()),
         );
 
         let next_ml = if in_pill || self.dragging_slider.is_some() || self.dragging_seek.is_some() {
@@ -702,9 +713,9 @@ impl IslandWindow {
         } else if live.media.is_playing || live.media.has_session {
             if self.hovered { (240.0, 38.0) } else { (224.0, 36.0) }
         } else if self.hovered {
-            (202.0, 36.0)
+            (168.0, 32.0)
         } else {
-            (182.0, 34.0)
+            (150.0, 30.0)
         };
 
         // Silky Apple critically-damped spring physics (240 Hz!)
@@ -799,7 +810,65 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        self.animating = moving || tab_moving || siri_now;
+        // Auto-dodge maximized app tabs on Monitor 1 (reveals smoothly on top-center hover or any active alert!)
+        let mon = get_primary_monitor_rect();
+        let mon_cx = (mon.left + mon.right) / 2;
+        let near_top_center = pt.y <= mon.top + 4
+            && (pt.x - mon_cx).abs() <= (185.0 * self.dpi_scale).round() as i32;
+        if near_top_center || (self.hide_progress < 0.45 && in_pill) {
+            self.reveal_until = Some(now + Duration::from_millis(850));
+        }
+        let revealed = self.reveal_until.map(|t| now < t).unwrap_or(false);
+        let has_alert = self.expanded
+            || siri_now
+            || vol_hud_active
+            || toast_active
+            || track_pop_active
+            || charging_toast;
+        let want_dodge = cfg.island_dodge_windows && overlap_top_bar && !has_alert && !revealed;
+        let target_hide = if want_dodge { 1.0f32 } else { 0.0f32 };
+        let mut slide_moved = false;
+        let dh = target_hide - self.hide_progress;
+        if dh.abs() > 0.004 {
+            self.hide_progress += dh * (1.0 - (-24.0 * dt).exp());
+            if (target_hide - self.hide_progress).abs() <= 0.004 {
+                self.hide_progress = target_hide;
+            }
+            slide_moved = true;
+        }
+        self.slide_moved = slide_moved;
+        let want_slid_hide = self.hide_progress >= 0.99;
+        if want_slid_hide != self.slid_hidden {
+            self.slid_hidden = want_slid_hide;
+            unsafe {
+                let _ = ShowWindow(
+                    self.hwnd,
+                    if self.slid_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE },
+                );
+                if !self.slid_hidden {
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND_TOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                            | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            if !self.slid_hidden {
+                self.dirty = true;
+            }
+        }
+
+        self.animating = moving
+            || tab_moving
+            || siri_now
+            || slide_moved
+            || (self.hide_progress > 0.005 && self.hide_progress < 0.995);
     }
 
     pub fn render_if_dirty(
@@ -811,7 +880,16 @@ impl IslandWindow {
         timer: &SharedTimer,
         siri: &SiriUiState,
     ) {
-        if !self.visible || self.hidden_for_fs || !self.dirty {
+        if !self.visible || self.hidden_for_fs || self.slid_hidden {
+            return;
+        }
+        let slide_px = (self.hide_progress * (self.cur_h + 16.0) * self.dpi_scale).round() as i32;
+        let alpha_u8 = ((1.0 - self.hide_progress).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cur_y = self.win_y - slide_px;
+        if !self.dirty {
+            if self.slide_moved {
+                self.surface.present_cached_pos_alpha(self.win_x, cur_y, alpha_u8);
+            }
             return;
         }
         self.dirty = false;
@@ -1012,7 +1090,7 @@ impl IslandWindow {
             }
         }
 
-        self.surface.end_draw_and_present(gfx);
+        self.surface.end_draw_and_present_pos_alpha(self.win_x, cur_y, alpha_u8);
     }
 
     pub fn handle_wheel(

@@ -436,10 +436,12 @@ pub struct AppConfig {
 
     // Dynamic Island
     pub show_island: bool,
+    pub island_dodge_windows: bool,
     pub island_expand_on_hover: bool,
     pub island_show_charging_alerts: bool,
     pub island_scroll_volume: bool,
     pub island_top_margin: i32,
+    pub glass_v41_migrated: bool,
 
     // Desktop Widgets (iPhone S / M / L)
     pub show_widgets: bool,
@@ -532,10 +534,12 @@ impl Default for AppConfig {
             pin_order: Vec::new(),
 
             show_island: true,
+            island_dodge_windows: true,
             island_expand_on_hover: false,
             island_show_charging_alerts: true,
             island_scroll_volume: true,
-            island_top_margin: 10,
+            island_top_margin: 4,
+            glass_v41_migrated: true,
 
             show_widgets: true,
             widgets_locked: false,
@@ -624,6 +628,15 @@ impl AppConfig {
                             cfg.widgets.push(def);
                         }
                     }
+                }
+                if !cfg.glass_v41_migrated {
+                    cfg.glass_v41_migrated = true;
+                    cfg.island_dodge_windows = true;
+                    if cfg.glass_blur < 0.05 && cfg.glass_opacity < 0.05 {
+                        cfg.glass_blur = 0.62;
+                        cfg.glass_opacity = 0.22;
+                    }
+                    cfg.save();
                 }
                 return cfg;
             }

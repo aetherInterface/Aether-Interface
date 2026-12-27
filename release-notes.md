@@ -1,15 +1,12 @@
-## Aether Interface Pro v4.0.1 — 240 Hz Zero-Copy Engine & Menu Bar Polish
+## Aether Interface Pro v4.1.0 — Native Windows Explorer, Smart Island Tab-Dodge & Liquid Glass Perfection
 
-- **Animaciones 240 Hz reales sin tirones (Launchpad, Centro de Control, Ajustes, Spotlight y Dock):**
-  - Nuevo compositor GPU zero-copy (`UpdateLayeredWindow` sin recopia de mapa de bits por fotograma) que reduce las transiciones de deslizamiento y fundido a **~0.02 ms/frame**.
-  - Eliminado el retardo de 50 ms (`20 FPS`) del bucle inactivo cuando hay entrada de ratón o teclado (`is_any_dirty()`), manteniendo **0% CPU** en reposo.
-  - Desenfoque óptico Liquid Glass 12× más rápido (`< 1.5 ms`), precarga en segundo plano del índice de apps en Launchpad y caché persistente de superficies e iconos para aperturas instantáneas.
-  - Filtrado inteligente de hover en Centro de Control, Launchpad, Ajustes y Barra de Menú (solo redibuja al cambiar de botón).
-- **Barra de Menú macOS sin tapar botones ni la Isla Dinámica:**
-  - Reserva real de los 30 px superiores en el Área de Trabajo de Windows (`SPI_SETWORKAREA`) para que las ventanas maximizadas coloquen sus botones **Minimizar / Maximizar / Cerrar** limpiamente debajo de la barra, igual que en macOS.
-  - Esquiva automática y zona segura en la esquina superior derecha para ventanas sin borde que lleguen a `y = 0`.
-  - Orden Z garantizado: la **Isla Dinámica** flota siempre por encima de la Barra de Menú.
-- **Corrección visual en los orbes circulares del Centro de Control:**
-  - El brillo cáustico superior ahora se recorta limpiamente dentro de cada círculo Liquid Glass sin sobresalir por los bordes.
-- **Escritorio limpio estilo macOS (solo Barra de Menú superior):**
-  - Eliminada la cápsula redundante de la esquina inferior derecha; el botón `«` de la barra superior despliega las apps en segundo plano directamente debajo de la barra superior.
+- **Explorador de archivos 100% nativo de Windows (`explorer.exe`):**
+  - Retirado Aether Finder y restaurado por completo el **Explorador de archivos original de Windows** en `Win+E`, carpetas del escritorio, accesos rápidos, Spotlight, Launchpad, Descargas y Dock (con limpieza automática de cualquier asociación previa en el registro de usuario y cierre del agente en segundo plano).
+  - Unificación inteligente en el Fluid Dock: evita iconos duplicados del Explorador y luce un nuevo icono squircle de carpeta Windows 11 / Tahoe Glass en los 4 estilos (`Original`, `Oscuro`, `Transparente` y `Tintado`).
+- **Esquiva inteligente multimonitor en Isla Dinámica y Barra de Menú (240 Hz):**
+  - La **Isla Dinámica** ahora esquiva automáticamente las pestañas de navegadores e IDEs maximizados (`Brave`, `Chrome`, `Antigravity`, `VS Code`), deslizándose con suavidad a 240 Hz y reapareciendo al acercar el cursor al borde superior central o ante cualquier alerta de música, volumen, Siri o temporizador.
+  - La **Barra de Menú** ahora detecta ventanas maximizadas en el monitor principal aunque tengas el foco en un segundo monitor o en una ventana flotante, evitando tapar nunca los botones `— □ ×`.
+  - Píldora compacta de la Isla Dinámica rediseñada: centrado óptico exacto (`HH:MM · ☁ T°`) sin punto verde permanente en reposo.
+- **Óptica Liquid Glass y Estudio de Apariencia mejorados:**
+  - Curva de escarchado óptico mínimo garantizado y contraste refinado para que el texto de fondo nunca interfiera con la lectura del Centro de Control, Spotlight, Barra de Menú o Dock.
+  - Nuevo botón **«↺ Cristal Tahoe»** en Ajustes → Apariencia, rueda multicolor Apple para el acento automático y nuevas tarjetas de vista previa con iconos squircle reales en los 4 estilos.

@@ -19,92 +19,109 @@ impl IslandWindow {
         let time_str = format!("{:02}:{:02}", lt.wHour, lt.wMinute);
         let cy = (rect.top + rect.bottom) * 0.5;
 
-        // Subtle glowing status dot (red on low battery, indigo on Focus/DND, warm amber on Keep-Awake/Mic, emerald normally)
+        // Only show iOS privacy/status indicator dot when an active state warrants it
+        // (Low Battery, Focus/DND, Keep-Awake, or active Microphone — no permanent fake-recording green dot!)
         let low_bat = live.telemetry.has_battery && !live.telemetry.is_charging && live.telemetry.battery_pct <= 15;
-        let (gr, gg, gb) = if low_bat {
-            (255, 69, 58)
+        let status_dot: Option<(u8, u8, u8)> = if low_bat {
+            Some((255, 69, 58))
+        } else if live.mic_active {
+            Some((255, 159, 10))
         } else if cfg.dnd_enabled {
-            (138, 92, 255)
-        } else if self.keep_awake || live.mic_active {
-            (255, 159, 10)
+            Some((138, 92, 255))
+        } else if self.keep_awake {
+            Some((255, 184, 48))
         } else {
-            (52, 211, 126)
+            None
         };
-        if let Some(glow) = solid_brush(d2d, rgba(gr, gg, gb, 0.28)) {
-            unsafe {
-                d2d.FillEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: rect.left + 16.0, y: cy }, radiusX: 5.5, radiusY: 5.5 },
-                    &glow,
-                );
-            }
-        }
-        if let Some(dot) = solid_brush(d2d, rgba(gr, gg, gb, 0.98)) {
-            unsafe {
-                d2d.FillEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: rect.left + 16.0, y: cy }, radiusX: 2.8, radiusY: 2.8 },
-                    &dot,
-                );
-            }
-        }
 
-        // Crisp time + pure Direct2D vector weather glyph & temperature in compact pill!
+        let left_pad = if let Some((gr, gg, gb)) = status_dot {
+            if let Some(glow) = solid_brush(d2d, rgba(gr, gg, gb, 0.28)) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: rect.left + 15.0, y: cy }, radiusX: 5.2, radiusY: 5.2 },
+                        &glow,
+                    );
+                }
+            }
+            if let Some(dot) = solid_brush(d2d, rgba(gr, gg, gb, 0.98)) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE { point: D2D_POINT_2F { x: rect.left + 15.0, y: cy }, radiusX: 2.7, radiusY: 2.7 },
+                        &dot,
+                    );
+                }
+            }
+            24.0
+        } else {
+            10.0
+        };
+
+        let right_pad = if live.telemetry.has_battery { 42.0 } else { 10.0 };
+        let inner_l = rect.left + left_pad;
+        let inner_r = (rect.right - right_pad).max(inner_l + 60.0);
+        let mid_x = (inner_l + inner_r) * 0.5;
+
+        // Perfectly centered `HH:MM · ☁ T°` layout inside compact Dynamic Island pill!
         let disp_t = cfg.display_temp(net.weather.temp_c);
-        let right_edge = rect.right - if live.telemetry.has_battery { 44.0 } else { 14.0 };
+        let temp_txt = if net.weather.city.is_empty() {
+            "—".to_string()
+        } else {
+            format!("{:.0}°", disp_t)
+        };
         let time_r = D2D_RECT_F {
-            left: rect.left + 26.0,
+            left: inner_l,
             top: rect.top,
-            right: rect.left + 84.0,
+            right: mid_x - 7.0,
             bottom: rect.bottom,
         };
-        draw_text_center(
+        draw_text_right(
             gfx,
             d2d,
             &time_str,
             time_r,
-            12.8,
+            12.4,
             weight_semibold(),
-            rgba(255, 255, 255, 0.95),
+            rgba(255, 255, 255, 0.96),
         );
-        // Subtle dot separator between clock & weather
-        if let Some(sb) = solid_brush(d2d, rgba(255, 255, 255, 0.34)) {
+        if let Some(sb) = solid_brush(d2d, rgba(255, 255, 255, 0.36)) {
             unsafe {
                 d2d.FillEllipse(
-                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: time_r.right + 4.0, y: cy }, radiusX: 1.5, radiusY: 1.5 },
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: mid_x, y: cy }, radiusX: 1.4, radiusY: 1.4 },
                     &sb,
                 );
             }
         }
-        let wx_cx = time_r.right + 19.0;
+        let wx_cx = mid_x + 13.5;
         if !net.weather.city.is_empty() {
-            draw_island_weather_icon(gfx, d2d, wx_cx, cy, net.weather.wmo_code, net.weather.is_day, 12.5);
+            draw_island_weather_icon(gfx, d2d, wx_cx, cy, net.weather.wmo_code, net.weather.is_day, 12.0);
         }
         draw_text_left(
             gfx,
             d2d,
-            &if net.weather.city.is_empty() { "—".to_string() } else { format!("{:.0}°", disp_t) },
+            &temp_txt,
             D2D_RECT_F {
-                left: wx_cx + 10.5,
+                left: if net.weather.city.is_empty() { mid_x + 8.0 } else { wx_cx + 9.5 },
                 top: rect.top,
-                right: right_edge,
+                right: inner_r,
                 bottom: rect.bottom,
             },
-            12.8,
+            12.4,
             weight_semibold(),
-            rgba(255, 255, 255, 0.95),
+            rgba(255, 255, 255, 0.96),
         );
 
         if live.telemetry.has_battery {
             let col = if live.telemetry.is_charging {
                 rgba(72, 226, 132, 0.96)
             } else {
-                rgba(255, 255, 255, 0.64)
+                rgba(255, 255, 255, 0.68)
             };
             draw_text_right(
                 gfx,
                 d2d,
                 &format!("{}%", live.telemetry.battery_pct),
-                D2D_RECT_F { left: rect.right - 52.0, top: rect.top, right: rect.right - 13.0, bottom: rect.bottom },
-                11.2,
+                D2D_RECT_F { left: rect.right - 48.0, top: rect.top, right: rect.right - 12.0, bottom: rect.bottom },
+                11.0,
                 weight_medium(),
                 col,
             );

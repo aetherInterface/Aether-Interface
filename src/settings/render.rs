@@ -168,11 +168,20 @@ impl SettingsWindow {
         draw_text_left(
             gfx,
             d2d,
-            tr(lang, "Cristal óptico (Liquid Glass)", "Glass"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 8.0, right: c.right - 16.0, bottom: y + 28.0 },
+            tr(lang, "Cristal óptico (Liquid Glass)", "Liquid Glass Optics"),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 8.0, right: c.right - 148.0, bottom: y + 30.0 },
             13.2,
             weight_bold(),
             rgba(255, 255, 255, 0.96),
+        );
+        self.draw_button(
+            gfx,
+            d2d,
+            D2D_RECT_F { left: c.right - 142.0, top: y + 6.0, right: c.right - 16.0, bottom: y + 29.0 },
+            tr(lang, "↺ Cristal Tahoe", "↺ Reset Tahoe"),
+            rgba(ar, ag, ab, 0.22),
+            rgba(255, 255, 255, 0.94),
+            ControlAction::ResetLiquidGlass,
         );
 
         // Live Wallpaper + Real-Time Blurred Mini Glass Dock Preview Banner!
@@ -323,15 +332,7 @@ impl SettingsWindow {
             let active = cfg.accent_theme == th;
             let hit_r = D2D_RECT_F { left: sx - 12.0, top: sw_cy - 12.0, right: sx + 12.0, bottom: sw_cy + 12.0 };
             if th == AccentTheme::MatchWallpaper {
-                if let Some(rb) = linear_gradient_brush(
-                    d2d,
-                    D2D_POINT_2F { x: sx - 9.0, y: sw_cy - 9.0 },
-                    D2D_POINT_2F { x: sx + 9.0, y: sw_cy + 9.0 },
-                    rgba(255, 92, 138, 1.0),
-                    rgba(56, 189, 248, 1.0),
-                ) {
-                    unsafe { d2d.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sw_cy }, radiusX: 9.0, radiusY: 9.0 }, &rb); }
-                }
+                draw_rainbow_swatch_wheel(d2d, sx, sw_cy, 9.0);
             } else {
                 let [r, g, b] = th.rgb(cfg.wallpaper_accent_rgb);
                 if let Some(sb) = solid_brush(d2d, rgba(r, g, b, 1.0)) {
@@ -374,16 +375,49 @@ impl SettingsWindow {
                 draw_liquid_glass_rim(d2d, sr, 14.0, 0.24, 0.08, 0.14, 0.9);
             }
 
-            // Miniature macOS squircle icon sample centered inside card
+            // Miniature macOS squircle File Explorer / App icon sample centered inside card!
             let icx = (sr.left + sr.right) * 0.5;
             let icy = sr.top + 46.0;
             let tile = D2D_RECT_F { left: icx - 24.0, top: icy - 24.0, right: icx + 24.0, bottom: icy + 24.0 };
-            let trr = D2D1_ROUNDED_RECT { rect: tile, radiusX: 12.0, radiusY: 12.0 };
-            let (t0, t1, glyph_c) = match st {
-                IconStyle::Default => (rgba(72, 168, 255, 0.98), rgba(26, 108, 240, 0.98), rgba(255, 255, 255, 0.96)),
-                IconStyle::Dark => (rgba(34, 38, 50, 0.98), rgba(14, 16, 24, 0.99), rgba(72, 178, 255, 0.98)),
-                IconStyle::Transparent => (rgba(255, 255, 255, 0.24), rgba(56, 68, 92, 0.34), rgba(248, 251, 255, 0.96)),
-                IconStyle::Tinted => (rgba(ar, ag, ab, 0.42), rgba((ar / 3).max(16), (ag / 3).max(18), (ab / 3).max(26), 0.56), rgba(248, 251, 255, 0.96)),
+            let trr = D2D1_ROUNDED_RECT { rect: tile, radiusX: 11.5, radiusY: 11.5 };
+            let (t0, t1, back_c, sheet_c, front_c, clasp_c) = match st {
+                IconStyle::Default => (
+                    rgba(44, 54, 78, 0.98),
+                    rgba(20, 26, 40, 0.99),
+                    rgba(232, 162, 34, 0.98),
+                    rgba(248, 250, 255, 0.98),
+                    rgba(255, 208, 66, 0.99),
+                    rgba(38, 158, 252, 0.99),
+                ),
+                IconStyle::Dark => (
+                    rgba(30, 34, 46, 0.99),
+                    rgba(12, 14, 22, 0.99),
+                    rgba(58, 138, 228, 0.88),
+                    rgba(196, 222, 255, 0.85),
+                    rgba(36, 42, 58, 0.98),
+                    rgba(76, 178, 255, 0.98),
+                ),
+                IconStyle::Transparent => (
+                    rgba(255, 255, 255, 0.24),
+                    rgba(56, 68, 92, 0.34),
+                    rgba(220, 232, 252, 0.62),
+                    rgba(255, 255, 255, 0.88),
+                    rgba(246, 250, 255, 0.82),
+                    rgba(156, 212, 255, 0.96),
+                ),
+                IconStyle::Tinted => (
+                    rgba(ar, ag, ab, 0.38),
+                    rgba((ar / 3).max(16), (ag / 3).max(18), (ab / 3).max(26), 0.56),
+                    rgba(ar, ag, ab, 0.78),
+                    rgba(248, 251, 255, 0.92),
+                    rgba(
+                        ((ar as u16 + 255) / 2) as u8,
+                        ((ag as u16 + 255) / 2) as u8,
+                        ((ab as u16 + 255) / 2) as u8,
+                        0.88,
+                    ),
+                    rgba(255, 255, 255, 0.96),
+                ),
             };
             if let Some(tb) = linear_gradient_brush(
                 d2d,
@@ -394,8 +428,28 @@ impl SettingsWindow {
             ) {
                 unsafe { d2d.FillRoundedRectangle(&trr, &tb); }
             }
-            draw_liquid_glass_rim(d2d, tile, 12.0, if matches!(st, IconStyle::Transparent | IconStyle::Tinted) { 0.72 } else { 0.36 }, 0.16, 0.32, 1.0);
-            draw_sf_sparkle(gfx, d2d, icx, icy, 22.0, glyph_c);
+            // Mini folder back tab + paper sheet + front pocket + clasp inside squircle
+            if let Some(bb) = solid_brush(d2d, back_c) {
+                let tab_r = D2D_RECT_F { left: icx - 14.0, top: icy - 12.0, right: icx - 1.0, bottom: icy - 5.0 };
+                let bk_r = D2D_RECT_F { left: icx - 14.0, top: icy - 8.5, right: icx + 14.0, bottom: icy + 11.5 };
+                unsafe {
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: tab_r, radiusX: 2.5, radiusY: 2.5 }, &bb);
+                    d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bk_r, radiusX: 3.5, radiusY: 3.5 }, &bb);
+                }
+            }
+            if let Some(sb) = solid_brush(d2d, sheet_c) {
+                let sh_r = D2D_RECT_F { left: icx - 11.0, top: icy - 6.5, right: icx + 11.0, bottom: icy + 1.0 };
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sh_r, radiusX: 2.0, radiusY: 2.0 }, &sb); }
+            }
+            if let Some(fb) = solid_brush(d2d, front_c) {
+                let fr_r = D2D_RECT_F { left: icx - 14.5, top: icy - 3.5, right: icx + 14.5, bottom: icy + 12.5 };
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: fr_r, radiusX: 3.8, radiusY: 3.8 }, &fb); }
+            }
+            if let Some(cb) = solid_brush(d2d, clasp_c) {
+                let cl_r = D2D_RECT_F { left: icx - 6.5, top: icy + 4.5, right: icx + 6.5, bottom: icy + 12.5 };
+                unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cl_r, radiusX: 2.2, radiusY: 2.2 }, &cb); }
+            }
+            draw_liquid_glass_rim(d2d, tile, 11.5, if matches!(st, IconStyle::Transparent | IconStyle::Tinted) { 0.78 } else { 0.40 }, 0.18, 0.34, 1.05);
 
             draw_text_center(
                 gfx,
@@ -1151,7 +1205,9 @@ impl SettingsWindow {
             if active_th {
                 draw_soft_glow_ellipse(d2d, cx, cy, 17.0, 17.0, tr_, tg_, tb_, 0.36);
             }
-            if let Some(sb) = linear_gradient_brush(
+            if th == AccentTheme::MatchWallpaper {
+                draw_rainbow_swatch_wheel(d2d, cx, cy, sw_r);
+            } else if let Some(sb) = linear_gradient_brush(
                 d2d,
                 D2D_POINT_2F { x: cx - sw_r, y: cy - sw_r },
                 D2D_POINT_2F { x: cx + sw_r, y: cy + sw_r },
@@ -1167,9 +1223,6 @@ impl SettingsWindow {
                 if let Some(wb) = solid_brush(d2d, rgba(255, 255, 255, 0.98)) {
                     unsafe { d2d.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: sw_r + 3.0, radiusY: sw_r + 3.0 }, &wb, 1.7, None); }
                 }
-            }
-            if th == AccentTheme::MatchWallpaper {
-                draw_text_center(gfx, d2d, "A", sr, 9.4, weight_bold(), rgba(255, 255, 255, 0.98));
             }
             self.hits.push(HitItem { rect: sr, action: ControlAction::SetAccentTheme(th) });
         }
@@ -1480,20 +1533,21 @@ impl SettingsWindow {
             tr(lang, "Música SMTC, mezclador WASAPI por app, temporizador y asistente local por voz", "SMTC media, per-app WASAPI mixer, timer & offline voice assistant"),
         );
 
-        // Group 1: Island + macOS 26 Top Bar + OSD HUD Toggles + Top Margin Slider (6*30 + 46 = 226px)
+        // Group 1: Island + Tab Dodge + macOS 26 Top Bar + OSD HUD Toggles + Top Margin Slider (7*26 + 44 = 226px)
         y -= 8.0;
         self.draw_group_box(d2d, c.left, y, w, 226.0);
         let mut gy = y;
-        let island_rows: [(&str, bool, ControlAction); 6] = [
+        let island_rows: [(&str, bool, ControlAction); 7] = [
             (tr(lang, "Mostrar Isla Dinámica superior (Estante archivos + Mixer)", "Show Top Dynamic Island (File Shelf + Mixer)"), cfg.show_island, ControlAction::ToggleShowIsland),
-            (tr(lang, "Barra superior flotante macOS 26 (auto-oculta al maximizar)", "macOS 26 Floating Menu Bar (auto-hides on maximize)"), cfg.show_menu_bar, ControlAction::ToggleShowMenuBar),
+            (tr(lang, "Esquivar pestañas de ventanas maximizadas (revela arriba)", "Auto-dodge maximized window tabs (reveal at top edge)"), cfg.island_dodge_windows, ControlAction::ToggleIslandDodge),
+            (tr(lang, "Barra superior macOS Tahoe (auto-oculta al maximizar)", "macOS Tahoe Top Menu Bar (auto-hides on maximize)"), cfg.show_menu_bar, ControlAction::ToggleShowMenuBar),
             (tr(lang, "OSD Liquid Glass (Bloq Mayús, Modo Juego y Enfoque)", "Liquid Glass OSD HUD (Caps Lock, Game Mode & Focus)"), cfg.show_osd_hud, ControlAction::ToggleShowOsdHud),
             (tr(lang, "Expandir Isla automáticamente al pasar el ratón", "Auto-expand Island on hover"), cfg.island_expand_on_hover, ControlAction::ToggleIslandHover),
             (tr(lang, "Subir / bajar volumen con la rueda sobre la Isla", "Scroll mouse wheel over Island for Master Volume"), cfg.island_scroll_volume, ControlAction::ToggleIslandScrollVol),
             (tr(lang, "Avisos en vivo al conectar / desconectar cargador", "Show live charging / battery status alerts"), cfg.island_show_charging_alerts, ControlAction::ToggleIslandCharging),
         ];
         for (i, (lbl, checked, act)) in island_rows.into_iter().enumerate() {
-            let rh = 30.0;
+            let rh = 26.0;
             if i > 0 {
                 self.draw_row_divider(d2d, c.left, gy, w);
             }
@@ -2460,4 +2514,51 @@ impl SettingsWindow {
     }
 
 
+}
+
+/// Renders an authentic Apple macOS Tahoe 6-hue multicolor rainbow spectrum wheel swatch!
+fn draw_rainbow_swatch_wheel(
+    d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    cx: f32,
+    cy: f32,
+    r: f32,
+) {
+    let hues: &[(f32, [u8; 3])] = &[
+        (0.0, [255, 69, 58]),
+        (1.047, [255, 159, 10]),
+        (2.094, [255, 214, 10]),
+        (3.141, [48, 209, 88]),
+        (4.188, [56, 189, 248]),
+        (5.235, [191, 90, 242]),
+    ];
+    if let Some(base) = solid_brush(d2d, rgba(38, 44, 62, 1.0)) {
+        unsafe {
+            d2d.FillEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r, radiusY: r },
+                &base,
+            );
+        }
+    }
+    let orbit = r * 0.48;
+    let lobe = r * 0.54;
+    for &(ang, [cr, cg, cb]) in hues {
+        let px = cx + ang.cos() * orbit;
+        let py = cy + ang.sin() * orbit;
+        if let Some(b) = solid_brush(d2d, rgba(cr, cg, cb, 0.94)) {
+            unsafe {
+                d2d.FillEllipse(
+                    &D2D1_ELLIPSE { point: D2D_POINT_2F { x: px, y: py }, radiusX: lobe, radiusY: lobe },
+                    &b,
+                );
+            }
+        }
+    }
+    if let Some(core) = solid_brush(d2d, rgba(255, 255, 255, 0.92)) {
+        unsafe {
+            d2d.FillEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r * 0.28, radiusY: r * 0.28 },
+                &core,
+            );
+        }
+    }
 }

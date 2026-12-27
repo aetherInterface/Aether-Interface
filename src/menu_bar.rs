@@ -142,7 +142,7 @@ impl MenuBarWindow {
                 hide_progress: 0.0,
                 reveal_until: None,
                 last_frame: Instant::now(),
-                active_app: "Finder".to_string(),
+                active_app: "Escritorio".to_string(),
                 last_minute: 99,
                 last_state_key: (255, false, false, 255),
                 mouse_local: None,
@@ -538,7 +538,7 @@ impl MenuBarWindow {
 
         // Bold Active Application Name
         let app_txt = if self.active_app.trim().is_empty() {
-            "Aether Finder".to_string()
+            tr(cfg.language, "Explorador", "Explorer").to_string()
         } else {
             self.active_app.clone()
         };
@@ -767,7 +767,7 @@ impl MenuBarWindow {
                     }
                     BarHit::FileMenu => {
                         let items = vec![
-                            GlassMenuItem::item(1, tr(lang, "Nueva ventana de Finder", "New Finder Window")).with_shortcut("Win+E"),
+                            GlassMenuItem::item(1, tr(lang, "Nueva ventana del Explorador", "New Explorer Window")).with_shortcut("Win+E"),
                             GlassMenuItem::item(2, tr(lang, "Nueva pestaña / ventana", "New Window")).with_shortcut("Ctrl+N"),
                             GlassMenuItem::separator(),
                             GlassMenuItem::item(3, tr(lang, "Captura Studio (PNG)", "Studio Screenshot")).with_shortcut("Ctrl+Alt+P"),
@@ -834,7 +834,7 @@ impl MenuBarWindow {
                     }
                     BarHit::GoMenu => {
                         let items = vec![
-                            GlassMenuItem::item(1, "Aether Finder").with_shortcut("Win+E"),
+                            GlassMenuItem::item(1, tr(lang, "Explorador de archivos", "File Explorer")).with_shortcut("Win+E"),
                             GlassMenuItem::item(2, "Launchpad").with_shortcut("Win"),
                             GlassMenuItem::item(3, "Spotlight").with_shortcut("Alt+Space"),
                             GlassMenuItem::separator(),

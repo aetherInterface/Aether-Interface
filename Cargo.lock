@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aether-interface"
-version = "4.0.1"
+version = "4.1.0"
 dependencies = [
  "serde",
  "serde_json",

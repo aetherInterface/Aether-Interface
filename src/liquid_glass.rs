@@ -285,9 +285,11 @@ pub fn capture_screen_region_blurred(
         let _ = ReleaseDC(HWND::default(), screen_dc);
 
         let raw = raw_copy?;
-        // 4x box downsample -> ~12x faster (< 1.5 ms total) & even creamier optical Gaussian blur!
+        // 4x box downsample -> ~12x faster (< 1.5 ms total) & creamy optical Gaussian blur!
+        // Map slider 0..1 to 0.38..1.0 so background text always refracts into readable glass.
+        let eff_blur = 0.38 + blur_strength.clamp(0.0, 1.0) * 0.62;
         let (dw, dh, small) = downsample_box(&raw, w, h, 4);
-        let blurred = blur_and_boost_pbgra(&small, dw, dh, blur_strength, 1.18);
+        let blurred = blur_and_boost_pbgra(&small, dw, dh, eff_blur, 1.18);
         Some((dw, dh, blurred))
     }
 }
@@ -438,12 +440,13 @@ impl WallpaperGlassCache {
         force: bool,
     ) -> bool {
         let blur_q = (glass_blur.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let eff_blur = 0.36 + glass_blur.clamp(0.0, 1.0) * 0.64;
         let blur_changed = blur_q != self.cached_blur_q;
 
         // Fast path: if only blur slider moved and we already have `sharp_pbgra`, reblur in ~0.35 ms!
         if !force && blur_changed && !self.sharp_pbgra.is_empty() && self.width > 0 && self.height > 0 {
             self.blurred_pbgra =
-                blur_and_boost_pbgra(&self.sharp_pbgra, self.width, self.height, glass_blur, 1.20);
+                blur_and_boost_pbgra(&self.sharp_pbgra, self.width, self.height, eff_blur, 1.20);
             self.cached_blur_q = blur_q;
             self.version = self.version.wrapping_add(1);
             return true;
@@ -489,7 +492,7 @@ impl WallpaperGlassCache {
         }
 
         self.blurred_pbgra =
-            blur_and_boost_pbgra(&self.sharp_pbgra, self.width, self.height, glass_blur, 1.20);
+            blur_and_boost_pbgra(&self.sharp_pbgra, self.width, self.height, eff_blur, 1.20);
         self.cached_blur_q = blur_q;
         self.version = self.version.wrapping_add(1);
         true
@@ -645,19 +648,20 @@ pub fn draw_liquid_glass_capsule(
             },
         )
     } else if light_mode {
-        let base_a = if has_backdrop { 0.30 + op * 0.56 } else { 0.72 + op * 0.24 };
+        let base_a = if has_backdrop { 0.44 + op * 0.48 } else { 0.74 + op * 0.22 };
         (
-            rgba(255, 255, 255, (base_a + 0.10 + hov_boost).min(0.95)),
-            rgba(232, 238, 250, (base_a + hov_boost * 0.5).min(0.92)),
+            rgba(255, 255, 255, (base_a + 0.08 + hov_boost).min(0.96)),
+            rgba(232, 238, 250, (base_a + hov_boost * 0.5).min(0.94)),
         )
     } else {
-        let base_a = if has_backdrop { 0.14 + op * 0.68 } else { 0.64 + op * 0.30 };
+        // Balanced Tahoe dark Liquid Glass: refracts vibrant blurred backdrop while keeping crisp text contrast!
+        let base_a = if has_backdrop { 0.34 + op * 0.56 } else { 0.66 + op * 0.28 };
         let tr = (24.0 + ar as f32 * 0.08).min(255.0) as u8;
         let tg = (28.0 + ag as f32 * 0.08).min(255.0) as u8;
         let tb = (38.0 + ab as f32 * 0.10).min(255.0) as u8;
         (
-            rgba(tr, tg, tb, (base_a + hov_boost).min(0.93)),
-            rgba(12, 14, 22, (base_a + 0.09 + hov_boost * 0.5).min(0.95)),
+            rgba(tr, tg, tb, (base_a + hov_boost).min(0.94)),
+            rgba(12, 14, 22, (base_a + 0.10 + hov_boost * 0.5).min(0.96)),
         )
     };
 

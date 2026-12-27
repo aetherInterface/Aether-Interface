@@ -140,11 +140,13 @@ enum ControlAction {
     AddCustomApp,
 
     ToggleShowIsland,
+    ToggleIslandDodge,
     ToggleShowMenuBar,
     ToggleShowOsdHud,
     ToggleIslandHover,
     ToggleIslandScrollVol,
     ToggleIslandCharging,
+    ResetLiquidGlass,
     ToggleSiriEnabled,
     ToggleSiriWakeWord,
     SetSiriSensitivity(u8),
@@ -1237,6 +1239,16 @@ impl SettingsWindow {
                         }
 
                         ControlAction::ToggleShowIsland => actions.push(AppAction::ToggleIsland),
+                        ControlAction::ToggleIslandDodge => {
+                            cfg.island_dodge_windows = !cfg.island_dodge_windows;
+                            cfg.save();
+                        }
+                        ControlAction::ResetLiquidGlass => {
+                            cfg.glass_blur = 0.62;
+                            cfg.glass_opacity = 0.22;
+                            cfg.save();
+                            actions.push(AppAction::ApplyLiquidGlassStyle);
+                        }
                         ControlAction::ToggleShowMenuBar => {
                             cfg.show_menu_bar = !cfg.show_menu_bar;
                             cfg.save();

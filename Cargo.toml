@@ -1,6 +1,6 @@
 [package]
 name = "aether-interface"
-version = "4.0.1"
+version = "4.1.0"
 edition = "2021"
 description = "Native 240Hz Windows 10/11 macOS 26 Tahoe Liquid Glass Studio Shell with Real-Time Optical Backdrop Blur, Detached Liquid Glass Control Center, Full-Width Tahoe Menu Bar, Transparent/Dark/Tinted Icon Styles, Multi-Window Fan Carousel, Spotlight 7.0, Aether Finder, iPhone Multi-Monitor Lock Screen & 13 Widgets"
 

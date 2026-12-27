@@ -369,11 +369,35 @@ pub fn configured() -> bool {
     !disabled_path().exists() && load_backup().ok().flatten().is_some()
 }
 
-/// Disable automatic re-registration until the user explicitly enables it again.
+/// Permanently unregisters any Aether Finder HKCU folder/drive verbs and restores native Windows File Explorer.
 pub fn disable() -> Result<(), String> {
-    std::fs::write(disabled_path(), b"disabled").map_err(|e| e.to_string())?;
-    if let Some(backup) = load_backup()? {
-        restore(&backup)?;
+    let _ = std::fs::write(disabled_path(), b"disabled");
+    if let Ok(Some(backup)) = load_backup() {
+        let _ = restore(&backup);
+    }
+    // Even if backup file was moved or missing after an upgrade, force-clean any leftover Aether Finder HKCU entries!
+    #[cfg(not(test))]
+    let is_isolated_test = false;
+    #[cfg(test)]
+    let is_isolated_test = std::env::var_os("AETHER_FINDER_REGISTRY_TEST").is_some();
+    if !is_isolated_test {
+        if let Ok(Some(v)) = read(RUN, AGENT_NAME) {
+            if text(&v).map(|s| s.to_lowercase().contains("aether-interface")).unwrap_or(false) {
+                let _ = remove_value(RUN, AGENT_NAME);
+            }
+        }
+        for root in ROOTS {
+            if read(root, "").ok().flatten().as_ref().and_then(text).as_deref() == Some(VERB) {
+                let _ = remove_value(root, "");
+            }
+            if owned(root).unwrap_or(false) {
+                let verb = verb_path(root);
+                unsafe {
+                    let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(wide(&verb).as_ptr()));
+                }
+            }
+        }
+        notify();
     }
     set_active(false);
     Ok(())
