@@ -1115,6 +1115,7 @@ fn is_any_dirty() -> bool {
                         || a.menu_bar.is_dirty()
                         || a.tray_capsule.is_dirty()
                         || a.island.is_dirty()
+                        || a.alt_tab.is_dirty()
                         || a.finder.is_dirty()
                 })
             })
@@ -1246,7 +1247,7 @@ unsafe extern "system" fn host_wnd_proc(
                                 if app.alt_tab.visible {
                                     app.alt_tab.cancel();
                                 } else {
-                                    app.alt_tab.step(app.own_pid, false, true, app.cfg.alttab_live_previews);
+                                    app.alt_tab.step_dir(app.own_pid, 0, true, app.cfg.alttab_live_previews);
                                 }
                             }
                             13 => app.pending_actions.push(AppAction::ToggleControlCenter),
@@ -1432,8 +1433,12 @@ unsafe extern "system" fn host_wnd_proc(
                         app.power_dialog.close();
                         app.dock_preview.close();
                         app.tray_capsule.close_popover();
-                        app.alt_tab
-                            .step(app.own_pid, wparam.0 != 0, false, app.cfg.alttab_live_previews);
+                        app.alt_tab.step_dir(
+                            app.own_pid,
+                            wparam.0 as u8,
+                            false,
+                            app.cfg.alttab_live_previews,
+                        );
                     }
                 }
             });

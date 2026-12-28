@@ -42,10 +42,13 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetLastInputInfo, IsWindowEnabled, SendInput, SetActiveWindow, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, VK_MENU,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{
@@ -57,14 +60,14 @@ use windows::Win32::UI::Shell::{
     SHFILEOPSTRUCTW, SHQUERYRBINFO, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, ClipCursor, EnumChildWindows, EnumWindows, FindWindowExW, FindWindowW,
-    GetAncestor, GetClassNameW, GetClipCursor, GetForegroundWindow, GetLayeredWindowAttributes,
-    GetWindow, GetWindowLongPtrW, GetWindowLongW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM,
-    HWND_TOP, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_GETWORKAREA,
-    SPI_SETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE,
+    AllowSetForegroundWindow, BringWindowToTop, ClipCursor, EnumChildWindows, EnumWindows,
+    FindWindowExW, FindWindowW, GetAncestor, GetClassNameW, GetClipCursor, GetForegroundWindow,
+    GetLastActivePopup, GetLayeredWindowAttributes, GetWindow, GetWindowLongPtrW, GetWindowLongW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+    IsZoomed, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SwitchToThisWindow, SystemParametersInfoW,
+    ASFW_ANY, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_TOP,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
     SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW,
     WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
@@ -2298,10 +2301,61 @@ pub struct OpenWindowInfo {
     pub exe_path: String,
 }
 
-pub fn collect_open_windows(own_pid: u32) -> Vec<OpenWindowInfo> {
+/// Pure MRU window-ordering helper for `Alt + Tab` & Mission Control.
+///
+/// Guarantees:
+/// 1. The active foreground window (if present) is ALWAYS moved to index `0` (`fg_is_first = true`).
+/// 2. Non-minimized normal windows come immediately after in exact `EnumWindows` MRU Z-order
+///    (so non-focused `WS_EX_TOPMOST` overlays/PiP never hijack index `1`!).
+/// 3. Non-focused topmost windows follow normal windows, and minimized (`IsIconic`) windows go last.
+fn sort_open_windows_mru(
+    mut entries: Vec<(OpenWindowInfo, bool, bool)>,
+    fg_candidates: &[isize],
+) -> (Vec<OpenWindowInfo>, bool) {
+    let mut fg_entry: Option<OpenWindowInfo> = None;
+    for &cand in fg_candidates {
+        if cand == 0 {
+            continue;
+        }
+        if let Some(pos) = entries.iter().position(|(w, _, _)| w.hwnd == cand) {
+            fg_entry = Some(entries.remove(pos).0);
+            break;
+        }
+    }
+
+    let mut normal = Vec::with_capacity(entries.len());
+    let mut topmost = Vec::new();
+    let mut minimized = Vec::new();
+    for (w, is_topmost, is_iconic) in entries {
+        if is_iconic {
+            minimized.push(w);
+        } else if is_topmost {
+            topmost.push(w);
+        } else {
+            normal.push(w);
+        }
+    }
+
+    let fg_is_first = fg_entry.is_some();
+    let mut out = Vec::with_capacity(
+        normal.len() + topmost.len() + minimized.len() + usize::from(fg_is_first),
+    );
+    if let Some(fg) = fg_entry {
+        out.push(fg);
+    }
+    out.extend(normal);
+    out.extend(topmost);
+    out.extend(minimized);
+    (out, fg_is_first)
+}
+
+/// Collects user-visible top-level application windows in true MRU order.
+/// Returns `(windows, fg_is_first)` where `fg_is_first` is `true` when `windows[0]`
+/// is the currently focused foreground window.
+pub fn collect_open_windows_ordered(own_pid: u32) -> (Vec<OpenWindowInfo>, bool) {
     struct Ctx {
         own_pid: u32,
-        out: Vec<OpenWindowInfo>,
+        out: Vec<(OpenWindowInfo, bool, bool)>,
     }
     unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &mut *(lparam.0 as *mut Ctx);
@@ -2326,14 +2380,47 @@ pub fn collect_open_windows(own_pid: u32) -> Vec<OpenWindowInfo> {
         if cloaked != 0 {
             return BOOL(1);
         }
+        let mut cbuf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cbuf) as usize;
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cbuf[..clen]);
+            if matches!(
+                cls.as_str(),
+                "Progman"
+                    | "WorkerW"
+                    | "WPWorkerW"
+                    | "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Windows.UI.Core.CoreWindow"
+                    | "ApplicationManager_ImmersiveShellWindow"
+                    | "Xaml_WindowedPopupClass"
+                    | "ForegroundStaging"
+                    | "MultitaskingViewFrame"
+                    | "TaskListThumbnailWnd"
+            ) {
+                return BOOL(1);
+            }
+        }
         let mut tbuf = [0u16; 256];
         let tlen = GetWindowTextW(hwnd, &mut tbuf) as usize;
         if tlen == 0 {
             return BOOL(1);
         }
         let title = String::from_utf16_lossy(&tbuf[..tlen]);
-        if title == "Program Manager" {
+        if matches!(
+            title.as_str(),
+            "Program Manager" | "Windows Input Experience" | "Default IME" | "MSCTFIME UI"
+        ) {
             return BOOL(1);
+        }
+        let is_iconic = IsIconic(hwnd).as_bool();
+        if !is_iconic {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok()
+                && ((rc.right - rc.left) <= 1 || (rc.bottom - rc.top) <= 1)
+            {
+                return BOOL(1);
+            }
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -2344,12 +2431,17 @@ pub fn collect_open_windows(own_pid: u32) -> Vec<OpenWindowInfo> {
             return BOOL(1);
         };
         let app_name = friendly_app_name(&exe_path);
-        ctx.out.push(OpenWindowInfo {
-            hwnd: hwnd.0 as isize,
-            title,
-            app_name,
-            exe_path,
-        });
+        let is_topmost = (ex & WS_EX_TOPMOST.0) != 0;
+        ctx.out.push((
+            OpenWindowInfo {
+                hwnd: hwnd.0 as isize,
+                title,
+                app_name,
+                exe_path,
+            },
+            is_topmost,
+            is_iconic,
+        ));
         BOOL(1)
     }
 
@@ -2357,21 +2449,116 @@ pub fn collect_open_windows(own_pid: u32) -> Vec<OpenWindowInfo> {
         own_pid,
         out: Vec::new(),
     };
-    unsafe {
+    let fg_candidates = unsafe {
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut _ as isize));
-    }
-    ctx.out
+        let fg_raw = GetForegroundWindow();
+        let fg_root = if !fg_raw.0.is_null() {
+            let r = GetAncestor(fg_raw, GA_ROOT);
+            if !r.0.is_null() { r } else { fg_raw }
+        } else {
+            HWND::default()
+        };
+        let fg_owner = if !fg_root.0.is_null() {
+            GetWindow(fg_root, GW_OWNER).unwrap_or_default()
+        } else {
+            HWND::default()
+        };
+        [fg_root.0 as isize, fg_owner.0 as isize, fg_raw.0 as isize]
+    };
+
+    sort_open_windows_mru(ctx.out, &fg_candidates)
 }
 
+pub fn collect_open_windows(own_pid: u32) -> Vec<OpenWindowInfo> {
+    collect_open_windows_ordered(own_pid).0
+}
+
+/// Reliably brings `hwnd_val` to the foreground, overcoming Windows' Foreground Lock
+/// even when invoked from a `WS_EX_NOACTIVATE` overlay (`Alt + Tab`, Dock, Mission Control).
 pub fn focus_window_hwnd(hwnd_val: isize) {
+    unclip_cursor_if_stuck();
     let hwnd = HWND(hwnd_val as *mut _);
     unsafe {
-        if IsWindow(hwnd).as_bool() {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        // If the target app has an active modal dialog (e.g. Open/Save), focus that popup directly.
+        let mut target = hwnd;
+        let popup = GetLastActivePopup(hwnd);
+        if !popup.0.is_null()
+            && popup != hwnd
+            && IsWindowVisible(popup).as_bool()
+            && IsWindowEnabled(popup).as_bool()
+        {
+            target = popup;
+        }
+
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+
+        let fg = GetForegroundWindow();
+        if fg == target && !IsIconic(target).as_bool() {
+            let _ = BringWindowToTop(target);
+            return;
+        }
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(target, None);
+
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_tgt = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = BringWindowToTop(target);
+        let _ = SetWindowPos(
+            target,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        let ok = SetForegroundWindow(target).as_bool();
+        let _ = SetActiveWindow(target);
+
+        if attached_tgt {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+
+        // Reliable Win32 fallback if Windows Foreground Lock still held back activation.
+        if !ok || GetForegroundWindow() != target {
+            SwitchToThisWindow(target, true);
+            if GetForegroundWindow() != target {
+                // Silent extended Alt key-up grants a foreground token without activating app menus!
+                let unlock = [INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VK_MENU,
+                            dwFlags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP,
+                            ..Default::default()
+                        },
+                    },
+                }];
+                let _ = SendInput(&unlock, std::mem::size_of::<INPUT>() as i32);
+                let _ = BringWindowToTop(target);
+                let _ = SetForegroundWindow(target);
             }
-            let _ = BringWindowToTop(hwnd);
-            let _ = SetForegroundWindow(hwnd);
         }
     }
 }
@@ -3139,5 +3326,33 @@ mod tests {
             format_studio_capture_filename(&st),
             "Aether_Capture_20261222_090504.png"
         );
+    }
+
+    #[test]
+    fn sort_open_windows_mru_puts_foreground_first_and_topmost_after_normal() {
+        let mk = |id: isize, name: &str| OpenWindowInfo {
+            hwnd: id,
+            title: name.into(),
+            app_name: name.into(),
+            exe_path: format!("C:\\{}.exe", name),
+        };
+        // Simulate EnumWindows order: Topmost PiP first, then active Antigravity, Chrome, minimized Discord
+        let raw = vec![
+            (mk(10, "PiP"), true, false),
+            (mk(20, "Antigravity"), false, false),
+            (mk(30, "Chrome"), false, false),
+            (mk(40, "Discord"), false, true),
+        ];
+        let (ordered, fg_first) = sort_open_windows_mru(raw.clone(), &[20]);
+        assert!(fg_first);
+        let ids: Vec<isize> = ordered.iter().map(|w| w.hwnd).collect();
+        // Antigravity (fg) -> Chrome (previous normal!) -> PiP (non-fg topmost) -> Discord (minimized)
+        assert_eq!(ids, vec![20, 30, 10, 40]);
+
+        // When Desktop/Aether is foreground (not in list): fg_first == false, Chrome/Antigravity first!
+        let (ordered_desk, fg_desk) = sort_open_windows_mru(raw, &[999]);
+        assert!(!fg_desk);
+        let ids_desk: Vec<isize> = ordered_desk.iter().map(|w| w.hwnd).collect();
+        assert_eq!(ids_desk, vec![20, 30, 10, 40]);
     }
 }

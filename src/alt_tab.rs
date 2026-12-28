@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::Dwm::{
@@ -13,14 +13,15 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, CreateSolidBrush, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LMENU, VK_RMENU};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_LMENU, VK_MENU, VK_RMENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, IsIconic, IsWindow,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_RESTORE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsIconic, IsWindow, LoadCursorW,
+    PostMessageW, RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig};
@@ -32,8 +33,8 @@ use crate::gfx::{
 };
 use crate::hooks::ShellHooks;
 use crate::shell::{
-    collect_open_windows, get_cursor_monitor_rect, get_dpi_scale, unclip_cursor_if_stuck,
-    OpenWindowInfo,
+    collect_open_windows_ordered, focus_window_hwnd, get_cursor_monitor_rect, get_dpi_scale,
+    unclip_cursor_if_stuck, OpenWindowInfo,
 };
 
 const ALTTAB_CLASS: &str = "AetherMacAltTabWnd";
@@ -86,6 +87,7 @@ pub struct AltTabSwitcher {
 
     pub visible: bool,
     pub dirty: bool,
+    pending_show: bool,
     live_mode: bool,
     fade_alpha: f32,
     opened_at: Instant,
@@ -98,6 +100,9 @@ pub struct AltTabSwitcher {
     sel_anim_y: f32,
     sel_anim_init: bool,
     mouse_local: Option<(f32, f32)>,
+    open_cursor_screen: Option<(i32, i32)>,
+    mouse_hover_unlocked: bool,
+    last_hover_sig: (Option<usize>, Option<usize>, bool),
     hits: Vec<(D2D_RECT_F, AltTabHit)>,
     icons: HashMap<String, ID2D1Bitmap>,
     thumb_hosts: Vec<Option<LiveThumbHost>>,
@@ -164,6 +169,7 @@ impl AltTabSwitcher {
                 h_px: 186,
                 visible: false,
                 dirty: false,
+                pending_show: false,
                 live_mode: true,
                 fade_alpha: 1.0,
                 opened_at: Instant::now(),
@@ -175,6 +181,9 @@ impl AltTabSwitcher {
                 sel_anim_y: 0.0,
                 sel_anim_init: false,
                 mouse_local: None,
+                open_cursor_screen: None,
+                mouse_hover_unlocked: false,
+                last_hover_sig: (None, None, false),
                 hits: Vec::new(),
                 icons: HashMap::new(),
                 thumb_hosts: Vec::new(),
@@ -182,19 +191,41 @@ impl AltTabSwitcher {
         }
     }
 
+    pub fn is_dirty(&self) -> bool {
+        self.visible && self.dirty
+    }
+
     pub fn is_animating(&self) -> bool {
         if !self.visible {
             return false;
         }
-        if self.fade_alpha < 0.995 {
+        if self.pending_show || self.fade_alpha < 0.995 {
             return true;
         }
         let (tx, ty) = self.tile_origin(self.selected);
         (tx - self.sel_anim_x).abs() > 0.4 || (ty - self.sel_anim_y).abs() > 0.4
     }
 
-    /// Opens the switcher (or steps selection if already open).
-    pub fn step(&mut self, own_pid: u32, reverse: bool, manual_preview: bool, live_previews: bool) {
+    fn lock_mouse_hover_to_cursor(&mut self) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt).is_ok() } {
+            self.open_cursor_screen = Some((pt.x, pt.y));
+        } else {
+            self.open_cursor_screen = None;
+        }
+        self.mouse_hover_unlocked = false;
+    }
+
+    /// Opens the switcher (or steps selection in 4 directions if already open).
+    /// `dir`: `0` = next (Tab / Right), `1` = prev (Shift+Tab / Left), `2` = down, `3` = up.
+    pub fn step_dir(
+        &mut self,
+        own_pid: u32,
+        dir: u8,
+        manual_preview: bool,
+        live_previews: bool,
+    ) {
+        let reverse = dir == 1;
         if !self.visible {
             self.live_mode = live_previews;
             let max_items = if self.live_mode {
@@ -202,32 +233,50 @@ impl AltTabSwitcher {
             } else {
                 COMPACT_MAX_ITEMS
             };
-            let mut wins = collect_open_windows(own_pid);
+            let (mut wins, fg_is_first) = collect_open_windows_ordered(own_pid);
             wins.truncate(max_items);
             if wins.is_empty() {
                 ShellHooks::set_alttab_active(false);
                 return;
             }
+            let initial_sel = initial_alttab_index(wins.len(), fg_is_first, reverse);
+
+            // Instant `< 2 ms` quick-tap fast path: if the user ALREADY released Alt before the
+            // main thread processed WM_ALTTAB_STEP, switch directly with 0 window creation & 0 flash!
+            if !manual_preview && !ShellHooks::is_alttab_active() {
+                focus_window_hwnd(wins[initial_sel].hwnd);
+                return;
+            }
+
             unclip_cursor_if_stuck();
+            if manual_preview {
+                ShellHooks::set_alttab_manual_preview(true);
+            }
             self.windows = wins;
-            self.selected = if self.windows.len() > 1 {
-                if reverse {
-                    self.windows.len() - 1
-                } else {
-                    1
-                }
-            } else {
-                0
-            };
+            self.selected = initial_sel;
             self.manual_preview = manual_preview;
-            self.visible = true;
-            self.fade_alpha = 0.14;
+            self.fade_alpha = 0.22;
             self.sel_anim_init = false;
             self.mouse_local = None;
+            self.last_hover_sig = (None, None, false);
+            self.lock_mouse_hover_to_cursor();
             self.opened_at = Instant::now();
             self.last_anim = Instant::now();
-            self.layout_window();
-            self.rebuild_live_thumbnails();
+
+            // Compute layout & capture live blurred screen BEFORE revealing `self.hwnd`!
+            self.layout_window(false);
+
+            // Re-check quick tap right after backdrop capture so we never flash a 1-frame window.
+            if !manual_preview && !ShellHooks::is_alttab_active() {
+                let target = self.windows[self.selected].hwnd;
+                self.windows.clear();
+                self.backdrop_pixels = None;
+                focus_window_hwnd(target);
+                return;
+            }
+
+            self.visible = true;
+            self.pending_show = true;
             self.dirty = true;
         } else {
             let n = self.windows.len();
@@ -235,11 +284,9 @@ impl AltTabSwitcher {
                 self.cancel();
                 return;
             }
-            if reverse {
-                self.selected = (self.selected + n - 1) % n;
-            } else {
-                self.selected = (self.selected + 1) % n;
-            }
+            let (cols, _) = self.grid_dims();
+            self.selected = step_grid_index(self.selected, n, cols, dir);
+            self.lock_mouse_hover_to_cursor();
             self.dirty = true;
         }
     }
@@ -251,7 +298,7 @@ impl AltTabSwitcher {
         let target = self.windows.get(self.selected).map(|w| w.hwnd);
         self.close_internal();
         if let Some(raw) = target {
-            focus_window_cleanly(raw);
+            focus_window_hwnd(raw);
         }
     }
 
@@ -281,7 +328,7 @@ impl AltTabSwitcher {
             if self.selected >= self.windows.len() {
                 self.selected = self.windows.len() - 1;
             }
-            self.layout_window();
+            self.layout_window(true);
             self.rebuild_live_thumbnails();
             self.dirty = true;
         }
@@ -396,8 +443,12 @@ impl AltTabSwitcher {
     fn close_internal(&mut self) {
         self.destroy_thumbnails();
         self.visible = false;
+        self.pending_show = false;
         self.manual_preview = false;
         self.mouse_local = None;
+        self.open_cursor_screen = None;
+        self.mouse_hover_unlocked = false;
+        self.last_hover_sig = (None, None, false);
         self.hits.clear();
         self.windows.clear();
         self.icons.clear(); // 0.00 MB RAM while closed!
@@ -467,7 +518,7 @@ impl AltTabSwitcher {
         }
     }
 
-    fn layout_window(&mut self) {
+    fn layout_window(&mut self, show_immediately: bool) {
         let mon = get_cursor_monitor_rect();
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
@@ -500,6 +551,11 @@ impl AltTabSwitcher {
             0.64,
         );
         unsafe {
+            let flags = if show_immediately {
+                SWP_NOACTIVATE | SWP_SHOWWINDOW
+            } else {
+                SWP_NOACTIVATE
+            };
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
@@ -507,9 +563,11 @@ impl AltTabSwitcher {
                 y,
                 w_px as i32,
                 h_px as i32,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                flags,
             );
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            if show_immediately {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
         }
     }
 
@@ -518,14 +576,39 @@ impl AltTabSwitcher {
             return;
         }
 
-        if !self.manual_preview && self.opened_at.elapsed() >= Duration::from_millis(75) {
-            let alt_held = unsafe {
-                (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0
-                    || (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0
-            };
-            if !alt_held {
+        if !self.manual_preview {
+            // Immediate commit if the dedicated hook thread already saw Alt release.
+            if !ShellHooks::is_alttab_active() {
                 self.commit();
                 return;
+            }
+            // Safety fallback if Alt release was missed by an elevated window (e.g. UAC / Task Manager).
+            if self.opened_at.elapsed() >= Duration::from_millis(40) {
+                let alt_held = unsafe {
+                    (GetAsyncKeyState(VK_LMENU.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_RMENU.0 as i32) as u16 & 0x8000) != 0
+                        || (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0
+                };
+                if !alt_held {
+                    self.commit();
+                    return;
+                }
+            }
+        } else if self.opened_at.elapsed() >= Duration::from_millis(200) {
+            // In manual preview mode, clicking anywhere outside dismisses cleanly.
+            let lbtn = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+            if lbtn {
+                let mut pt = POINT::default();
+                if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                    let inside = pt.x >= self.win_x
+                        && pt.x <= self.win_x + self.w_px as i32
+                        && pt.y >= self.win_y
+                        && pt.y <= self.win_y + self.h_px as i32;
+                    if !inside {
+                        self.cancel();
+                        return;
+                    }
+                }
             }
         }
 
@@ -782,7 +865,11 @@ impl AltTabSwitcher {
                 );
 
                 // Fallback visual inside the well when window is minimized (no live DWM host)
-                let has_live = self.thumb_hosts.get(i).and_then(|o| o.as_ref()).is_some();
+                let has_live = if self.pending_show {
+                    unsafe { !IsIconic(HWND(w.hwnd as *mut _)).as_bool() }
+                } else {
+                    self.thumb_hosts.get(i).and_then(|o| o.as_ref()).is_some()
+                };
                 if !has_live {
                     let cx = (slot_r.left + slot_r.right) * 0.5;
                     let cy = (slot_r.top + slot_r.bottom) * 0.5 - 8.0;
@@ -930,6 +1017,25 @@ impl AltTabSwitcher {
             let a = (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8;
             s.end_draw_and_present_alpha(gfx, a);
         }
+
+        if self.pending_show {
+            self.pending_show = false;
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    self.win_x,
+                    self.win_y,
+                    self.w_px as i32,
+                    self.h_px as i32,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            if self.live_mode {
+                self.rebuild_live_thumbnails();
+            }
+        }
     }
 
     pub fn handle_message(&mut self, msg: u32, _wparam: WPARAM, lparam: LPARAM) {
@@ -939,19 +1045,56 @@ impl AltTabSwitcher {
         let (tw, th, _, _) = self.tile_dims();
         match msg {
             WM_MOUSEMOVE => {
+                // Ignore stationary/synthetic WM_MOUSEMOVE until the user physically moves the cursor > 6px
+                // so a resting mouse near screen center NEVER steals keyboard Alt+Tab selection!
+                if !self.mouse_hover_unlocked {
+                    let mut pt = POINT::default();
+                    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+                        if let Some((ox, oy)) = self.open_cursor_screen {
+                            if (pt.x - ox).abs() <= 6 && (pt.y - oy).abs() <= 6 {
+                                return;
+                            }
+                        }
+                    }
+                    self.mouse_hover_unlocked = true;
+                }
                 let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 let ly = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32 / self.dpi_scale;
                 self.mouse_local = Some((lx, ly));
+                let mut hov_tile = None;
+                let mut hov_close = None;
                 for i in 0..self.windows.len() {
                     let (tx, ty) = self.tile_origin(i);
                     if lx >= tx && lx <= tx + tw && ly >= ty && ly <= ty + th {
+                        hov_tile = Some(i);
+                        if lx >= tx + tw - 24.0
+                            && lx <= tx + tw - 7.0
+                            && ly >= ty + 7.0
+                            && ly <= ty + 24.0
+                        {
+                            hov_close = Some(i);
+                        }
                         if self.selected != i {
                             self.selected = i;
+                            self.dirty = true;
                         }
                         break;
                     }
                 }
-                self.dirty = true;
+                let (_, ph) = self.panel_dims();
+                let (pw, _) = self.panel_dims();
+                let card_right = SHADOW_PAD + pw;
+                let card_bottom = SHADOW_PAD + ph;
+                let div_y = card_bottom - 42.0;
+                let hov_mode = lx >= card_right - 286.0
+                    && lx <= card_right - 188.0
+                    && ly >= div_y + 8.0
+                    && ly <= card_bottom - 9.0;
+                let sig = (hov_tile, hov_close, hov_mode);
+                if sig != self.last_hover_sig {
+                    self.last_hover_sig = sig;
+                    self.dirty = true;
+                }
             }
             WM_LBUTTONDOWN => {
                 let lx = (lparam.0 & 0xFFFF) as i16 as f32 / self.dpi_scale;
@@ -974,7 +1117,7 @@ impl AltTabSwitcher {
                         AltTabHit::ToggleLiveMode => {
                             self.live_mode = !self.live_mode;
                             self.sel_anim_init = false;
-                            self.layout_window();
+                            self.layout_window(true);
                             self.rebuild_live_thumbnails();
                             self.dirty = true;
                         }
@@ -1023,17 +1166,51 @@ fn fit_aspect_rect(dst_w: i32, dst_h: i32, src_w: i32, src_h: i32) -> RECT {
     }
 }
 
-fn focus_window_cleanly(raw_hwnd: isize) {
-    unclip_cursor_if_stuck();
-    unsafe {
-        let target = HWND(raw_hwnd as *mut _);
-        if IsWindow(target).as_bool() {
-            if IsIconic(target).as_bool() {
-                let _ = ShowWindow(target, SW_RESTORE);
+/// Computes the initial selected window index when `Alt + Tab` opens:
+/// - If `fg_is_first` (current foreground app is at index `0`), selects index `1` (or `len - 1` for `Shift+Tab`).
+/// - If Desktop / Aether was focused (`!fg_is_first`), selects index `0` (most recent app) directly!
+fn initial_alttab_index(len: usize, fg_is_first: bool, reverse: bool) -> usize {
+    if len <= 1 {
+        0
+    } else if reverse {
+        len - 1
+    } else if fg_is_first {
+        1
+    } else {
+        0
+    }
+}
+
+/// 4-way keyboard grid navigation (`0` = next, `1` = prev, `2` = down, `3` = up).
+fn step_grid_index(cur: usize, len: usize, cols: usize, dir: u8) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let cols = cols.max(1);
+    match dir {
+        1 => (cur + len - 1) % len,
+        2 => {
+            if cur + cols < len {
+                cur + cols
+            } else {
+                cur % cols
             }
-            let _ = BringWindowToTop(target);
-            let _ = SetForegroundWindow(target);
         }
+        3 => {
+            if cur >= cols {
+                cur - cols
+            } else {
+                let col = cur % cols;
+                let last_row = (len - 1) / cols;
+                let candidate = last_row * cols + col;
+                if candidate < len {
+                    candidate
+                } else {
+                    candidate.saturating_sub(cols)
+                }
+            }
+        }
+        _ => (cur + 1) % len,
     }
 }
 
@@ -1122,5 +1299,24 @@ mod tests {
         assert_eq!(short_exe_label(r"C:\Games\RocketLeague.exe", "x"), "Rocket League");
         assert_eq!(short_exe_label(r"C:\App\blender.exe", "x"), "Blender");
         assert_eq!(short_exe_label("", "Untitled"), "Untitled");
+    }
+
+    #[test]
+    fn alttab_initial_index_and_4way_grid_navigation() {
+        // Normal foreground app at 0 -> Alt+Tab selects 1; Shift+Tab selects last
+        assert_eq!(initial_alttab_index(4, true, false), 1);
+        assert_eq!(initial_alttab_index(4, true, true), 3);
+        // Desktop / Aether foreground -> Alt+Tab selects top MRU window 0!
+        assert_eq!(initial_alttab_index(4, false, false), 0);
+        assert_eq!(initial_alttab_index(1, true, false), 0);
+
+        // 6 windows in a 4-column grid: row 0 = [0,1,2,3], row 1 = [4,5]
+        assert_eq!(step_grid_index(1, 6, 4, 0), 2); // Right
+        assert_eq!(step_grid_index(0, 6, 4, 1), 5); // Left wrap
+        assert_eq!(step_grid_index(1, 6, 4, 2), 5); // Down into row 1
+        assert_eq!(step_grid_index(3, 6, 4, 2), 3); // Down wraps to top of col 3
+        assert_eq!(step_grid_index(5, 6, 4, 3), 1); // Up into row 0
+        assert_eq!(step_grid_index(1, 6, 4, 3), 5); // Up wraps to bottom of col 1
+        assert_eq!(step_grid_index(3, 6, 4, 3), 3); // Up stays on col 3 when row 1 has < 4 items
     }
 }
