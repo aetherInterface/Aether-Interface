@@ -113,7 +113,8 @@ use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
     apply_primary_work_area, capture_primary_screen_png_and_clipboard, cleanup_legacy_aether_cache, collect_open_windows,
     copy_text_to_clipboard, empty_recycle_bin, enforce_desktop_icons_hidden_if_enabled,
-    enforce_taskbar_hidden_if_enabled, focus_window_hwnd, foreground_top_bar_info,
+    enforce_taskbar_hidden_if_enabled, enforce_work_area_and_clamp_windows, focus_window_hwnd,
+    foreground_top_bar_info,
     get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
     is_foreground_true_fullscreen, launch_path, launch_snipping_tool,
     open_recycle_bin, query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
@@ -754,6 +755,14 @@ fn tick_frame(app: &mut AppState) -> bool {
             let (aname, ov_top) = foreground_top_bar_info(app.own_pid, app.menu_bar.bar_height_px());
             app.active_app_name = aname;
             app.overlap_top_bar = ov_top;
+            if app.cfg.show_menu_bar {
+                enforce_work_area_and_clamp_windows(
+                    app.own_pid,
+                    app.cfg.hide_taskbar && app.cfg.reclaim_work_area,
+                    app.menu_bar.reserved_top_px(&app.cfg),
+                    false,
+                );
+            }
         }
     }
 
@@ -901,7 +910,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.cfg,
         &live_snap,
         &app.active_app_name,
-        app.overlap_top_bar || app.mission_control.visible || app.launchpad.visible,
+        app.mission_control.visible || app.launchpad.visible,
         app.is_true_fullscreen,
         &app.wallpaper_glass,
         app.island.hwnd,
