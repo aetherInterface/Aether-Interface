@@ -21,11 +21,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
     VK_CONTROL,
 };
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW, SetWindowPos,
     ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, Language};
@@ -74,6 +78,7 @@ pub struct MenuBarWindow {
     w_dip: f32,
 
     pub visible: bool,
+    appbar_registered: bool,
     hidden_for_fs: bool,
     slid_hidden: bool,
     z_order_synced: bool,
@@ -136,6 +141,7 @@ impl MenuBarWindow {
                 h_px: (BAR_H_DIP * dpi).round() as u32,
                 w_dip: mw as f32 / dpi,
                 visible: cfg.show_menu_bar,
+                appbar_registered: false,
                 hidden_for_fs: false,
                 slid_hidden: false,
                 z_order_synced: false,
@@ -184,11 +190,53 @@ impl MenuBarWindow {
         self.dirty = true;
     }
 
+    fn register_or_update_appbar(&mut self) {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: WM_APP + 55,
+            uEdge: ABE_TOP,
+            rc: RECT {
+                left: self.mon_rect.left,
+                top: self.mon_rect.top,
+                right: self.mon_rect.right,
+                bottom: self.mon_rect.top + self.h_px as i32,
+            },
+            lParam: LPARAM(0),
+        };
+        unsafe {
+            if !self.appbar_registered && SHAppBarMessage(ABM_NEW, &mut abd) != 0 {
+                self.appbar_registered = true;
+            }
+            if self.appbar_registered {
+                let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                abd.rc.bottom = abd.rc.top + self.h_px as i32;
+                let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+            }
+        }
+    }
+
+    pub fn unregister_appbar(&mut self) {
+        if !self.appbar_registered {
+            return;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+        self.appbar_registered = false;
+    }
+
     pub fn sync_config(&mut self, cfg: &AppConfig) {
         let want = cfg.show_menu_bar;
         if want != self.visible {
             self.visible = want;
             if !want {
+                self.unregister_appbar();
                 self.surface = None;
                 self.backdrop_bmp = None;
                 unsafe {
@@ -217,6 +265,9 @@ impl MenuBarWindow {
 
         if let Some(s) = self.surface.as_mut() {
             let _ = s.resize_if_needed(w_px, h_px, dpi);
+        }
+        if self.visible {
+            self.register_or_update_appbar();
         }
         self.z_order_synced = false;
         let show_flag = if self.visible && !self.hidden_for_fs {
@@ -965,6 +1016,12 @@ unsafe extern "system" fn menu_bar_wnd_proc(
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+impl Drop for MenuBarWindow {
+    fn drop(&mut self) {
+        self.unregister_appbar();
     }
 }
 

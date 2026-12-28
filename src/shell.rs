@@ -43,9 +43,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::Shutdown::LockWorkStation;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount, GetTickCount64};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetLastInputInfo, IsWindowEnabled, SendInput, SetActiveWindow, INPUT,
-    INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO,
-    VK_LBUTTON, VK_MENU,
+    GetLastInputInfo, IsWindowEnabled, SendInput, SetActiveWindow, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, VK_MENU,
 };
 use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
@@ -68,10 +67,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SwitchToThisWindow, SystemParametersInfoW,
     ASFW_ANY, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_TOP,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION,
-    WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_THICKFRAME,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
+    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::config::{AppConfig, RecoveryState};
@@ -627,197 +625,6 @@ pub fn enforce_taskbar_hidden_if_enabled(enabled: bool) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
-    }
-}
-
-/// Pure geometry helper: computes the clamped `(new_y, new_h)` for a window on the primary monitor
-/// whose visible top edge intrudes above `bar_bottom` (`mon.top + top_bar_reserve_px`).
-/// Returns `None` if the window is already cleanly below the Menu Bar.
-fn compute_clamped_below_bar_rect(
-    win_rc: RECT,
-    vis_rc: RECT,
-    bar_bottom: i32,
-    work_bottom: i32,
-    is_zoomed: bool,
-) -> Option<(i32, i32)> {
-    if vis_rc.top >= bar_bottom - 1 {
-        return None;
-    }
-    let inset_top = (vis_rc.top - win_rc.top).clamp(0, 20);
-    let inset_bottom = (win_rc.bottom - vis_rc.bottom).clamp(0, 20);
-    let cur_h = (win_rc.bottom - win_rc.top).max(120);
-
-    if is_zoomed {
-        let new_top = bar_bottom - inset_top;
-        let target_bottom = work_bottom + inset_bottom;
-        let new_h = (target_bottom - new_top).max(200);
-        Some((new_top, new_h))
-    } else {
-        let delta = bar_bottom - vis_rc.top;
-        let new_top = win_rc.top + delta;
-        let max_h = (work_bottom + inset_bottom - new_top).max(160);
-        let new_h = cur_h.min(max_h);
-        Some((new_top, new_h))
-    }
-}
-
-/// Ensures the primary monitor work area stays reserved below the macOS Menu Bar
-/// (defeating `explorer.exe` resets) and smoothly keeps normal & maximized desktop apps
-/// positioned strictly BELOW the Menu Bar — while NEVER touching fullscreen games or videos!
-pub fn enforce_work_area_and_clamp_windows(
-    own_pid: u32,
-    reclaim_bottom: bool,
-    top_bar_reserve_px: i32,
-    is_true_fullscreen: bool,
-) {
-    if is_true_fullscreen || top_bar_reserve_px <= 0 {
-        return;
-    }
-    let mon = get_primary_monitor_rect();
-    let bar_bottom = (mon.top + top_bar_reserve_px.clamp(0, 64)).min(mon.bottom - 480);
-    let wa = get_primary_work_area();
-
-    // 1. Re-apply SPI_SETWORKAREA whenever Windows Explorer silently resets work_area.top back to 0.
-    let bottom_drifted = reclaim_bottom && wa.bottom < mon.bottom - 4;
-    if wa.top != bar_bottom || bottom_drifted {
-        apply_primary_work_area(reclaim_bottom, top_bar_reserve_px);
-    }
-
-    // 2. Never fight the user while they are actively dragging/resizing a window with the mouse!
-    let lbtn_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
-    if lbtn_down {
-        return;
-    }
-
-    let work_bottom = if reclaim_bottom {
-        (mon.bottom - 1).max(bar_bottom + 480)
-    } else {
-        get_primary_work_area().bottom.max(bar_bottom + 480)
-    };
-
-    struct ClampCtx {
-        own_pid: u32,
-        mon: RECT,
-        bar_bottom: i32,
-        work_bottom: i32,
-    }
-
-    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let ctx = &*(lparam.0 as *const ClampCtx);
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-            return BOOL(1);
-        }
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        if (ex & WS_EX_TOOLWINDOW.0) != 0 {
-            return BOOL(1);
-        }
-        let owner = GetWindow(hwnd, GW_OWNER).unwrap_or_default();
-        if !owner.0.is_null() && (ex & WS_EX_APPWINDOW.0) == 0 {
-            return BOOL(1);
-        }
-        let mut cloaked: u32 = 0;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            &mut cloaked as *mut _ as *mut _,
-            std::mem::size_of::<u32>() as u32,
-        );
-        if cloaked != 0 {
-            return BOOL(1);
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == ctx.own_pid || is_live_wallpaper_window(hwnd, pid) {
-            return BOOL(1);
-        }
-        let mut cbuf = [0u16; 64];
-        let clen = GetClassNameW(hwnd, &mut cbuf) as usize;
-        if clen > 0 {
-            let cls = String::from_utf16_lossy(&cbuf[..clen]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "WPWorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "Windows.UI.Core.CoreWindow"
-                    | "ApplicationManager_ImmersiveShellWindow"
-                    | "Xaml_WindowedPopupClass"
-                    | "ForegroundStaging"
-            ) {
-                return BOOL(1);
-            }
-        }
-
-        // Only clamp windows living on the primary monitor (where the Menu Bar sits).
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() || mi.rcMonitor != ctx.mon {
-            return BOOL(1);
-        }
-
-        let mut win_rc = RECT::default();
-        if GetWindowRect(hwnd, &mut win_rc).is_err() {
-            return BOOL(1);
-        }
-        let w = win_rc.right - win_rc.left;
-        let h = win_rc.bottom - win_rc.top;
-        if w <= 1 || h <= 1 {
-            return BOOL(1);
-        }
-
-        // NEVER touch borderless fullscreen games or fullscreen video players (F11 / YouTube / DX11)!
-        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let has_chrome = (style & WS_CAPTION.0) != 0 || (style & WS_THICKFRAME.0) != 0;
-        let covers_full_monitor = win_rc.left <= ctx.mon.left + 2
-            && win_rc.top <= ctx.mon.top + 2
-            && win_rc.right >= ctx.mon.right - 2
-            && win_rc.bottom >= ctx.mon.bottom - 2;
-        if covers_full_monitor && (!has_chrome || (ex & WS_EX_TOPMOST.0) != 0) {
-            return BOOL(1);
-        }
-
-        let mut vis_rc = win_rc;
-        let _ = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut vis_rc as *mut _ as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        );
-
-        let zoomed = IsZoomed(hwnd).as_bool();
-        if let Some((new_top, new_h)) = compute_clamped_below_bar_rect(
-            win_rc,
-            vis_rc,
-            ctx.bar_bottom,
-            ctx.work_bottom,
-            zoomed,
-        ) {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                win_rc.left,
-                new_top,
-                w,
-                new_h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
-            );
-        }
-        BOOL(1)
-    }
-
-    let ctx = ClampCtx {
-        own_pid,
-        mon,
-        bar_bottom,
-        work_bottom,
-    };
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&ctx as *const _ as isize));
     }
 }
 
@@ -3547,24 +3354,5 @@ mod tests {
         assert!(!fg_desk);
         let ids_desk: Vec<isize> = ordered_desk.iter().map(|w| w.hwnd).collect();
         assert_eq!(ids_desk, vec![20, 30, 10, 40]);
-    }
-
-    #[test]
-    fn compute_clamped_below_bar_rect_keeps_maximized_and_normal_apps_under_menu_bar() {
-        // Maximized Electron/Win32 app at (0,0,1920,1080) with 8px invisible border -> (-8,-8,1928,1088)
-        let win_rc = RECT { left: -8, top: -8, right: 1928, bottom: 1088 };
-        let vis_rc = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let res = compute_clamped_below_bar_rect(win_rc, vis_rc, 28, 1079, true);
-        assert_eq!(res, Some((20, 1067))); // visible top = 20 + 8 = 28, visible bottom = 1079!
-
-        // Already cleanly below bar -> None (no-op!)
-        let ok_win = RECT { left: -8, top: 20, right: 1928, bottom: 1087 };
-        let ok_vis = RECT { left: 0, top: 28, right: 1920, bottom: 1079 };
-        assert_eq!(compute_clamped_below_bar_rect(ok_win, ok_vis, 28, 1079, true), None);
-
-        // Normal floating window dragged partially under Menu Bar -> shifted down cleanly!
-        let flt_win = RECT { left: 100, top: 5, right: 900, bottom: 605 };
-        let flt_vis = RECT { left: 107, top: 5, right: 893, bottom: 598 };
-        assert_eq!(compute_clamped_below_bar_rect(flt_win, flt_vis, 28, 1079, false), Some((28, 600)));
     }
 }
