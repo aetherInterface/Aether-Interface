@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial};
+use crate::config::{tr, AppConfig};
 use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     accent_contrast_fg, draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel,
@@ -83,6 +83,8 @@ struct HitItem {
 pub struct LaunchpadWindow {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
@@ -154,6 +156,8 @@ impl LaunchpadWindow {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 w_px,
                 h_px,
@@ -271,6 +275,16 @@ impl LaunchpadWindow {
 
         self.anchor_x = x;
         self.anchor_y = y;
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = crate::liquid_glass::capture_screen_region_blurred(
+            windows::Win32::Foundation::RECT {
+                left: x,
+                top: y,
+                right: x + self.w_px as i32,
+                bottom: y + self.h_px as i32,
+            },
+            cfg.glass_blur,
+        );
         self.slide_y = 16.0;
         self.cat_pill_idx = self.cat.index() as f32;
         self.tile_scales = [0.0; PER_PAGE];
@@ -303,6 +317,8 @@ impl LaunchpadWindow {
         self.visible = false;
         self.mouse_local = None;
         self.last_hover_idx = None;
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
         self.hits.clear();
         // Keep DCompSurface + extracted icon bitmaps cached (~2.5 MB) so Launchpad re-opens in < 2 ms!
         unsafe {
@@ -491,15 +507,45 @@ impl LaunchpadWindow {
             bottom: SHADOW_PAD + PANEL_H,
         };
 
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = crate::gfx::d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
+        }
+
         let d2d = {
             let s = self.surface.as_ref().unwrap();
             s.begin_draw();
             s.d2d.clone()
         };
 
-        // 1. Apple macOS 26 Tahoe Launchpad Liquid Glass Optical Frame
-        let light = cfg.dock_material == DockMaterial::FrostLight;
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, [ar, ag, ab], light);
+        // 1. Apple macOS 26 Tahoe Launchpad Real-Time Refracted Liquid Glass Frame!
+        let light = cfg.is_light_mode();
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let sz = unsafe { bmp.GetSize() };
+            let src = crate::liquid_glass::map_window_backdrop_src(
+                card,
+                PANEL_W + SHADOW_PAD * 2.0,
+                PANEL_H + SHADOW_PAD * 2.0,
+                sz.width,
+                sz.height,
+            );
+            crate::liquid_glass::draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                Some((bmp, src)),
+                card,
+                28.0,
+                (cfg.glass_opacity + 0.14).min(0.88),
+                light,
+                [ar, ag, ab],
+                None,
+                false,
+            );
+        } else {
+            draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, [ar, ag, ab], light);
+        }
 
         // 2. Top Search Pill + 5-way Segmented Category Switcher
         let search_r = D2D_RECT_F {

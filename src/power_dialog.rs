@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial};
+use crate::config::{tr, AppConfig};
 use crate::gfx::{
     draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_soft_glow_ellipse, draw_text_center,
     linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_semibold, wide,
@@ -42,6 +42,8 @@ enum PowerHit {
 pub struct PowerDialogWindow {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
@@ -96,6 +98,8 @@ impl PowerDialogWindow {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 w_px,
                 h_px,
@@ -134,6 +138,16 @@ impl PowerDialogWindow {
         let y = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2 - (12.0 * dpi) as i32;
         self.anchor_x = x;
         self.anchor_y = y;
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = crate::liquid_glass::capture_screen_region_blurred(
+            windows::Win32::Foundation::RECT {
+                left: x,
+                top: y,
+                right: x + self.w_px as i32,
+                bottom: y + self.h_px as i32,
+            },
+            0.64,
+        );
 
         self.visible = true;
         self.fade_alpha = 0.08;
@@ -165,6 +179,8 @@ impl PowerDialogWindow {
         self.visible = false;
         self.mouse_local = None;
         self.hits.clear();
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
         self.surface = None; // 0.00 MB RAM!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -226,6 +242,13 @@ impl PowerDialogWindow {
             }
         }
 
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = crate::gfx::d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
+        }
+
         let d2d = {
             let s = self.surface.as_ref().unwrap();
             s.begin_draw();
@@ -234,9 +257,9 @@ impl PowerDialogWindow {
 
         let lang = cfg.language;
         let accent = cfg.accent_rgb();
-        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let light = cfg.is_light_mode();
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
-        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.52) };
+        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.56) };
 
         let card = D2D_RECT_F {
             left: SHADOW_PAD,
@@ -244,7 +267,30 @@ impl PowerDialogWindow {
             right: SHADOW_PAD + PANEL_W,
             bottom: SHADOW_PAD + PANEL_H,
         };
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, accent, light);
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let sz = unsafe { bmp.GetSize() };
+            let src = crate::liquid_glass::map_window_backdrop_src(
+                card,
+                PANEL_W + SHADOW_PAD * 2.0,
+                PANEL_H + SHADOW_PAD * 2.0,
+                sz.width,
+                sz.height,
+            );
+            crate::liquid_glass::draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                Some((bmp, src)),
+                card,
+                28.0,
+                (cfg.glass_opacity + 0.14).min(0.88),
+                light,
+                accent,
+                None,
+                false,
+            );
+        } else {
+            draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, accent, light);
+        }
 
         // Title & Subtitle
         draw_text_center(

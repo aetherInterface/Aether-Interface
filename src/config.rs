@@ -442,6 +442,7 @@ pub struct AppConfig {
     pub island_scroll_volume: bool,
     pub island_top_margin: i32,
     pub glass_v41_migrated: bool,
+    pub v42_glass_calibrated: bool,
 
     // Desktop Widgets (iPhone S / M / L)
     pub show_widgets: bool,
@@ -540,6 +541,7 @@ impl Default for AppConfig {
             island_scroll_volume: true,
             island_top_margin: 4,
             glass_v41_migrated: true,
+            v42_glass_calibrated: false,
 
             show_widgets: true,
             widgets_locked: false,
@@ -629,8 +631,8 @@ impl AppConfig {
                         }
                     }
                 }
-                if !cfg.glass_v41_migrated {
-                    cfg.glass_v41_migrated = true;
+                if !cfg.v42_glass_calibrated {
+                    cfg.v42_glass_calibrated = true;
                     cfg.island_dodge_windows = true;
                     if cfg.glass_blur < 0.05 && cfg.glass_opacity < 0.05 {
                         cfg.glass_blur = 0.62;

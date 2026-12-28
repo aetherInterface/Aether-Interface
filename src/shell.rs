@@ -786,6 +786,48 @@ pub fn enforce_desktop_icons_hidden_if_enabled(hide_native: bool) {
 /// If Wallpaper Engine (`wallpaper32.exe` / `wallpaper64.exe`) is already running on this PC,
 /// asynchronously sends `-control play` once after startup so animated wallpapers resume immediately
 /// even after an MSI upgrade or work-area change!
+/// Fast 5-second cached check returning true if Wallpaper Engine / Lively / Sucrose is actively running.
+pub fn is_live_wallpaper_running() -> bool {
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    if let Ok(g) = CACHE.lock() {
+        if let Some((at, val)) = *g {
+            if at.elapsed() < Duration::from_secs(5) {
+                return val;
+            }
+        }
+    }
+    struct LiveScan {
+        found: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let st = &mut *(lparam.0 as *mut LiveScan);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            if let Some(exe) = get_process_exe_path(pid) {
+                let fname = Path::new(&exe)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                if is_live_wallpaper_process_name(&fname) {
+                    st.found = true;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+    let mut st = LiveScan { found: false };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut st as *mut _ as isize));
+    }
+    if let Ok(mut g) = CACHE.lock() {
+        *g = Some((Instant::now(), st.found));
+    }
+    st.found
+}
+
 pub fn resume_wallpaper_engine_if_running() {
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_millis(600));

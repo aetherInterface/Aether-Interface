@@ -49,6 +49,8 @@ struct SingleWidget {
     size_variant: WidgetSize,
     hwnd: HWND,
     surface: DCompSurface,
+    backdrop_bmp: Option<ID2D1Bitmap>,
+    backdrop_ver: u64,
     dpi_scale: f32,
     w_dip: f32,
     h_dip: f32,
@@ -273,6 +275,8 @@ impl WidgetManager {
                 size_variant: size,
                 hwnd,
                 surface,
+                backdrop_bmp: None,
+                backdrop_ver: 0,
                 dpi_scale: dpi,
                 w_dip: total_w,
                 h_dip: total_h,
@@ -355,9 +359,22 @@ impl WidgetManager {
         net: &SharedNetState,
         live: &LiveSystemState,
         timer: &SharedTimer,
+        wallpaper_glass: &crate::liquid_glass::WallpaperGlassCache,
     ) {
         if !cfg.show_widgets || self.widgets.is_empty() {
             return;
+        }
+        let use_wp_refraction = matches!(cfg.widget_style, WidgetStyle::LiquidClear | WidgetStyle::Glass)
+            && wallpaper_glass.version > 0
+            && !crate::shell::is_live_wallpaper_running();
+        if use_wp_refraction {
+            for sw in self.widgets.values_mut() {
+                if sw.backdrop_ver != wallpaper_glass.version || sw.backdrop_bmp.is_none() {
+                    sw.backdrop_bmp = wallpaper_glass.build_blurred_bitmap(gfx, &sw.surface.d2d);
+                    sw.backdrop_ver = wallpaper_glass.version;
+                    sw.dirty = true;
+                }
+            }
         }
 
         let now = Instant::now();
@@ -530,6 +547,35 @@ impl WidgetManager {
 
             sw.surface.begin_draw();
             let d2d = sw.surface.d2d.clone();
+
+            if use_wp_refraction && !matches!(sw.kind, WidgetKind::Weather | WidgetKind::Photos) {
+                if let Some(bmp) = sw.backdrop_bmp.as_ref() {
+                    let sz = unsafe { bmp.GetSize() };
+                    let mon = get_monitor_rect_for_point(POINT {
+                        x: sw.x_px + 24,
+                        y: sw.y_px + 24,
+                    });
+                    let src = crate::liquid_glass::map_monitor_backdrop_src(
+                        card,
+                        sw.x_px,
+                        sw.y_px,
+                        sw.dpi_scale,
+                        mon,
+                        sz.width,
+                        sz.height,
+                    );
+                    let refract_a = if cfg.widget_style == WidgetStyle::LiquidClear { 0.72 } else { 0.48 };
+                    with_rounded_clip(gfx, &d2d, card, CARD_RADIUS, || unsafe {
+                        d2d.DrawBitmap(
+                            bmp,
+                            Some(&card),
+                            refract_a,
+                            windows::Win32::Graphics::Direct2D::D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            Some(&src),
+                        );
+                    });
+                }
+            }
 
             match sw.kind {
                 WidgetKind::Weather => render_ios_weather(gfx, &d2d, card, sw.size_variant, cfg, net),

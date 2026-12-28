@@ -806,6 +806,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         ) {
             app.dock.mark_dirty();
             app.menu_bar.mark_dirty();
+            app.widgets.mark_all_dirty();
             app.settings.dirty = true;
         }
     }
@@ -906,8 +907,14 @@ fn tick_frame(app: &mut AppState) -> bool {
         app.island.hwnd,
     );
 
-    app.widgets
-        .tick_and_render(&mut app.gfx, &app.cfg, &net_snap, &live_snap, &app.timer);
+    app.widgets.tick_and_render(
+        &mut app.gfx,
+        &app.cfg,
+        &net_snap,
+        &live_snap,
+        &app.timer,
+        &app.wallpaper_glass,
+    );
     if let Some(ql_path) = app
         .desktop_icons
         .tick_and_render(&mut app.gfx, &mut app.cfg, app.is_true_fullscreen)

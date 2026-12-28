@@ -19,10 +19,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::gfx::{
-    draw_ios26_liquid_glass_panel, draw_text_left, draw_text_right, linear_gradient_brush, rgba,
+    d2d_bitmap_from_pbgra, draw_text_left, draw_text_right, linear_gradient_brush, rgba,
     solid_brush, weight_medium, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::icons_vec::draw_sf_check;
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, map_window_backdrop_src,
+};
 use crate::shell::{get_dpi_scale, get_monitor_rect_for_point};
 
 const GLASS_MENU_CLASS: &str = "AetherLiquidGlassMenuWnd";
@@ -234,10 +237,35 @@ pub fn show_glass_context_menu(
         clicked_inside: false,
     };
 
+    // Capture live screen directly behind the menu BEFORE ShowWindow for authentic blurred Liquid Glass refraction!
+    let backdrop_bmp = capture_screen_region_blurred(
+        windows::Win32::Foundation::RECT {
+            left: win_x,
+            top: win_y,
+            right: win_x + w_px,
+            bottom: win_y + h_px,
+        },
+        0.64,
+    )
+    .and_then(|(bw, bh, px)| d2d_bitmap_from_pbgra(gfx, &surface.d2d, bw, bh, &px));
+
     MENU_DPI.with(|c| c.set(dpi));
     MENU_MODAL.with(|c| c.set(&mut state as *mut MenuModalState));
 
-    render_glass_menu(gfx, &surface, menu_w, menu_h, accent_rgb, items, &row_rects, None, 0.28);
+    render_glass_menu(
+        gfx,
+        &surface,
+        backdrop_bmp.as_ref(),
+        total_w_dip,
+        total_h_dip,
+        menu_w,
+        menu_h,
+        accent_rgb,
+        items,
+        &row_rects,
+        None,
+        0.28,
+    );
     let fade_start = Instant::now();
     let mut fade_done = false;
 
@@ -320,6 +348,9 @@ pub fn show_glass_context_menu(
                     render_glass_menu(
                         gfx,
                         &surface,
+                        backdrop_bmp.as_ref(),
+                        total_w_dip,
+                        total_h_dip,
                         menu_w,
                         menu_h,
                         accent_rgb,
@@ -344,12 +375,38 @@ pub fn show_glass_context_menu(
                 } else if vk == VK_HOME.0 {
                     if let Some(first) = first_selectable_index(items) {
                         state.hover_idx = Some(first);
-                        render_glass_menu(gfx, &surface, menu_w, menu_h, accent_rgb, items, &row_rects, state.hover_idx, 1.0);
+                        render_glass_menu(
+                            gfx,
+                            &surface,
+                            backdrop_bmp.as_ref(),
+                            total_w_dip,
+                            total_h_dip,
+                            menu_w,
+                            menu_h,
+                            accent_rgb,
+                            items,
+                            &row_rects,
+                            state.hover_idx,
+                            1.0,
+                        );
                     }
                 } else if vk == VK_END.0 {
                     if let Some(last) = last_selectable_index(items) {
                         state.hover_idx = Some(last);
-                        render_glass_menu(gfx, &surface, menu_w, menu_h, accent_rgb, items, &row_rects, state.hover_idx, 1.0);
+                        render_glass_menu(
+                            gfx,
+                            &surface,
+                            backdrop_bmp.as_ref(),
+                            total_w_dip,
+                            total_h_dip,
+                            menu_w,
+                            menu_h,
+                            accent_rgb,
+                            items,
+                            &row_rects,
+                            state.hover_idx,
+                            1.0,
+                        );
                     }
                 } else if vk == VK_DOWN.0 || vk == VK_UP.0 {
                     let step: isize = if vk == VK_DOWN.0 { 1 } else { -1 };
@@ -362,6 +419,9 @@ pub fn show_glass_context_menu(
                             render_glass_menu(
                                 gfx,
                                 &surface,
+                                backdrop_bmp.as_ref(),
+                                total_w_dip,
+                                total_h_dip,
                                 menu_w,
                                 menu_h,
                                 accent_rgb,
@@ -396,6 +456,9 @@ fn last_selectable_index(items: &[GlassMenuItem]) -> Option<usize> {
 fn render_glass_menu(
     gfx: &mut GfxContext,
     surface: &DCompSurface,
+    backdrop_bmp: Option<&windows::Win32::Graphics::Direct2D::ID2D1Bitmap>,
+    win_w_dip: f32,
+    win_h_dip: f32,
     menu_w: f32,
     menu_h: f32,
     accent_rgb: [u8; 3],
@@ -412,8 +475,22 @@ fn render_glass_menu(
         right: SHADOW_PAD + menu_w,
         bottom: SHADOW_PAD + menu_h,
     };
-    // Apple macOS 26 Tahoe Liquid Glass optical context menu surface
-    draw_ios26_liquid_glass_panel(gfx, &d2d, card, 15.0, accent_rgb, false);
+    let bd = backdrop_bmp.map(|bmp| {
+        let sz = unsafe { bmp.GetSize() };
+        (bmp, map_window_backdrop_src(card, win_w_dip, win_h_dip, sz.width, sz.height))
+    });
+    draw_liquid_glass_capsule(
+        gfx,
+        &d2d,
+        bd,
+        card,
+        15.0,
+        0.34,
+        false,
+        accent_rgb,
+        None,
+        false,
+    );
 
     let [ar, ag, ab] = accent_rgb;
     let mut y = SHADOW_PAD + MENU_PAD_V;

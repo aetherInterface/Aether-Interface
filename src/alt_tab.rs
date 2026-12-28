@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial};
+use crate::config::{tr, AppConfig};
 use crate::gfx::{
     draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel, draw_liquid_glass_rim,
     draw_soft_glow_ellipse, draw_soft_shadow, draw_text_center, draw_text_left, draw_text_right,
@@ -74,6 +74,8 @@ struct LiveThumbHost {
 pub struct AltTabSwitcher {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     win_x: i32,
     win_y: i32,
@@ -151,6 +153,8 @@ impl AltTabSwitcher {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 win_x: 200,
                 win_y: 200,
@@ -397,6 +401,8 @@ impl AltTabSwitcher {
         self.hits.clear();
         self.windows.clear();
         self.icons.clear(); // 0.00 MB RAM while closed!
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
         self.surface = None;
         ShellHooks::set_alttab_active(false);
         unsafe {
@@ -482,6 +488,17 @@ impl AltTabSwitcher {
                 let _ = s.resize_if_needed(w_px, h_px, dpi);
             }
         }
+        // Capture live screen directly behind Alt+Tab BEFORE showing the window!
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = crate::liquid_glass::capture_screen_region_blurred(
+            RECT {
+                left: x,
+                top: y,
+                right: x + w_px as i32,
+                bottom: y + h_px as i32,
+            },
+            0.64,
+        );
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
@@ -563,6 +580,13 @@ impl AltTabSwitcher {
             }
         }
 
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = crate::gfx::d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
+        }
+
         let d2d = {
             let s = self.surface.as_ref().unwrap();
             s.begin_draw();
@@ -595,12 +619,35 @@ impl AltTabSwitcher {
         let accent = cfg.accent_rgb();
         let [ar, ag, ab] = accent;
         let lang = cfg.language;
-        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let light = cfg.is_light_mode();
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
-        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.52) };
+        let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.56) };
 
-        // 1. iOS 26 / macOS 26 Liquid Glass Optical Master Switcher Capsule
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, accent, light);
+        // 1. macOS 26 Tahoe Real-Time Refracted Liquid Glass Master Switcher Capsule!
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let sz = unsafe { bmp.GetSize() };
+            let src = crate::liquid_glass::map_window_backdrop_src(
+                card,
+                self.w_dip,
+                self.h_dip,
+                sz.width,
+                sz.height,
+            );
+            crate::liquid_glass::draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                Some((bmp, src)),
+                card,
+                28.0,
+                (cfg.glass_opacity + 0.12).min(0.88),
+                light,
+                accent,
+                None,
+                false,
+            );
+        } else {
+            draw_ios26_liquid_glass_panel(gfx, &d2d, card, 28.0, accent, light);
+        }
         draw_soft_glow_ellipse(
             &d2d,
             self.sel_anim_x + tw * 0.5,
