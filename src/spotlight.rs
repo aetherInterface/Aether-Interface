@@ -45,6 +45,7 @@ use crate::shell::{
     index_installed_apps, launch_path, open_file_location, query_disk_c_usage,
     IndexedApp, OpenWindowInfo,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const SPOTLIGHT_CLASS: &str = "AetherSpotlightWnd";
 const BAR_W_DIP: f32 = 748.0;
@@ -134,12 +135,13 @@ pub struct SpotlightWindow {
     w_px: u32,
     h_px: u32,
     pub visible: bool,
+    closing: bool,
     pub dirty: bool,
-    fade_alpha: f32,
-    slide_y: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
     anchor_x: i32,
     anchor_y: i32,
-    sel_pill_y: f32,
+    sel_pill_spring: Spring1D,
     sel_pill_init: bool,
     sel_pill_moving: bool,
     last_anim: Instant,
@@ -215,12 +217,13 @@ impl SpotlightWindow {
                 w_px: w_px as u32,
                 h_px: h_px as u32,
                 visible: false,
+                closing: false,
                 dirty: true,
-                fade_alpha: 1.0,
-                slide_y: 0.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(-16.0),
                 anchor_x: x,
                 anchor_y: y,
-                sel_pill_y: 0.0,
+                sel_pill_spring: Spring1D::new(0.0),
                 sel_pill_init: false,
                 sel_pill_moving: false,
                 last_anim: Instant::now(),
@@ -267,8 +270,19 @@ impl SpotlightWindow {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+        if self.apps.is_empty() {
+            self.apps = index_installed_apps();
+        }
+    }
+
     pub fn toggle(&mut self, cfg: &AppConfig, own_pid: u32) {
-        if self.visible {
+        if self.visible && !self.closing {
             self.close();
         } else {
             self.open(cfg, own_pid);
@@ -276,12 +290,22 @@ impl SpotlightWindow {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible
-            && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.3 || self.sel_pill_moving)
+        if !self.visible {
+            return false;
+        }
+        let cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(cfg)
+            || self.sel_pill_moving
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.visible && self.dirty
+        self.visible && !self.closing && self.dirty
     }
 
     /// Fuzzy-matches any installed Start Menu / Desktop app by voice query (used by Siri "abre <app>").
@@ -342,19 +366,25 @@ impl SpotlightWindow {
         self.anchor_y = y;
 
         // Capture live screen directly behind Spotlight BEFORE ShowWindow -> zero flicker, crystal-clear Liquid Glass!
-        self.backdrop_pixels = capture_screen_region_blurred(
-            windows::Win32::Foundation::RECT {
-                left: x,
-                top: y,
-                right: x + self.w_px as i32,
-                bottom: y + self.h_px as i32,
-            },
-            cfg.glass_blur,
-        );
+        let was_closing = self.visible && self.closing;
+        if !was_closing {
+            self.backdrop_pixels = capture_screen_region_blurred(
+                windows::Win32::Foundation::RECT {
+                    left: x,
+                    top: y,
+                    right: x + self.w_px as i32,
+                    bottom: y + self.h_px as i32,
+                },
+                cfg.glass_blur,
+            );
+            self.alpha_spring.snap(0.06);
+            self.slide_spring.snap(-16.0);
+        }
+        self.alpha_spring.set_target(1.0);
+        self.slide_spring.set_target(0.0);
 
         self.visible = true;
-        self.fade_alpha = 0.08;
-        self.slide_y = -14.0;
+        self.closing = false;
         self.sel_pill_init = false;
         self.sel_pill_moving = false;
         self.last_anim = Instant::now();
@@ -366,7 +396,7 @@ impl SpotlightWindow {
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y + (self.slide_y * dpi).round() as i32,
+                y + (self.slide_spring.pos * dpi).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_SHOWWINDOW,
@@ -378,15 +408,27 @@ impl SpotlightWindow {
     }
 
     pub fn close(&mut self) {
-        if !self.visible {
+        if !self.visible || self.closing {
             return;
         }
-        self.visible = false;
-        // Keep DCompSurface + icon cache allocated so Spotlight re-opens in < 2 ms!
-        self.backdrop_bmp = None;
-        self.backdrop_pixels = None;
         self.user_files.clear();
         self.file_search.request(None);
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(-14.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.visible = false;
+        self.closing = false;
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
+        // Keep DCompSurface + icon cache allocated so Spotlight re-opens in < 1 ms!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -1269,46 +1311,45 @@ impl SpotlightWindow {
         if !self.visible {
             return;
         }
-        self.refresh_file_results(cfg);
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
         self.last_anim = now;
-        let mut win_moved = false;
-        let k_win = 1.0 - (-26.0 * dt).exp();
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * k_win;
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_moved = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_moved = self.slide_spring.step(dt, slide_cfg);
+        let win_moved = a_moved || y_moved;
+
+        if self.closing {
+            let cur_y = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+            let alpha_u8 = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if alpha_u8 <= 4 || (!a_moved && !y_moved) {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.anchor_x, cur_y, alpha_u8);
             }
-            win_moved = true;
+            return;
         }
-        if self.slide_y.abs() > 0.25 {
-            self.slide_y += (0.0 - self.slide_y) * k_win;
-            if self.slide_y.abs() <= 0.25 {
-                self.slide_y = 0.0;
-            }
-            win_moved = true;
-        }
+
+        self.refresh_file_results(cfg);
         let target_pill_y = SHADOW_PAD + 62.0 + CHIPS_H_DIP + 7.0 + self.selected as f32 * 52.0;
         if !self.sel_pill_init {
-            self.sel_pill_y = target_pill_y;
+            self.sel_pill_spring.snap(target_pill_y);
             self.sel_pill_init = true;
             self.sel_pill_moving = false;
-        } else if (target_pill_y - self.sel_pill_y).abs() > 0.35 {
-            self.sel_pill_y += (target_pill_y - self.sel_pill_y) * (1.0 - (-30.0 * dt).exp());
-            if (target_pill_y - self.sel_pill_y).abs() <= 0.35 {
-                self.sel_pill_y = target_pill_y;
-                self.sel_pill_moving = false;
-            } else {
-                self.sel_pill_moving = true;
-            }
-            self.dirty = true;
         } else {
-            self.sel_pill_y = target_pill_y;
-            self.sel_pill_moving = false;
+            self.sel_pill_spring.set_target(target_pill_y);
+            let moved = self.sel_pill_spring.step(dt, SpringConfig::PILL_GLIDE);
+            self.sel_pill_moving = self.sel_pill_spring.is_moving(SpringConfig::PILL_GLIDE);
+            if moved {
+                self.dirty = true;
+            }
         }
-        let cur_y = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
-        let alpha_u8 = (self.fade_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
+        let cur_y = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+        let alpha_u8 = (self.alpha_spring.pos.clamp(0.05, 1.0) * 255.0).round() as u8;
         if !self.dirty {
             if win_moved {
                 if let Some(s) = self.surface.as_ref() {
@@ -1562,9 +1603,9 @@ impl SpotlightWindow {
         if !self.results.is_empty() {
             let glide_row = D2D_RECT_F {
                 left: card.left + 10.0,
-                top: self.sel_pill_y,
+                top: self.sel_pill_spring.pos,
                 right: list_right,
-                bottom: self.sel_pill_y + row_h - 4.0,
+                bottom: self.sel_pill_spring.pos + row_h - 4.0,
             };
             let srr = D2D1_ROUNDED_RECT { rect: glide_row, radiusX: 14.0, radiusY: 14.0 };
             if let Some(sb) = linear_gradient_brush(

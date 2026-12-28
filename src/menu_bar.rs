@@ -45,6 +45,7 @@ use crate::liquid_glass::{map_monitor_backdrop_src, WallpaperGlassCache};
 use crate::media_audio::{AudioCommand, LiveSystemState, MediaAudioService};
 use crate::shared::{AppAction, PowerPlan};
 use crate::shell::{get_dpi_scale, get_primary_monitor_rect, launch_path, set_click_through};
+use crate::spring::{Spring1D, SpringConfig};
 
 const BAR_CLASS: &str = "AetherMenuBarTahoe26Wnd";
 const BAR_H_DIP: f32 = 30.0;
@@ -91,6 +92,10 @@ pub struct MenuBarWindow {
     last_state_key: (u8, bool, bool, u8),
     mouse_local: Option<(f32, f32)>,
     last_hover_idx: Option<usize>,
+    hover_pill_x: Spring1D,
+    hover_pill_w: Spring1D,
+    hover_pill_alpha: Spring1D,
+    hover_pill_init: bool,
     hits: Vec<(D2D_RECT_F, BarHit)>,
     dirty: bool,
 }
@@ -153,6 +158,10 @@ impl MenuBarWindow {
                 last_state_key: (255, false, false, 255),
                 mouse_local: None,
                 last_hover_idx: None,
+                hover_pill_x: Spring1D::new(10.0),
+                hover_pill_w: Spring1D::new(40.0),
+                hover_pill_alpha: Spring1D::new(0.0),
+                hover_pill_init: false,
                 hits: Vec::new(),
                 dirty: true,
             };
@@ -167,7 +176,12 @@ impl MenuBarWindow {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && !self.hidden_for_fs && self.hide_progress > 0.01 && self.hide_progress < 0.99
+        self.visible
+            && !self.hidden_for_fs
+            && ((self.hide_progress > 0.01 && self.hide_progress < 0.99)
+                || self.hover_pill_x.is_moving(SpringConfig::PILL_GLIDE)
+                || self.hover_pill_w.is_moving(SpringConfig::PILL_GLIDE)
+                || self.hover_pill_alpha.is_moving(SpringConfig::SCALAR_FAST))
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -411,6 +425,35 @@ impl MenuBarWindow {
 
         if !in_bar && self.mouse_local.is_some() {
             self.mouse_local = None;
+            self.last_hover_idx = None;
+            self.dirty = true;
+        }
+
+        // V5 Velocity: 240 Hz spring-gliding Liquid Glass hover capsule across Menu Bar items!
+        let hovered_rect = self.mouse_local.and_then(|(mx, my)| {
+            self.hits
+                .iter()
+                .find(|(r, _)| mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom)
+                .map(|(r, _)| *r)
+        });
+        if let Some(hr) = hovered_rect {
+            let rw = (hr.right - hr.left).max(16.0);
+            if !self.hover_pill_init || self.hover_pill_alpha.pos < 0.05 || (hr.left - self.hover_pill_x.pos).abs() > 260.0 {
+                self.hover_pill_x.snap(hr.left);
+                self.hover_pill_w.snap(rw);
+                self.hover_pill_init = true;
+            } else {
+                self.hover_pill_x.set_target(hr.left);
+                self.hover_pill_w.set_target(rw);
+            }
+            self.hover_pill_alpha.set_target(1.0);
+        } else {
+            self.hover_pill_alpha.set_target(0.0);
+        }
+        let hx_m = self.hover_pill_x.step(dt, SpringConfig::PILL_GLIDE);
+        let hw_m = self.hover_pill_w.step(dt, SpringConfig::PILL_GLIDE);
+        let ha_m = self.hover_pill_alpha.step(dt, SpringConfig::SCALAR_FAST);
+        if hx_m || hw_m || ha_m {
             self.dirty = true;
         }
 
@@ -554,22 +597,33 @@ impl MenuBarWindow {
         }
 
         let cy = BAR_H_DIP * 0.5;
-        let hov_col = if light { rgba(0, 0, 0, 0.08) } else { rgba(255, 255, 255, 0.14) };
-        let draw_hov = |r: D2D_RECT_F, mouse: Option<(f32, f32)>| -> bool {
-            let h = mouse
-                .map(|(mx, my)| mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom)
-                .unwrap_or(false);
-            if h {
-                if let Some(hb) = solid_brush(&d2d, hov_col) {
-                    unsafe {
-                        d2d.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 },
-                            &hb,
-                        );
-                    }
+        // Draw single silky 240 Hz spring-gliding Liquid Glass hover pill behind hovered item!
+        let pill_a = self.hover_pill_alpha.pos.clamp(0.0, 1.0);
+        if pill_a > 0.015 {
+            let gr = D2D_RECT_F {
+                left: self.hover_pill_x.pos,
+                top: 3.0,
+                right: self.hover_pill_x.pos + self.hover_pill_w.pos,
+                bottom: BAR_H_DIP - 3.0,
+            };
+            let gcol = if light {
+                rgba(0, 0, 0, 0.085 * pill_a)
+            } else {
+                rgba(255, 255, 255, 0.155 * pill_a)
+            };
+            if let Some(hb) = solid_brush(&d2d, gcol) {
+                unsafe {
+                    d2d.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT { rect: gr, radiusX: 6.5, radiusY: 6.5 },
+                        &hb,
+                    );
                 }
             }
-            h
+        }
+        let draw_hov = |r: D2D_RECT_F, mouse: Option<(f32, f32)>| -> bool {
+            mouse
+                .map(|(mx, my)| mx >= r.left && mx <= r.right && my >= r.top && my <= r.bottom)
+                .unwrap_or(false)
         };
 
         // ── LEFT SIDE: Aether Logo · Bold Active App · File · Edit · View · Go · Window ──

@@ -22,6 +22,7 @@ use crate::gfx::{
 use crate::icons_vec::{draw_sf_lock, draw_sf_moon, draw_sf_power, draw_sf_restart};
 use crate::shared::AppAction;
 use crate::shell::{get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect};
+use crate::spring::{Spring1D, SpringConfig};
 
 const POWER_CLASS: &str = "AetherPowerDialog26Wnd";
 const PANEL_W: f32 = 476.0;
@@ -51,9 +52,10 @@ pub struct PowerDialogWindow {
     anchor_y: i32,
 
     pub visible: bool,
+    closing: bool,
     pub dirty: bool,
-    fade_alpha: f32,
-    slide_y: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
     last_anim: Instant,
     mouse_local: Option<(f32, f32)>,
     hits: Vec<(D2D_RECT_F, PowerHit)>,
@@ -106,9 +108,10 @@ impl PowerDialogWindow {
                 anchor_x: mon.left + 300,
                 anchor_y: mon.top + 300,
                 visible: false,
+                closing: false,
                 dirty: false,
-                fade_alpha: 1.0,
-                slide_y: 0.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(16.0),
                 last_anim: Instant::now(),
                 mouse_local: None,
                 hits: Vec::new(),
@@ -117,11 +120,21 @@ impl PowerDialogWindow {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35)
+        if !self.visible {
+            return false;
+        }
+        let cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(cfg)
     }
 
     pub fn toggle(&mut self) {
-        if self.visible {
+        if self.visible && !self.closing {
             self.close();
         } else {
             self.open();
@@ -129,6 +142,7 @@ impl PowerDialogWindow {
     }
 
     pub fn open(&mut self) {
+        let was_closing = self.visible && self.closing;
         let mon = get_cursor_monitor_rect();
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
@@ -138,20 +152,25 @@ impl PowerDialogWindow {
         let y = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2 - (12.0 * dpi) as i32;
         self.anchor_x = x;
         self.anchor_y = y;
-        self.backdrop_bmp = None;
-        self.backdrop_pixels = crate::liquid_glass::capture_screen_region_blurred(
-            windows::Win32::Foundation::RECT {
-                left: x,
-                top: y,
-                right: x + self.w_px as i32,
-                bottom: y + self.h_px as i32,
-            },
-            0.64,
-        );
+        if !was_closing {
+            self.backdrop_bmp = None;
+            self.backdrop_pixels = crate::liquid_glass::capture_screen_region_blurred(
+                windows::Win32::Foundation::RECT {
+                    left: x,
+                    top: y,
+                    right: x + self.w_px as i32,
+                    bottom: y + self.h_px as i32,
+                },
+                0.64,
+            );
+            self.alpha_spring.snap(0.06);
+            self.slide_spring.snap(16.0);
+        }
+        self.alpha_spring.set_target(1.0);
+        self.slide_spring.set_target(0.0);
 
         self.visible = true;
-        self.fade_alpha = 0.08;
-        self.slide_y = 14.0;
+        self.closing = false;
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.dirty = true;
@@ -161,7 +180,7 @@ impl PowerDialogWindow {
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y + (self.slide_y * dpi).round() as i32,
+                y + (self.slide_spring.pos * dpi).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_SHOWWINDOW,
@@ -173,15 +192,27 @@ impl PowerDialogWindow {
     }
 
     pub fn close(&mut self) {
-        if !self.visible {
+        if !self.visible || self.closing {
             return;
         }
-        self.visible = false;
         self.mouse_local = None;
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(14.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.visible = false;
+        self.closing = false;
         self.hits.clear();
         self.backdrop_bmp = None;
         self.backdrop_pixels = None;
-        self.surface = None; // 0.00 MB RAM!
+        // V5 Velocity: keep DCompSurface warm in RAM for instant 0 ms open!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -204,28 +235,31 @@ impl PowerDialogWindow {
             .clamp(0.001, 0.033);
         self.last_anim = now;
 
-        let mut anim_moved = false;
-        let k = 1.0 - (-26.0 * dt).exp();
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * k;
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_moved = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_moved = self.slide_spring.step(dt, slide_cfg);
+        let anim_moved = a_moved || y_moved;
+
+        if self.closing {
+            let a = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+            if a <= 4 || (!a_moved && !y_moved) {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.anchor_x, dy, a);
             }
-            anim_moved = true;
-        }
-        if self.slide_y.abs() > 0.25 {
-            self.slide_y += (0.0 - self.slide_y) * k;
-            if self.slide_y.abs() <= 0.25 {
-                self.slide_y = 0.0;
-            }
-            anim_moved = true;
+            return;
         }
 
         if !self.dirty {
             if anim_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-                    let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+                    let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
                     s.present_cached_pos_alpha(self.anchor_x, dy, a);
                 }
             }
@@ -430,8 +464,8 @@ impl PowerDialogWindow {
         self.hits.push((cancel_r, PowerHit::Cancel));
 
         if let Some(s) = self.surface.as_ref() {
-            let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-            let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+            let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
             s.end_draw_and_present_pos_alpha(self.anchor_x, dy, a);
         }
     }

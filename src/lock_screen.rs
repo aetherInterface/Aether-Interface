@@ -13,9 +13,7 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::EmptyWorkingSet;
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, LoadCursorW, RegisterClassExW,
@@ -397,8 +395,6 @@ impl LockScreenWindow {
                     | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
                     | windows::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW,
             );
-            // One-shot working set trim right after freeing 4K Lock Screen bitmaps -> instant ~20 MB RAM!
-            let _ = EmptyWorkingSet(GetCurrentProcess());
         }
     }
 

@@ -239,8 +239,10 @@ impl MissionControlWindow {
         self.hits.clear();
         self.all_windows.clear();
         self.filtered_idx.clear();
-        self.icons.clear();
-        self.surface = None; // 0.00 MB RAM!
+        // V5 Velocity: keep Mission Control DCompSurface & icon bitmaps warm in RAM for instant Exposé open!
+        if self.icons.len() > 96 {
+            self.icons.clear();
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             let _ = SetWindowPos(

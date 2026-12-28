@@ -41,6 +41,7 @@ mod siri;
 mod snap_preview;
 mod snap_zones;
 mod spotlight;
+mod spring;
 mod stack_popup;
 mod tray;
 mod tray_capsule;
@@ -62,7 +63,10 @@ use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, GetCurrentProcessId, SetPriorityClass,
+    ABOVE_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS,
+};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -245,6 +249,8 @@ struct AppState {
     net_retry_count: u8,
     pending_actions: Vec<AppAction>,
 
+    started_at: Instant,
+    prewarm_done: bool,
     last_fast_win_check: Instant,
     last_housekeeping: Instant,
     last_primary_mon: windows::Win32::Foundation::RECT,
@@ -721,9 +727,42 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
+    // V5 Velocity Deferred Pre-Warm (~750 ms after boot when idle): pre-allocates overlay surfaces
+    // and Page 1 Launchpad icons into RAM so even the VERY FIRST open runs at locked 240 FPS with 0 ms stall!
+    if !app.prewarm_done
+        && app.benchmark_until.is_none()
+        && !app.is_true_fullscreen
+        && now.duration_since(app.started_at) >= Duration::from_millis(750)
+    {
+        app.prewarm_done = true;
+        app.launchpad.prewarm(&app.gfx, &app.cfg);
+        app.spotlight.prewarm(&app.gfx);
+        app.control_center.prewarm(&app.gfx);
+        app.settings.prewarm(&app.gfx);
+        app.alt_tab.prewarm(&app.gfx);
+    }
+
+    let overlay_animating = app.launchpad.is_animating()
+        || app.spotlight.is_animating()
+        || app.control_center.is_animating()
+        || app.settings.is_animating()
+        || app.power_dialog.is_animating()
+        || app.alt_tab.is_animating();
+
     if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(220) {
         app.last_fast_win_check = now;
         let next_fs = is_foreground_true_fullscreen(app.own_pid);
+        if app.prev_true_fullscreen != next_fs {
+            // V5 Adaptive Priority: boost UI scheduling on desktop, yield to Normal automatically in fullscreen games!
+            unsafe {
+                let prio = if next_fs {
+                    NORMAL_PRIORITY_CLASS
+                } else {
+                    ABOVE_NORMAL_PRIORITY_CLASS
+                };
+                let _ = SetPriorityClass(GetCurrentProcess(), prio);
+            }
+        }
         if app.prev_true_fullscreen && !next_fs {
             // Leaving fullscreen game (e.g. pausing/alt-tabbing out of Rocket League) -> guarantee cursor is never trapped in a stale ClipCursor box!
             unclip_cursor_if_stuck();
@@ -758,7 +797,8 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    if now.duration_since(app.last_housekeeping) >= Duration::from_millis(900) {
+    // Defer non-urgent housekeeping while an interactive overlay animation is in flight -> 0 frame hitches!
+    if !overlay_animating && now.duration_since(app.last_housekeeping) >= Duration::from_millis(900) {
         app.last_housekeeping = now;
         // Never touch Explorer taskbar or refresh Dock while a DX11/Vulkan game is true fullscreen!
         if !app.is_true_fullscreen {
@@ -1895,6 +1935,9 @@ fn main() {
     }
 
     let own_pid = unsafe { GetCurrentProcessId() };
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    }
     let now = Instant::now();
     let app = Box::new(AppState {
         host_hwnd,
@@ -1934,6 +1977,8 @@ fn main() {
         net_loaded: false,
         net_retry_count: 0,
         pending_actions: Vec::new(),
+        started_at: now,
+        prewarm_done: false,
         last_fast_win_check: now - Duration::from_secs(1),
         last_housekeeping: now - Duration::from_secs(1),
         last_primary_mon: get_primary_monitor_rect(),

@@ -47,6 +47,7 @@ use crate::shared::AppAction;
 use crate::shell::{
     get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect, launch_path,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const CC_CLASS: &str = "AetherControlCenter26Wnd";
 const PANEL_W: f32 = 356.0;
@@ -341,9 +342,10 @@ pub struct ControlCenterWindow {
     audio_picker_open: bool,
 
     pub visible: bool,
+    closing: bool,
     pub dirty: bool,
-    fade_alpha: f32,
-    slide_y: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
     disp_bright: f32,
     disp_vol: f32,
     sliders_init: bool,
@@ -418,9 +420,10 @@ impl ControlCenterWindow {
                 panel_h: PANEL_H,
                 audio_picker_open: false,
                 visible: false,
+                closing: false,
                 dirty: false,
-                fade_alpha: 1.0,
-                slide_y: 0.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(-16.0),
                 disp_bright: 0.8,
                 disp_vol: 0.5,
                 sliders_init: false,
@@ -448,16 +451,32 @@ impl ControlCenterWindow {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.visible
-            && (self.fade_alpha < 0.995
-                || self.slide_y.abs() > 0.35
-                || self.sliders_moving
-                || self.orbs_moving)
+        if !self.visible {
+            return false;
+        }
+        let cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(cfg)
+            || self.sliders_moving
+            || self.orbs_moving
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.visible && self.dirty
+        self.visible && !self.closing && self.dirty
     }
 
     pub fn current_brightness_pct(&self) -> u8 {
@@ -521,7 +540,7 @@ impl ControlCenterWindow {
                     self.hwnd,
                     HWND_TOPMOST,
                     x,
-                    y + (self.slide_y * dpi).round() as i32,
+                    y + (self.slide_spring.pos * dpi).round() as i32,
                     self.w_px as i32,
                     self.h_px as i32,
                     SWP_SHOWWINDOW,
@@ -531,7 +550,7 @@ impl ControlCenterWindow {
     }
 
     pub fn toggle(&mut self, cfg: &AppConfig) {
-        if self.visible {
+        if self.visible && !self.closing {
             self.close();
         } else {
             self.open(cfg);
@@ -539,33 +558,41 @@ impl ControlCenterWindow {
     }
 
     pub fn open(&mut self, cfg: &AppConfig) {
+        let was_closing = self.visible && self.closing;
         self.audio_picker_open = false;
         self.panel_h = PANEL_H;
-        self.slide_y = if cfg.show_menu_bar { -14.0 } else { 14.0 };
-        self.fade_alpha = 0.06;
+        let start_y = if cfg.show_menu_bar { -16.0 } else { 16.0 };
+        if !was_closing {
+            self.slide_spring.snap(start_y);
+            self.alpha_spring.snap(0.06);
+        }
+        self.slide_spring.set_target(0.0);
+        self.alpha_spring.set_target(1.0);
+        self.closing = false;
         self.sliders_init = false;
         self.sliders_moving = false;
-        // Start orbs settled at 1.0 so the entire open slide+fade animates via 0.02 ms zero-copy GPU compositor!
         self.orb_scales = [1.0; 6];
         self.orbs_moving = false;
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.last_hover_idx = None;
         self.dragging = None;
-        self.backdrop_bmp = None;
 
         // Compute anchor BEFORE ShowWindow so we capture the live desktop/apps directly behind!
         self.sync_window_size_for_height(cfg, PANEL_H);
         let cap_h_dip = PANEL_H + SHADOW_PAD * 2.0 + DRAWER_MAX_EXTRA;
         self.backdrop_win_h_dip = cap_h_dip;
-        let cap_h_px = (cap_h_dip * self.dpi_scale).round() as i32;
-        let cap_rc = RECT {
-            left: self.anchor_x,
-            top: self.anchor_y,
-            right: self.anchor_x + self.w_px as i32,
-            bottom: self.anchor_y + cap_h_px,
-        };
-        self.backdrop_pixels = capture_screen_region_blurred(cap_rc, cfg.glass_blur);
+        if !was_closing {
+            self.backdrop_bmp = None;
+            let cap_h_px = (cap_h_dip * self.dpi_scale).round() as i32;
+            let cap_rc = RECT {
+                left: self.anchor_x,
+                top: self.anchor_y,
+                right: self.anchor_x + self.w_px as i32,
+                bottom: self.anchor_y + cap_h_px,
+            };
+            self.backdrop_pixels = capture_screen_region_blurred(cap_rc, cfg.glass_blur);
+        }
 
         self.visible = true;
         self.dirty = true;
@@ -576,7 +603,7 @@ impl ControlCenterWindow {
                 self.hwnd,
                 HWND_TOPMOST,
                 self.anchor_x,
-                self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32,
+                self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_SHOWWINDOW,
@@ -587,7 +614,7 @@ impl ControlCenterWindow {
     }
 
     pub fn close(&mut self) {
-        if !self.visible {
+        if !self.visible || self.closing {
             return;
         }
         if self.dragging.is_some() {
@@ -596,10 +623,22 @@ impl ControlCenterWindow {
                 let _ = ReleaseCapture();
             }
         }
-        self.visible = false;
         self.audio_picker_open = false;
         self.mouse_local = None;
         self.last_hover_idx = None;
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(-14.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.visible = false;
+        self.closing = false;
         self.hits.clear();
         self.backdrop_bmp = None;
         self.backdrop_pixels = None;
@@ -632,21 +671,24 @@ impl ControlCenterWindow {
             .clamp(0.001, 0.033);
         self.last_anim = now;
 
-        let mut anim_moved = false;
-        let k = 1.0 - (-26.0 * dt).exp();
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * k;
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_moved = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_moved = self.slide_spring.step(dt, slide_cfg);
+        let anim_moved = a_moved || y_moved;
+
+        if self.closing {
+            let a = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+            if a <= 4 || (!a_moved && !y_moved) {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.anchor_x, dy, a);
             }
-            anim_moved = true;
-        }
-        if self.slide_y.abs() > 0.25 {
-            self.slide_y += (0.0 - self.slide_y) * k;
-            if self.slide_y.abs() <= 0.25 {
-                self.slide_y = 0.0;
-            }
-            anim_moved = true;
+            return;
         }
 
         // Gentle live 4-bar equalizer pulse while music is playing (only after open animation finishes!)
@@ -741,8 +783,8 @@ impl ControlCenterWindow {
         if !self.dirty {
             if anim_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-                    let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+                    let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
                     s.present_cached_pos_alpha(self.anchor_x, dy, a);
                 }
             }
@@ -1331,8 +1373,8 @@ impl ControlCenterWindow {
         self.hits.push((pwr_r, CcHit::PowerDialog));
 
         if let Some(s) = self.surface.as_ref() {
-            let a = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
-            let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+            let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
             s.end_draw_and_present_pos_alpha(self.anchor_x, dy, a);
         }
     }

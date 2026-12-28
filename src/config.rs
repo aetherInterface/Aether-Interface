@@ -9,7 +9,7 @@ pub enum Language {
     En,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IconTint {
     Original,
     Dark,
@@ -82,7 +82,7 @@ impl AppearanceMode {
 }
 
 /// macOS 26 Tahoe / Yadokari 4 Icon Styles (Default, Dark, Transparent Clear Glass, Tinted)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum IconStyle {
     Default,
     Dark,

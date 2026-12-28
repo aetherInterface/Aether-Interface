@@ -35,6 +35,7 @@ use crate::shell::{
     get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect, launch_path,
     read_clipboard_text,
 };
+use crate::spring::{Spring1D, SpringConfig};
 use crate::updater::{UpdateStatus, CURRENT_VERSION, DEFAULT_UPDATE_FEED_URL};
 use crate::wallpapers::{load_wallpaper_thumb_bitmap, WALLPAPER_PRESETS};
 
@@ -196,6 +197,7 @@ pub struct SettingsWindow {
     x_px: i32,
     y_px: i32,
     pub visible: bool,
+    closing: bool,
     pub tab: SettingsTab,
 
     mouse_local: Option<(f32, f32)>,
@@ -220,9 +222,9 @@ pub struct SettingsWindow {
     preview_blur_bmp: Option<ID2D1Bitmap>,
     preview_glass_ver: u64,
     pub dirty: bool,
-    fade_alpha: f32,
-    slide_y: f32,
-    sidebar_pill_idx: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
+    sidebar_pill_spring: Spring1D,
     switch_anim: HashMap<(usize, usize), f32>,
     switch_slot_counter: usize,
     switch_any_moving: bool,
@@ -281,6 +283,7 @@ impl SettingsWindow {
                 x_px: x,
                 y_px: y,
                 visible: false,
+                closing: false,
                 tab: SettingsTab::General,
                 mouse_local: None,
                 last_hovered_idx: None,
@@ -302,9 +305,9 @@ impl SettingsWindow {
                 preview_blur_bmp: None,
                 preview_glass_ver: 0,
                 dirty: true,
-                fade_alpha: 1.0,
-                slide_y: 0.0,
-                sidebar_pill_idx: 0.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(16.0),
+                sidebar_pill_spring: Spring1D::new(0.0),
                 switch_anim: HashMap::new(),
                 switch_slot_counter: 0,
                 switch_any_moving: false,
@@ -315,44 +318,65 @@ impl SettingsWindow {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.visible
-            && (self.fade_alpha < 0.995
-                || self.slide_y.abs() > 0.3
-                || (self.tab.index() as f32 - self.sidebar_pill_idx).abs() > 0.005
-                || self.switch_any_moving)
+        if !self.visible {
+            return false;
+        }
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(slide_cfg)
+            || self.sidebar_pill_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.switch_any_moving
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.visible && self.dirty
+        self.visible && !self.closing && self.dirty
     }
 
     pub fn open(&mut self, cfg: &AppConfig, tab: Option<SettingsTab>) {
         if let Some(t) = tab {
             self.tab = t;
-            self.sidebar_pill_idx = t.index() as f32;
+            self.sidebar_pill_spring.snap(t.index() as f32);
         }
         self.city_buf = cfg.weather_city.clone();
         self.stocks_buf = cfg.stock_tickers.join(", ");
         self.update_url_buf = cfg.update_feed_url.clone();
-        let was_visible = self.visible;
+        let was_open_active = self.visible && !self.closing;
+        let was_closing = self.visible && self.closing;
         self.visible = true;
-        if !was_visible {
-            let mon = get_cursor_monitor_rect();
-            self.x_px = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
-            self.y_px = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2;
-            self.fade_alpha = 0.08;
-            self.slide_y = 14.0;
+        self.closing = false;
+        if !was_open_active {
+            if !was_closing {
+                let mon = get_cursor_monitor_rect();
+                self.x_px = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
+                self.y_px = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2;
+                self.alpha_spring.snap(0.06);
+                self.slide_spring.snap(16.0);
+            }
+            self.alpha_spring.set_target(1.0);
+            self.slide_spring.set_target(0.0);
             self.last_anim = Instant::now();
             self.last_hovered_idx = None;
-            // Snap all toggles to their current states so the open animation glides at 0.02 ms/frame via GPU compositor!
             self.switch_anim.clear();
             self.switch_any_moving = false;
         }
         self.dirty = true;
         unsafe {
-            if !was_visible {
-                let sy = self.y_px + (self.slide_y * self.dpi_scale).round() as i32;
+            if !was_open_active {
+                let sy = self.y_px + (self.slide_spring.pos * self.dpi_scale).round() as i32;
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, self.x_px, sy, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
             } else {
                 let _ = SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
@@ -365,12 +389,26 @@ impl SettingsWindow {
     }
 
     pub fn close(&mut self) {
-        self.visible = false;
+        if !self.visible || self.closing {
+            return;
+        }
         self.focused_field = None;
         self.mouse_local = None;
         self.last_hovered_idx = None;
-        self.wallpaper_thumbs.clear();
-        // Keep DCompSurface allocated (~2.5 MB) so Settings re-opens instantaneously with 0 ms stall!
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(14.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.visible = false;
+        self.closing = false;
+        // V5 Velocity: keep DCompSurface + 4K wallpaper_thumbs cached in RAM for instant 0 ms reopen!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -409,35 +447,35 @@ impl SettingsWindow {
         let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
         self.last_anim = now;
         self.frame_dt = dt;
-        let mut fade_moved = false;
-        let k_win = 1.0 - (-24.0 * dt).exp();
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * k_win;
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_moved = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_moved = self.slide_spring.step(dt, slide_cfg);
+        let fade_moved = a_moved || y_moved;
+
+        if self.closing {
+            let cur_y = self.y_px + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+            let alpha_u8 = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if alpha_u8 <= 4 || (!a_moved && !y_moved) {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.x_px, cur_y, alpha_u8);
             }
-            fade_moved = true;
+            return;
         }
-        if self.slide_y.abs() > 0.25 {
-            self.slide_y += (0.0 - self.slide_y) * k_win;
-            if self.slide_y.abs() <= 0.25 {
-                self.slide_y = 0.0;
-            }
-            fade_moved = true;
-        }
-        let target_tab_idx = self.tab.index() as f32;
-        if (target_tab_idx - self.sidebar_pill_idx).abs() > 0.005 {
-            self.sidebar_pill_idx += (target_tab_idx - self.sidebar_pill_idx) * (1.0 - (-24.0 * dt).exp());
-            if (target_tab_idx - self.sidebar_pill_idx).abs() <= 0.005 {
-                self.sidebar_pill_idx = target_tab_idx;
-            }
+
+        self.sidebar_pill_spring.set_target(self.tab.index() as f32);
+        if self.sidebar_pill_spring.step(dt, SpringConfig::SCALAR_FAST) {
             self.dirty = true;
         }
         if self.switch_any_moving {
             self.dirty = true;
         }
-        let cur_y = self.y_px + (self.slide_y * self.dpi_scale).round() as i32;
-        let alpha_u8 = (self.fade_alpha.clamp(0.06, 1.0) * 255.0).round() as u8;
+        let cur_y = self.y_px + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+        let alpha_u8 = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
         if !self.dirty {
             if fade_moved {
                 if let Some(s) = self.surface.as_ref() {
@@ -654,7 +692,7 @@ impl SettingsWindow {
         let nav_top = card.top + 88.0;
         let row_step = 42.0;
         if q_low.is_empty() {
-            let glide_top = nav_top + self.sidebar_pill_idx * row_step;
+            let glide_top = nav_top + self.sidebar_pill_spring.pos * row_step;
             let glide_r = D2D_RECT_F {
                 left: card.left + 12.0,
                 top: glide_top,

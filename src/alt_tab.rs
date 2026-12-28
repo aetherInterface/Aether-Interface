@@ -440,6 +440,14 @@ impl AltTabSwitcher {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+    }
+
     fn close_internal(&mut self) {
         self.destroy_thumbnails();
         self.visible = false;
@@ -451,10 +459,12 @@ impl AltTabSwitcher {
         self.last_hover_sig = (None, None, false);
         self.hits.clear();
         self.windows.clear();
-        self.icons.clear(); // 0.00 MB RAM while closed!
+        // V5 Velocity: keep DCompSurface & icon bitmaps resident in RAM for < 0.5 ms Alt+Tab open!
+        if self.icons.len() > 96 {
+            self.icons.clear();
+        }
         self.backdrop_bmp = None;
         self.backdrop_pixels = None;
-        self.surface = None;
         ShellHooks::set_alttab_active(false);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);

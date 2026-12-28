@@ -190,7 +190,7 @@ impl DockHoverPreview {
         self.mouse_local = None;
         self.backdrop_bmp = None;
         self.backdrop_pixels = None;
-        self.surface = None;
+        // V5 Velocity: keep DCompSurface resident in RAM so Dock hover previews appear with 0 ms stall!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
