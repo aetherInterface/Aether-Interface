@@ -833,23 +833,27 @@ impl IslandWindow {
         let target_hide = if want_dodge { 1.0f32 } else { 0.0f32 };
         let mut slide_moved = false;
         let dh = target_hide - self.hide_progress;
-        if dh.abs() > 0.004 {
-            self.hide_progress += dh * (1.0 - (-24.0 * dt).exp());
-            if (target_hide - self.hide_progress).abs() <= 0.004 {
+        if dh.abs() > 0.002 {
+            // Silky Apple hide/reveal easing (~320 ms smooth dissolve out, ~190 ms crisp spring in)
+            let rate = if want_dodge { 9.5 } else { 15.5 };
+            self.hide_progress += dh * (1.0 - (-rate * dt).exp());
+            if (target_hide - self.hide_progress).abs() <= 0.002 {
                 self.hide_progress = target_hide;
             }
             slide_moved = true;
+            self.dirty = true;
         }
         self.slide_moved = slide_moved;
-        let want_slid_hide = self.hide_progress >= 0.99;
+        let want_slid_hide = self.hide_progress >= 0.996;
         if want_slid_hide != self.slid_hidden {
             self.slid_hidden = want_slid_hide;
             unsafe {
-                let _ = ShowWindow(
-                    self.hwnd,
-                    if self.slid_hidden { SW_HIDE } else { SW_SHOWNOACTIVATE },
-                );
-                if !self.slid_hidden {
+                if self.slid_hidden {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                } else {
+                    // Present 0-alpha BEFORE revealing HWND so there is never a 1-frame pop!
+                    self.surface.present_cached_pos_alpha(self.win_x, self.win_y, 0);
+                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                     let _ = SetWindowPos(
                         self.hwnd,
                         HWND_TOPMOST,
@@ -887,8 +891,10 @@ impl IslandWindow {
         if !self.visible || self.hidden_for_fs || self.slid_hidden {
             return;
         }
-        let slide_px = (self.hide_progress * (self.cur_h + 16.0) * self.dpi_scale).round() as i32;
-        let alpha_u8 = ((1.0 - self.hide_progress).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let h_clamped = self.hide_progress.clamp(0.0, 1.0);
+        let ease = h_clamped * h_clamped * (3.0 - 2.0 * h_clamped);
+        let slide_px = (ease * 22.0 * self.dpi_scale).round() as i32;
+        let alpha_u8 = ((1.0 - ease).clamp(0.0, 1.0).powf(1.3) * 255.0).round() as u8;
         let cur_y = self.win_y - slide_px;
         if !self.dirty {
             if self.slide_moved {
@@ -942,20 +948,22 @@ impl IslandWindow {
             }
         }
 
-        let left = (CANVAS_W_DIP - self.cur_w) * 0.5;
+        let draw_w = (self.cur_w * (1.0 - 0.18 * ease)).max(56.0);
+        let draw_h = (self.cur_h * (1.0 - 0.24 * ease)).max(18.0);
+        let left = (CANVAS_W_DIP - draw_w) * 0.5;
         let top = TOP_SHADOW_PAD;
         let rect = D2D_RECT_F {
             left,
             top,
-            right: left + self.cur_w,
-            bottom: top + self.cur_h,
+            right: left + draw_w,
+            bottom: top + draw_h,
         };
         self.pill_rect = rect;
 
-        let radius = if self.cur_h <= 48.0 {
-            self.cur_h * 0.5
+        let radius = if draw_h <= 48.0 {
+            draw_h * 0.5
         } else {
-            (self.cur_h * 0.24).clamp(24.0, 28.0)
+            (draw_h * 0.24).clamp(24.0, 28.0)
         };
 
         self.surface.begin_draw();
