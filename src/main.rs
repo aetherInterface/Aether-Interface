@@ -330,6 +330,7 @@ pub fn dispatch_menu_bar_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                     &app.media_svc,
                     &mut actions,
                 );
+                app.menu_bar.keep_below_island(app.island.hwnd);
                 app.pending_actions.extend(actions);
                 process_actions_inner(app);
             }

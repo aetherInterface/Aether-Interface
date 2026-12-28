@@ -359,7 +359,7 @@ impl IslandWindow {
                 hide_progress: 0.0,
                 slid_hidden: false,
                 slide_moved: false,
-                reveal_until: None,
+                reveal_until: Some(Instant::now() + Duration::from_secs(5)),
             })
         }
     }
@@ -810,13 +810,17 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        // Auto-dodge maximized app tabs on Monitor 1 (reveals smoothly on top-center hover or any active alert!)
+        // Auto-hide by default: stays tucked away until hovered at top-center (stays visible for 5s!)
+        // or woken by Siri / toast / volume HUD / track change / expanded panel.
+        let _ = overlap_top_bar;
         let mon = get_primary_monitor_rect();
         let mon_cx = (mon.left + mon.right) / 2;
-        let near_top_center = pt.y <= mon.top + 4
+        let hover_zone_h = (34.0 * self.dpi_scale).round() as i32;
+        let near_top_center = pt.y >= mon.top
+            && pt.y <= mon.top + hover_zone_h
             && (pt.x - mon_cx).abs() <= (185.0 * self.dpi_scale).round() as i32;
         if near_top_center || (self.hide_progress < 0.45 && in_pill) {
-            self.reveal_until = Some(now + Duration::from_millis(850));
+            self.reveal_until = Some(now + Duration::from_secs(5));
         }
         let revealed = self.reveal_until.map(|t| now < t).unwrap_or(false);
         let has_alert = self.expanded
@@ -825,7 +829,7 @@ impl IslandWindow {
             || toast_active
             || track_pop_active
             || charging_toast;
-        let want_dodge = cfg.island_dodge_windows && overlap_top_bar && !has_alert && !revealed;
+        let want_dodge = !has_alert && !revealed;
         let target_hide = if want_dodge { 1.0f32 } else { 0.0f32 };
         let mut slide_moved = false;
         let dh = target_hide - self.hide_progress;

@@ -26,10 +26,10 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, Language};
@@ -289,7 +289,7 @@ impl MenuBarWindow {
     }
 
     /// Guarantees the Dynamic Island ALWAYS floats strictly ABOVE the Menu Bar in z-order.
-    fn place_below_island(&mut self, island_hwnd: HWND) {
+    pub fn keep_below_island(&mut self, island_hwnd: HWND) {
         if island_hwnd.0.is_null() {
             return;
         }
@@ -341,7 +341,7 @@ impl MenuBarWindow {
                 let _ = ShowWindow(self.hwnd, cmd);
             }
             if !self.hidden_for_fs {
-                self.place_below_island(island_hwnd);
+                self.keep_below_island(island_hwnd);
                 self.mark_dirty();
             }
         }
@@ -349,7 +349,7 @@ impl MenuBarWindow {
             return;
         }
         if !self.z_order_synced {
-            self.place_below_island(island_hwnd);
+            self.keep_below_island(island_hwnd);
         }
 
         let now = Instant::now();
@@ -401,7 +401,7 @@ impl MenuBarWindow {
                 let _ = ShowWindow(self.hwnd, cmd);
             }
             if !self.slid_hidden {
-                self.place_below_island(island_hwnd);
+                self.keep_below_island(island_hwnd);
                 self.mark_dirty();
             }
         }
@@ -1011,6 +1011,7 @@ unsafe extern "system" fn menu_bar_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
             crate::dispatch_menu_bar_message(hwnd, msg, wparam, lparam);
             LRESULT(0)

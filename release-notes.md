@@ -1,5 +1,6 @@
-## Aether Interface Pro v4.2.3 — AppBar Nativo de Windows (0% CPU, Cero Rebotes)
+## Aether Interface Pro v4.2.4 — Isla Dinámica Siempre Encima + Auto-Ocultado de 5 Segundos
 
-- **Reserva nativa de la Barra Superior mediante Win32 `SHAppBarMessage` (`ABE_TOP`):**
-  - Reemplaza el ajuste por sondeo de `v4.2.2` por un **AppBar nativo de Windows (`ABM_NEW` / `ABM_SETPOS` / `ABM_REMOVE`)**, consumiendo **0.00% de CPU** y eliminando por completo cualquier rebote vertical o lag en apps Electron/Chrome/Antigravity.
-  - Windows coloca de forma nativa todas las apps maximizadas justo debajo de la barra superior (`y = 30 px`) y la oculta automáticamente en juegos a pantalla completa.
+- **La Isla Dinámica nunca se mete detrás de la Barra de Menú:**
+  - `WM_MOUSEACTIVATE` (`MA_NOACTIVATE`) y refuerzo inmediato de Z-order (`keep_below_island`) al hacer clic en cualquier opción o menú desplegable de la barra superior para que la Isla Dinámica se mantenga siempre estrictamente encima.
+- **Auto-ocultado inteligente de la Isla Dinámica (5 segundos al pasar el ratón):**
+  - La Isla Dinámica se oculta automáticamente y aparece con animación fluida a 240 Hz al pasar el ratón por la zona superior central, manteniéndose visible durante **5 segundos** (y despertándose también brevemente ante alertas, volumen, cambio de canción o Siri).
