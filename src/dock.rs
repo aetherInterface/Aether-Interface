@@ -39,6 +39,7 @@ use crate::shell::{
     get_primary_monitor_rect, get_window_title_short, launch_path, open_file_location,
     query_recycle_bin_items, set_click_through, user_folder_path, AppEntry,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const DOCK_CLASS: &str = "AetherFluidDockWnd";
 const DOCK_HEADROOM: f32 = 76.0; // Generous headroom even at 64px icons × 1.5x magnification + tooltip!
@@ -52,6 +53,7 @@ const SEP_WIDTH: f32 = 18.0;
 struct DockSlot {
     entry: AppEntry,
     scale: f32,
+    scale_vel: f32,
     target_scale: f32,
     bounce_phase: Option<f32>, // 0.0..1.0 spring bounce on launch
     cx: f32,
@@ -92,20 +94,28 @@ pub struct DockWindow {
     pressed_downloads: bool,
     pressed_trash: bool,
     spotlight_scale: f32,
+    spotlight_vel: f32,
     spotlight_target_scale: f32,
     spotlight_cx: f32,
     launchpad_scale: f32,
+    launchpad_vel: f32,
     launchpad_target_scale: f32,
     launchpad_cx: f32,
     settings_scale: f32,
+    settings_vel: f32,
     settings_target_scale: f32,
     settings_cx: f32,
     downloads_scale: f32,
+    downloads_vel: f32,
     downloads_target_scale: f32,
     downloads_cx: f32,
     trash_scale: f32,
+    trash_vel: f32,
     trash_target_scale: f32,
     trash_cx: f32,
+    shelf_glow_x: Spring1D,
+    shelf_glow_alpha: Spring1D,
+    shelf_glow_init: bool,
     trash_items: u64,
     last_trash_poll: Instant,
     mouse_local: Option<(f32, f32)>,
@@ -113,10 +123,10 @@ pub struct DockWindow {
     drag_start_x: f32,
     dragging_reorder: bool,
 
-    // Smoothly gliding tooltip state
-    tooltip_x: f32,
-    tooltip_y: f32,
-    tooltip_alpha: f32,
+    // Smoothly gliding 240 Hz Spring tooltip state
+    tooltip_x: Spring1D,
+    tooltip_y: Spring1D,
+    tooltip_alpha: Spring1D,
     tooltip_text: String,
 
     hide_progress: f32, // 0.0 = fully visible, 1.0 = slid off-screen
@@ -217,29 +227,37 @@ impl DockWindow {
                 pressed_downloads: false,
                 pressed_trash: false,
                 spotlight_scale: 1.0,
+                spotlight_vel: 0.0,
                 spotlight_target_scale: 1.0,
                 spotlight_cx: 0.0,
                 launchpad_scale: 1.0,
+                launchpad_vel: 0.0,
                 launchpad_target_scale: 1.0,
                 launchpad_cx: 0.0,
                 settings_scale: 1.0,
+                settings_vel: 0.0,
                 settings_target_scale: 1.0,
                 settings_cx: 0.0,
                 downloads_scale: 1.0,
+                downloads_vel: 0.0,
                 downloads_target_scale: 1.0,
                 downloads_cx: 0.0,
                 trash_scale: 1.0,
+                trash_vel: 0.0,
                 trash_target_scale: 1.0,
                 trash_cx: 0.0,
+                shelf_glow_x: Spring1D::new(340.0),
+                shelf_glow_alpha: Spring1D::new(0.0),
+                shelf_glow_init: false,
                 trash_items: query_recycle_bin_items(),
                 last_trash_poll: Instant::now(),
                 mouse_local: None,
                 drag_idx: None,
                 drag_start_x: 0.0,
                 dragging_reorder: false,
-                tooltip_x: 0.0,
-                tooltip_y: 0.0,
-                tooltip_alpha: 0.0,
+                tooltip_x: Spring1D::new(0.0),
+                tooltip_y: Spring1D::new(0.0),
+                tooltip_alpha: Spring1D::new(0.0),
                 tooltip_text: String::new(),
                 hide_progress: 0.0,
                 hide_vel: 0.0,
@@ -370,10 +388,10 @@ impl DockWindow {
             return;
         }
 
-        let mut old_state: HashMap<String, (f32, Option<f32>)> = self
+        let mut old_state: HashMap<String, (f32, f32, Option<f32>)> = self
             .slots
             .iter()
-            .map(|s| (s.entry.id.clone(), (s.scale, s.bounce_phase)))
+            .map(|s| (s.entry.id.clone(), (s.scale, s.scale_vel, s.bounce_phase)))
             .collect();
 
         // Retain cache entries only for currently active/pinned apps so closed ephemeral apps don't accumulate GPU bitmaps!
@@ -383,7 +401,8 @@ impl DockWindow {
         self.slots = entries
             .into_iter()
             .map(|entry| {
-                let (scale, bounce) = old_state.remove(&entry.id).unwrap_or((1.0, None));
+                let (scale, scale_vel, bounce) =
+                    old_state.remove(&entry.id).unwrap_or((1.0, 0.0, None));
                 if !self.icon_cache.contains_key(&entry.id) {
                     let bmp = extract_app_icon_styled(
                         gfx,
@@ -401,6 +420,7 @@ impl DockWindow {
                 DockSlot {
                     entry,
                     scale,
+                    scale_vel,
                     target_scale: 1.0,
                     bounce_phase: bounce,
                     cx: 0.0,
@@ -736,32 +756,37 @@ impl DockWindow {
             self.dirty = true;
         }
 
-        // Ultra-responsive exponential smoothing (240 Hz silky glide!)
-        let k = 1.0 - (-26.0 * dt).exp();
-        for (cur, tgt) in [
-            (&mut self.spotlight_scale, self.spotlight_target_scale),
-            (&mut self.launchpad_scale, self.launchpad_target_scale),
-            (&mut self.settings_scale, self.settings_target_scale),
-            (&mut self.downloads_scale, self.downloads_target_scale),
-            (&mut self.trash_scale, self.trash_target_scale),
+        // V5.1 Sub-Stepped Critically-Damped Spring Magnification (240 Hz magnetic macOS wave!)
+        for (cur, vel, tgt) in [
+            (&mut self.spotlight_scale, &mut self.spotlight_vel, self.spotlight_target_scale),
+            (&mut self.launchpad_scale, &mut self.launchpad_vel, self.launchpad_target_scale),
+            (&mut self.settings_scale, &mut self.settings_vel, self.settings_target_scale),
+            (&mut self.downloads_scale, &mut self.downloads_vel, self.downloads_target_scale),
+            (&mut self.trash_scale, &mut self.trash_vel, self.trash_target_scale),
         ] {
-            let d = tgt - *cur;
-            if d.abs() > 0.0015 {
-                *cur += d * k;
-                still_moving = true;
+            let mut sp = Spring1D { pos: *cur, vel: *vel, target: tgt };
+            if sp.step(dt, SpringConfig::DOCK_MAG) {
+                *cur = sp.pos;
+                *vel = sp.vel;
                 self.dirty = true;
-            } else {
-                *cur = tgt;
+            }
+            if sp.is_moving(SpringConfig::DOCK_MAG) {
+                still_moving = true;
             }
         }
         for slot in &mut self.slots {
-            let ds = slot.target_scale - slot.scale;
-            if ds.abs() > 0.0015 {
-                slot.scale += ds * k;
-                still_moving = true;
+            let mut sp = Spring1D {
+                pos: slot.scale,
+                vel: slot.scale_vel,
+                target: slot.target_scale,
+            };
+            if sp.step(dt, SpringConfig::DOCK_MAG) {
+                slot.scale = sp.pos;
+                slot.scale_vel = sp.vel;
                 self.dirty = true;
-            } else {
-                slot.scale = slot.target_scale;
+            }
+            if sp.is_moving(SpringConfig::DOCK_MAG) {
+                still_moving = true;
             }
 
             if let Some(p) = slot.bounce_phase {
@@ -776,7 +801,43 @@ impl DockWindow {
             }
         }
 
-        // Smoothly glide floating tooltip X/Y and fade opacity in/out at 240 FPS!
+        // V5.1 Liquid-Light Gliding Shelf Reflection beneath hovered icon!
+        let target_glow_x = if self.hovered_spotlight {
+            Some(self.spotlight_cx)
+        } else if self.hovered_launchpad {
+            Some(self.launchpad_cx)
+        } else if self.hovered_settings {
+            Some(self.settings_cx)
+        } else if self.hovered_downloads {
+            Some(self.downloads_cx)
+        } else if self.hovered_trash {
+            Some(self.trash_cx)
+        } else {
+            self.hovered_idx.and_then(|idx| self.slots.get(idx).map(|s| s.cx))
+        };
+        if let Some(gx) = target_glow_x {
+            if !self.shelf_glow_init || self.shelf_glow_alpha.pos < 0.04 {
+                self.shelf_glow_x.snap(gx);
+                self.shelf_glow_init = true;
+            } else {
+                self.shelf_glow_x.set_target(gx);
+            }
+            self.shelf_glow_alpha.set_target(1.0);
+        } else {
+            self.shelf_glow_alpha.set_target(0.0);
+        }
+        if self.shelf_glow_x.step(dt, SpringConfig::PILL_GLIDE)
+            || self.shelf_glow_alpha.step(dt, SpringConfig::SCALAR_FAST)
+        {
+            self.dirty = true;
+        }
+        if self.shelf_glow_x.is_moving(SpringConfig::PILL_GLIDE)
+            || self.shelf_glow_alpha.is_moving(SpringConfig::SCALAR_FAST)
+        {
+            still_moving = true;
+        }
+
+        // Smoothly glide floating tooltip X/Y and fade opacity in/out at 240 FPS with Spring1D!
         let want_tip = if self.hide_progress < 0.25 && !self.dragging_reorder {
             if self.hovered_spotlight {
                 Some((
@@ -826,40 +887,33 @@ impl DockWindow {
         } else {
             None
         };
-        let tk = 1.0 - (-22.0 * dt).exp();
         if let Some((tx, ty, txt)) = want_tip {
-            if self.tooltip_alpha < 0.04 {
-                self.tooltip_x = tx;
-                self.tooltip_y = ty;
+            if self.tooltip_alpha.pos < 0.04 {
+                self.tooltip_x.snap(tx);
+                self.tooltip_y.snap(ty);
             } else {
-                if (tx - self.tooltip_x).abs() > 0.3 {
-                    self.tooltip_x += (tx - self.tooltip_x) * tk;
-                    still_moving = true;
-                    self.dirty = true;
-                } else {
-                    self.tooltip_x = tx;
-                }
-                self.tooltip_y += (ty - self.tooltip_y) * tk;
+                self.tooltip_x.set_target(tx);
+                self.tooltip_y.set_target(ty);
             }
             if self.tooltip_text != txt {
                 self.tooltip_text = txt;
                 self.dirty = true;
             }
-            if (1.0 - self.tooltip_alpha) > 0.01 {
-                self.tooltip_alpha += (1.0 - self.tooltip_alpha) * tk;
-                still_moving = true;
-                self.dirty = true;
-            } else {
-                self.tooltip_alpha = 1.0;
-            }
-        } else if self.tooltip_alpha > 0.01 {
-            self.tooltip_alpha += (0.0 - self.tooltip_alpha) * (1.0 - (-26.0 * dt).exp());
-            if self.tooltip_alpha <= 0.01 {
-                self.tooltip_alpha = 0.0;
-            } else {
-                still_moving = true;
-            }
+            self.tooltip_alpha.set_target(1.0);
+        } else {
+            self.tooltip_alpha.set_target(0.0);
+        }
+        let tx_m = self.tooltip_x.step(dt, SpringConfig::PILL_GLIDE);
+        let ty_m = self.tooltip_y.step(dt, SpringConfig::PILL_GLIDE);
+        let ta_m = self.tooltip_alpha.step(dt, SpringConfig::SCALAR_FAST);
+        if tx_m || ty_m || ta_m {
             self.dirty = true;
+        }
+        if self.tooltip_x.is_moving(SpringConfig::PILL_GLIDE)
+            || self.tooltip_y.is_moving(SpringConfig::PILL_GLIDE)
+            || self.tooltip_alpha.is_moving(SpringConfig::SCALAR_FAST)
+        {
+            still_moving = true;
         }
 
         // ONLY stay in high-FPS animation mode when something is actually moving or cursor just moved!
@@ -1000,30 +1054,20 @@ impl DockWindow {
                 );
             }
 
-            // Subtle ambient shelf glow under the currently hovered icon!
-            if let Some(hcx) = if self.hovered_spotlight {
-                Some(self.spotlight_cx)
-            } else if self.hovered_launchpad {
-                Some(self.launchpad_cx)
-            } else if self.hovered_settings {
-                Some(self.settings_cx)
-            } else if self.hovered_downloads {
-                Some(self.downloads_cx)
-            } else if self.hovered_trash {
-                Some(self.trash_cx)
-            } else {
-                self.hovered_idx.and_then(|idx| self.slots.get(idx).map(|s| s.cx))
-            } {
+            // V5.1 Liquid-Light Gliding Ambient Shelf Glow under hovered icon!
+            let ga = self.shelf_glow_alpha.pos.clamp(0.0, 1.0);
+            if ga > 0.015 {
+                let hcx = self.shelf_glow_x.pos.clamp(pill_left + 28.0, pill_right - 28.0);
                 draw_soft_glow_ellipse(
                     &d2d,
-                    hcx.clamp(pill_left + 28.0, pill_right - 28.0),
+                    hcx,
                     pill_bottom - 14.0,
-                    icon_base * 0.72,
+                    icon_base * 0.76,
                     16.0,
                     ((wr as f32 * 0.45 + 255.0 * 0.55).min(255.0)) as u8,
                     ((wg as f32 * 0.45 + 255.0 * 0.55).min(255.0)) as u8,
                     ((wb as f32 * 0.45 + 255.0 * 0.55).min(255.0)) as u8,
-                    0.22,
+                    0.24 * ga,
                 );
             }
 
@@ -1374,31 +1418,27 @@ impl DockWindow {
                 draw_macos_trash_icon(gfx, &d2d, tr_rect, self.trash_items > 0, cfg.icon_style, accent, self.hovered_trash);
             }
 
-            // 3. Smoothly Gliding Floating macOS Tooltip with Drop Shadow & Pointer Arrow
-            if self.tooltip_alpha > 0.02 && !self.tooltip_text.is_empty() {
-                let a = self.tooltip_alpha.clamp(0.0, 1.0);
+            // 3. V5.1 Spring-Gliding Liquid Glass Floating macOS Tooltip with Specular Rim & Pointer Arrow
+            let tip_a = self.tooltip_alpha.pos.clamp(0.0, 1.0);
+            if tip_a > 0.02 && !self.tooltip_text.is_empty() {
+                let a = tip_a;
                 let (tw, _) = gfx.measure_text(&self.tooltip_text, 12.0, weight_medium());
-                let box_w = (tw + 22.0).clamp(54.0, 200.0);
+                let box_w = (tw + 24.0).clamp(56.0, 210.0);
                 let box_h = 26.0;
-                let left = (self.tooltip_x - box_w * 0.5).clamp(4.0, self.win_w_dip - box_w - 4.0);
-                let top = (self.tooltip_y - box_h - 4.0 + (1.0 - a) * 4.0).max(2.0);
+                let left = (self.tooltip_x.pos - box_w * 0.5).clamp(4.0, self.win_w_dip - box_w - 4.0);
+                let top = (self.tooltip_y.pos - box_h - 4.0 + (1.0 - a) * 5.0).max(2.0);
                 let tr_rect = D2D_RECT_F {
                     left,
                     top,
                     right: left + box_w,
                     bottom: top + box_h,
                 };
-                draw_soft_shadow(&d2d, tr_rect, 9.0, 5.0, 2.5, if is_light_dock { 0.22 * a } else { 0.36 * a });
-                let tr_rr = D2D1_ROUNDED_RECT { rect: tr_rect, radiusX: 9.0, radiusY: 9.0 };
+                draw_soft_shadow(&d2d, tr_rect, 10.0, 6.0, 2.5, if is_light_dock { 0.22 * a } else { 0.40 * a });
+                let tr_rr = D2D1_ROUNDED_RECT { rect: tr_rect, radiusX: 10.0, radiusY: 10.0 };
                 let tip_bg = if is_light_dock {
-                    rgba(248, 250, 255, 0.96 * a)
+                    rgba(248, 250, 255, 0.94 * a)
                 } else {
-                    rgba(16, 18, 26, 0.94 * a)
-                };
-                let tip_bd = if is_light_dock {
-                    rgba(20, 24, 38, 0.16 * a)
-                } else {
-                    rgba(255, 255, 255, 0.22 * a)
+                    rgba(18, 21, 32, 0.90 * a)
                 };
                 let tip_fg = if is_light_dock {
                     rgba(16, 18, 28, 0.96 * a)
@@ -1408,10 +1448,8 @@ impl DockWindow {
                 if let Some(tbg) = solid_brush(&d2d, tip_bg) {
                     unsafe { d2d.FillRoundedRectangle(&tr_rr, &tbg); }
                 }
-                if let Some(tbd) = solid_brush(&d2d, tip_bd) {
-                    unsafe { d2d.DrawRoundedRectangle(&tr_rr, &tbd, 1.0, None); }
-                }
-                let ax = self.tooltip_x.clamp(left + 10.0, left + box_w - 10.0);
+                draw_liquid_glass_rim(&d2d, tr_rect, 10.0, 0.34 * a, 0.12 * a, 0.18 * a, 0.9);
+                let ax = self.tooltip_x.pos.clamp(left + 11.0, left + box_w - 11.0);
                 draw_polygon_filled(
                     gfx,
                     &d2d,

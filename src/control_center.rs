@@ -351,6 +351,7 @@ pub struct ControlCenterWindow {
     sliders_init: bool,
     sliders_moving: bool,
     orb_scales: [f32; 6],
+    orb_vels: [f32; 6],
     orbs_moving: bool,
     last_anim: Instant,
     eq_phase: f32,
@@ -429,6 +430,7 @@ impl ControlCenterWindow {
                 sliders_init: false,
                 sliders_moving: false,
                 orb_scales: [1.0; 6],
+                orb_vels: [0.0; 6],
                 orbs_moving: false,
                 last_anim: Instant::now(),
                 eq_phase: 0.0,
@@ -572,6 +574,7 @@ impl ControlCenterWindow {
         self.sliders_init = false;
         self.sliders_moving = false;
         self.orb_scales = [1.0; 6];
+        self.orb_vels = [0.0; 6];
         self.orbs_moving = false;
         self.last_anim = Instant::now();
         self.mouse_local = None;
@@ -767,18 +770,28 @@ impl ControlCenterWindow {
             (SHADOW_PAD + 37.0, SHADOW_PAD + 279.0),
             (SHADOW_PAD + 123.0, SHADOW_PAD + 279.0),
         ];
+        let mut any_orb_moving = false;
         for (idx, (ocx, ocy)) in orb_targets.iter().enumerate() {
             let hov = self
                 .mouse_local
                 .map(|(mx, my)| (mx - ocx).hypot(my - ocy) <= 37.5)
                 .unwrap_or(false);
-            let tgt = if hov { 1.055f32 } else { 1.0f32 };
-            if (tgt - self.orb_scales[idx]).abs() > 0.002 {
-                self.orb_scales[idx] = tgt;
+            let tgt = if hov { 1.075f32 } else { 1.0f32 };
+            let mut sp = Spring1D {
+                pos: self.orb_scales[idx],
+                vel: self.orb_vels[idx],
+                target: tgt,
+            };
+            if sp.step(dt, SpringConfig::TACTILE_ORB) {
+                self.orb_scales[idx] = sp.pos;
+                self.orb_vels[idx] = sp.vel;
                 self.dirty = true;
             }
+            if sp.is_moving(SpringConfig::TACTILE_ORB) {
+                any_orb_moving = true;
+            }
         }
-        self.orbs_moving = false;
+        self.orbs_moving = any_orb_moving;
 
         if !self.dirty {
             if anim_moved {

@@ -1,6 +1,6 @@
 [package]
 name = "aether-interface"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2021"
 description = "Aether Interface Pro V5 Velocity Engine — Native 240Hz Windows 10/11 macOS 26 Tahoe Liquid Glass Desktop Shell with Critically-Damped Spring Physics, Persistent RAM Icon & Surface Caches, Zero-Alloc Brush Pool, Native AppBar Menu Bar, Ultra-Reliable Alt+Tab, Dynamic Island & 13 Widgets"
 

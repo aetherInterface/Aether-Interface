@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL, VK_NUMLOCK};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -13,14 +13,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial};
+use crate::config::{tr, AppConfig};
 use crate::gfx::{
-    draw_ios26_liquid_glass_panel, draw_text_left, draw_text_right, rgba, solid_brush,
-    weight_bold, weight_semibold, wide, DCompSurface, GfxContext,
+    d2d_bitmap_from_pbgra, draw_ios26_liquid_glass_panel, draw_text_left, draw_text_right, rgba,
+    solid_brush, weight_bold, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::icons_vec::{draw_sf_capslock, draw_sf_gamepad, draw_sf_mic, draw_sf_moon, draw_sf_sparkle, draw_sf_sun};
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, map_window_backdrop_src,
+};
 use crate::shared::PowerPlan;
 use crate::shell::{get_dpi_scale, get_primary_monitor_rect};
+use crate::spring::{Spring1D, SpringConfig};
 
 const OSD_CLASS: &str = "AetherLiquidOsdHud26Wnd";
 const OSD_W: f32 = 248.0;
@@ -46,6 +50,8 @@ pub enum OsdKind {
 pub struct OsdHudWindow {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     anchor_x: i32,
     anchor_y: i32,
@@ -53,8 +59,9 @@ pub struct OsdHudWindow {
     h_px: u32,
 
     active: Option<(OsdKind, Instant)>,
-    fade_alpha: f32,
-    slide_y: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
+    bar_spring: Spring1D,
     last_anim: Instant,
     dirty: bool,
 
@@ -102,19 +109,30 @@ impl OsdHudWindow {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 anchor_x: mon.left + 200,
                 anchor_y: mon.bottom - 180,
                 w_px: ((OSD_W + SHADOW_PAD * 2.0) * dpi).round() as u32,
                 h_px: ((OSD_H + SHADOW_PAD * 2.0) * dpi).round() as u32,
                 active: None,
-                fade_alpha: 0.0,
-                slide_y: 12.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(14.0),
+                bar_spring: Spring1D::new(0.75),
                 last_anim: Instant::now(),
                 dirty: false,
                 prev_caps: init_caps,
                 prev_num: init_num,
             })
+        }
+    }
+
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
         }
     }
 
@@ -134,10 +152,28 @@ impl OsdHudWindow {
         self.anchor_x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
         self.anchor_y = mon.bottom - self.h_px as i32 - (108.0 * dpi).round() as i32;
 
-        if self.active.is_none() {
-            self.fade_alpha = 0.08;
-            self.slide_y = 12.0;
+        let was_hidden = self.active.is_none();
+        if was_hidden {
+            self.backdrop_bmp = None;
+            self.backdrop_pixels = capture_screen_region_blurred(
+                windows::Win32::Foundation::RECT {
+                    left: self.anchor_x,
+                    top: self.anchor_y,
+                    right: self.anchor_x + self.w_px as i32,
+                    bottom: self.anchor_y + self.h_px as i32,
+                },
+                cfg.glass_blur,
+            );
+            self.alpha_spring.snap(0.06);
+            self.slide_spring.snap(14.0);
+            if let OsdKind::Brightness(pct) = &kind {
+                self.bar_spring.snap(((*pct).min(100) as f32) / 100.0);
+            }
+        } else if let OsdKind::Brightness(pct) = &kind {
+            self.bar_spring.set_target(((*pct).min(100) as f32) / 100.0);
         }
+        self.alpha_spring.set_target(1.0);
+        self.slide_spring.set_target(0.0);
         self.active = Some((kind, Instant::now() + Duration::from_millis(1450)));
         self.last_anim = Instant::now();
         self.dirty = true;
@@ -147,7 +183,7 @@ impl OsdHudWindow {
                 self.hwnd,
                 HWND_TOPMOST,
                 self.anchor_x,
-                self.anchor_y + (self.slide_y * dpi).round() as i32,
+                self.anchor_y + (self.slide_spring.pos * dpi).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -158,7 +194,9 @@ impl OsdHudWindow {
 
     pub fn hide(&mut self) {
         self.active = None;
-        self.surface = None; // 0.00 MB RAM!
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
+        // V5.1 Velocity: keep DCompSurface warm in RAM (~190 KB) for 0.0 ms OSD pop!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -200,19 +238,26 @@ impl OsdHudWindow {
         self.last_anim = now;
 
         let fading_out = now >= until;
-        let target_a = if fading_out { 0.0 } else { 1.0 };
-        let target_y = if fading_out { 10.0 } else { 0.0 };
-        let k = 1.0 - (-24.0 * dt).exp();
-        self.fade_alpha += (target_a - self.fade_alpha) * k;
-        self.slide_y += (target_y - self.slide_y) * k;
+        self.alpha_spring.set_target(if fading_out { 0.0 } else { 1.0 });
+        self.slide_spring.set_target(if fading_out { 12.0 } else { 0.0 });
+        let slide_cfg = if fading_out {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_m = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_m = self.slide_spring.step(dt, slide_cfg);
+        if matches!(kind, OsdKind::Brightness(_)) && self.bar_spring.step(dt, SpringConfig::SCALAR_FAST) {
+            self.dirty = true;
+        }
 
-        if fading_out && self.fade_alpha <= 0.03 {
+        if fading_out && (self.alpha_spring.pos <= 0.025 || (!a_m && !y_m)) {
             self.hide();
             return;
         }
 
-        let a_u8 = (self.fade_alpha.clamp(0.04, 1.0) * 255.0).round() as u8;
-        let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+        let a_u8 = (self.alpha_spring.pos.clamp(0.03, 1.0) * 255.0).round() as u8;
+        let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
 
         if !self.dirty {
             if let Some(s) = self.surface.as_ref() {
@@ -229,6 +274,12 @@ impl OsdHudWindow {
                 return;
             }
         }
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
+        }
         let d2d = {
             let s = self.surface.as_ref().unwrap();
             s.begin_draw();
@@ -237,7 +288,7 @@ impl OsdHudWindow {
 
         let lang = cfg.language;
         let accent = cfg.accent_rgb();
-        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let light = cfg.is_light_mode();
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
 
         let pill = D2D_RECT_F {
@@ -257,7 +308,30 @@ impl OsdHudWindow {
             OsdKind::PowerPlan(p) => p.accent_rgb(),
             _ => [132, 144, 168],
         };
-        draw_ios26_liquid_glass_panel(gfx, &d2d, pill, OSD_H * 0.5, pill_accent, light);
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let sz = unsafe { bmp.GetSize() };
+            let src = map_window_backdrop_src(
+                pill,
+                OSD_W + SHADOW_PAD * 2.0,
+                OSD_H + SHADOW_PAD * 2.0,
+                sz.width,
+                sz.height,
+            );
+            draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                Some((bmp, src)),
+                pill,
+                OSD_H * 0.5,
+                (cfg.glass_opacity + 0.12).min(0.88),
+                light,
+                pill_accent,
+                None,
+                false,
+            );
+        } else {
+            draw_ios26_liquid_glass_panel(gfx, &d2d, pill, OSD_H * 0.5, pill_accent, light);
+        }
 
         let cy = (pill.top + pill.bottom) * 0.5;
         let icx = pill.left + 26.0;
@@ -307,7 +381,7 @@ impl OsdHudWindow {
                 if let Some(tb) = solid_brush(&d2d, rgba(255, 255, 255, 0.16)) {
                     unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar, radiusX: 4.0, radiusY: 4.0 }, &tb); }
                 }
-                let fw = (bar.right - bar.left) * (pct.min(100) as f32 / 100.0);
+                let fw = (bar.right - bar.left) * self.bar_spring.pos.clamp(0.0, 1.0);
                 if fw > 2.0 {
                     if let Some(fb) = solid_brush(&d2d, rgba(255, 218, 92, 0.98)) {
                         unsafe {

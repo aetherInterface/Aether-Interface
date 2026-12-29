@@ -251,6 +251,7 @@ struct AppState {
 
     started_at: Instant,
     prewarm_done: bool,
+    deep_warm_done: bool,
     last_fast_win_check: Instant,
     last_housekeeping: Instant,
     last_primary_mon: windows::Win32::Foundation::RECT,
@@ -727,7 +728,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    // V5 Velocity Deferred Pre-Warm (~750 ms after boot when idle): pre-allocates overlay surfaces
+    // V5.1 Velocity Deferred Pre-Warm (~750 ms after boot when idle): pre-allocates overlay surfaces
     // and Page 1 Launchpad icons into RAM so even the VERY FIRST open runs at locked 240 FPS with 0 ms stall!
     if !app.prewarm_done
         && app.benchmark_until.is_none()
@@ -740,6 +741,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         app.control_center.prewarm(&app.gfx);
         app.settings.prewarm(&app.gfx);
         app.alt_tab.prewarm(&app.gfx);
+        app.osd_hud.prewarm(&app.gfx);
     }
 
     let overlay_animating = app.launchpad.is_animating()
@@ -747,7 +749,24 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.control_center.is_animating()
         || app.settings.is_animating()
         || app.power_dialog.is_animating()
-        || app.alt_tab.is_animating();
+        || app.alt_tab.is_animating()
+        || app.downloads_stack.is_animating()
+        || app.osd_hud.is_animating();
+
+    // V5.1 Progressive Deep RAM Warmer: trickles remaining Launchpad pages' icons & all 16 4K wallpaper
+    // preset thumbnails into RAM during idle housekeeping ticks with 0.0 ms UI impact!
+    if app.prewarm_done
+        && !app.deep_warm_done
+        && !overlay_animating
+        && !app.is_true_fullscreen
+        && app.benchmark_until.is_none()
+    {
+        let lp_done = app.launchpad.prewarm_next_batch(&app.gfx, &app.cfg);
+        let wp_done = app.settings.prewarm_next_wallpaper(&app.gfx);
+        if lp_done && wp_done {
+            app.deep_warm_done = true;
+        }
+    }
 
     if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(220) {
         app.last_fast_win_check = now;
@@ -1157,6 +1176,10 @@ fn is_any_dirty() -> bool {
                         || a.tray_capsule.is_dirty()
                         || a.island.is_dirty()
                         || a.alt_tab.is_dirty()
+                        || (a.downloads_stack.visible && a.downloads_stack.dirty)
+                        || (a.power_dialog.visible && a.power_dialog.dirty)
+                        || (a.mission_control.visible && a.mission_control.dirty)
+                        || (a.quick_look.visible && a.quick_look.dirty)
                         || a.finder.is_dirty()
                 })
             })
@@ -1979,6 +2002,7 @@ fn main() {
         pending_actions: Vec::new(),
         started_at: now,
         prewarm_done: false,
+        deep_warm_done: false,
         last_fast_win_check: now - Duration::from_secs(1),
         last_housekeeping: now - Duration::from_secs(1),
         last_primary_mon: get_primary_monitor_rect(),

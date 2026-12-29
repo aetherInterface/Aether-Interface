@@ -100,7 +100,9 @@ pub struct LaunchpadWindow {
     cat_pill_spring: Spring1D,
     page_slide: Spring1D,
     tile_scales: [f32; PER_PAGE],
+    tile_vels: [f32; PER_PAGE],
     tiles_animating: bool,
+    warm_cursor: usize,
     last_anim: Instant,
 
     all_apps: Vec<IndexedApp>,
@@ -174,7 +176,9 @@ impl LaunchpadWindow {
                 cat_pill_spring: Spring1D::new(0.0),
                 page_slide: Spring1D::new(0.0),
                 tile_scales: [0.0; PER_PAGE],
+                tile_vels: [0.0; PER_PAGE],
                 tiles_animating: false,
+                warm_cursor: 0,
                 last_anim: Instant::now(),
                 all_apps: Vec::new(),
                 last_indexed_at: None,
@@ -193,8 +197,43 @@ impl LaunchpadWindow {
         }
     }
 
-    /// V5 Velocity Pre-Warm: allocates DCompSurface and pre-populates Page 1 icons into RAM cache
-    /// while idle after boot so even the very first `Win` press opens instantaneously at 240 FPS!
+    /// V5.1 Progressive Idle Icon Warmer: warms remaining app pages 6 icons per idle tick
+    /// so flipping to Page 2/3/Games/Tools has 0.0 ms disk/Shell extraction latency!
+    pub fn prewarm_next_batch(&mut self, gfx: &GfxContext, cfg: &AppConfig) -> bool {
+        self.poll_bg_apps(Some(cfg));
+        if self.all_apps.is_empty() {
+            return false;
+        }
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            } else {
+                return true;
+            }
+        }
+        let Some(s) = self.surface.as_ref() else {
+            return true;
+        };
+        let mut warmed = 0usize;
+        while self.warm_cursor < self.all_apps.len() && warmed < 6 {
+            let key = self.all_apps[self.warm_cursor].icon_path.clone();
+            self.warm_cursor += 1;
+            if !key.is_empty() && !self.icon_cache.contains_key(&key) {
+                if let Some(bmp) = extract_app_icon_bitmap(
+                    gfx,
+                    &s.d2d,
+                    &key,
+                    cfg.icon_tint,
+                    cfg.wallpaper_accent_rgb,
+                    cfg.macos_app_icons,
+                ) {
+                    self.icon_cache.insert(key, bmp);
+                }
+                warmed += 1;
+            }
+        }
+        self.warm_cursor >= self.all_apps.len()
+    }
     pub fn prewarm(&mut self, gfx: &GfxContext, cfg: &AppConfig) {
         self.poll_bg_apps(Some(cfg));
         if self.surface.is_none() {
@@ -341,6 +380,7 @@ impl LaunchpadWindow {
         self.cat_pill_spring.snap(self.cat.index() as f32);
         self.page_slide.snap(0.0);
         self.tile_scales = [0.0; PER_PAGE];
+        self.tile_vels = [0.0; PER_PAGE];
         self.tiles_animating = false;
         self.visible = true;
         self.closing = false;
@@ -734,6 +774,7 @@ impl LaunchpadWindow {
             );
         } else {
             let slide_dx = self.page_slide.pos;
+            let mut any_tile_moving = false;
             for (slot, &app_idx) in self.filtered[start..end].iter().enumerate() {
                 let col = slot % GRID_COLS;
                 let row = slot / GRID_COLS;
@@ -744,23 +785,46 @@ impl LaunchpadWindow {
                     bottom: grid_t + (row + 1) as f32 * cell_h - 4.0,
                 };
                 let hov = self.is_hovered(cell) || self.kb_slot == Some(slot);
-                let sc = if hov { 1.0f32 } else { 0.0f32 };
-                self.tile_scales[slot] = sc;
-                if sc > 0.02 {
+                let tgt_sc = if hov { 1.0f32 } else { 0.0f32 };
+                let mut tsp = Spring1D {
+                    pos: self.tile_scales[slot],
+                    vel: self.tile_vels[slot],
+                    target: tgt_sc,
+                };
+                tsp.step(dt, SpringConfig::TACTILE_ORB);
+                self.tile_scales[slot] = tsp.pos;
+                self.tile_vels[slot] = tsp.vel;
+                if tsp.is_moving(SpringConfig::TACTILE_ORB) {
+                    any_tile_moving = true;
+                }
+                let sc = tsp.pos.clamp(0.0, 1.15);
+                if sc > 0.015 {
                     let is_kb = self.kb_slot == Some(slot);
                     if let Some(hb) = solid_brush(
                         &d2d,
-                        if is_kb { rgba(ar, ag, ab, 0.22 * sc) } else { rgba(255, 255, 255, 0.085 * sc) },
+                        if is_kb {
+                            rgba(ar, ag, ab, (0.22 * sc).min(0.32))
+                        } else {
+                            rgba(255, 255, 255, (0.095 * sc).min(0.16))
+                        },
                     ) {
                         unsafe {
                             d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cell, radiusX: 16.0, radiusY: 16.0 }, &hb);
                         }
                     }
-                    draw_liquid_glass_rim(&d2d, cell, 16.0, (if is_kb { 0.44 } else { 0.24 }) * sc, 0.08 * sc, 0.14 * sc, 0.95);
+                    draw_liquid_glass_rim(
+                        &d2d,
+                        cell,
+                        16.0,
+                        ((if is_kb { 0.44 } else { 0.26 }) * sc).min(0.55),
+                        (0.08 * sc).min(0.15),
+                        (0.14 * sc).min(0.22),
+                        0.95,
+                    );
                 }
 
-                let ico_sz = 58.0 + sc * 4.5;
-                let lift = sc * 2.5;
+                let ico_sz = 58.0 + sc * 5.2;
+                let lift = sc * 3.8;
                 let icx = (cell.left + cell.right) * 0.5;
                 let ico_r = D2D_RECT_F {
                     left: icx - ico_sz * 0.5,
@@ -825,6 +889,7 @@ impl LaunchpadWindow {
                 );
                 self.hits.push(HitItem { rect: cell, action: HitAction::LaunchApp(app_idx) });
             }
+            self.tiles_animating = any_tile_moving;
         }
 
         // 4. Page indicator dots (when > 1 page)
@@ -1021,6 +1086,8 @@ impl LaunchpadWindow {
                         Some(s) if s + 1 < page_count => self.kb_slot = Some(s + 1),
                         Some(_) if self.page + 1 < self.total_pages() => {
                             self.page += 1;
+                            self.page_slide.snap(54.0);
+                            self.page_slide.set_target(0.0);
                             self.kb_slot = Some(0);
                         }
                         _ => {}
@@ -1032,6 +1099,8 @@ impl LaunchpadWindow {
                         Some(s) if s > 0 => self.kb_slot = Some(s - 1),
                         Some(0) if self.page > 0 => {
                             self.page -= 1;
+                            self.page_slide.snap(-54.0);
+                            self.page_slide.set_target(0.0);
                             let prev_cnt = self
                                 .filtered
                                 .len()
@@ -1177,8 +1246,15 @@ impl LaunchpadWindow {
                             self.dirty = true;
                         }
                         HitAction::Page(p) => {
-                            self.page = p;
-                            self.dirty = true;
+                            if p != self.page {
+                                let dir = if p > self.page { 54.0 } else { -54.0 };
+                                self.page = p;
+                                self.page_slide.snap(dir);
+                                self.page_slide.set_target(0.0);
+                                self.tile_scales = [0.0; PER_PAGE];
+                                self.tile_vels = [0.0; PER_PAGE];
+                                self.dirty = true;
+                            }
                         }
                         HitAction::LaunchApp(idx) => {
                             if let Some(app) = self.all_apps.get(idx).cloned() {

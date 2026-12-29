@@ -52,6 +52,22 @@ impl SpringConfig {
         eps_pos: 0.002,
         eps_vel: 0.02,
     };
+
+    /// Magnetic macOS 26 Tahoe Fluid Dock magnification wave (instant follow, silky settle).
+    pub const DOCK_MAG: Self = Self {
+        stiffness: 520.0,
+        damping: 35.0,
+        eps_pos: 0.0012,
+        eps_vel: 0.015,
+    };
+
+    /// Tactile Apple orb / Launchpad tile hover lift & press rebound.
+    pub const TACTILE_ORB: Self = Self {
+        stiffness: 560.0,
+        damping: 33.0,
+        eps_pos: 0.0015,
+        eps_vel: 0.02,
+    };
 }
 
 #[derive(Debug, Clone, Copy)]

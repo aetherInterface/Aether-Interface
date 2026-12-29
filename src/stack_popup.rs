@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_SPACE};
@@ -16,16 +16,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{tr, AppConfig, IconTint};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_shadow,
-    draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_normal,
-    weight_semibold, wide, DCompSurface, GfxContext,
+    d2d_bitmap_from_pbgra, draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel,
+    draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap, rgba, solid_brush,
+    weight_bold, weight_medium, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+};
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, map_window_backdrop_src,
 };
 use crate::shared::AppAction;
 use crate::shell::{
     get_dpi_scale, get_primary_monitor_rect, launch_path, list_recent_in_dir, open_file_location,
     user_folder_path, DownloadFileEntry,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const STACK_CLASS: &str = "AetherDownloadsStackWnd";
 const POP_W_DIP: f32 = 352.0;
@@ -77,12 +80,18 @@ impl StackSortMode {
 pub struct DownloadsStackPopup {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
+    anchor_x: i32,
+    anchor_y: i32,
     pub visible: bool,
+    closing: bool,
     pub dirty: bool,
-    fade_alpha: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
     last_anim: Instant,
 
     active_folder: StackFolder,
@@ -139,12 +148,18 @@ impl DownloadsStackPopup {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 w_px,
                 h_px,
+                anchor_x: 100,
+                anchor_y: 100,
                 visible: false,
+                closing: false,
                 dirty: true,
-                fade_alpha: 1.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(14.0),
                 last_anim: Instant::now(),
                 active_folder: StackFolder::Downloads,
                 sort_mode: StackSortMode::Recent,
@@ -169,14 +184,25 @@ impl DownloadsStackPopup {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.visible && self.fade_alpha < 0.995
+        if !self.visible {
+            return false;
+        }
+        let cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(cfg)
     }
 
     pub fn toggle_at(&mut self, anchor_x_px: i32, dock_top_px: i32) {
-        if self.visible {
+        if self.visible && !self.closing {
             self.close();
             return;
         }
+        let was_closing = self.visible && self.closing;
         self.items = list_recent_in_dir(&self.active_folder.dir_path(), 7);
         sort_stack_items(&mut self.items, self.sort_mode);
         self.hovered_row = None;
@@ -184,23 +210,42 @@ impl DownloadsStackPopup {
         self.hovered_sort = false;
         self.hovered_footer = false;
         self.hovered_tab = None;
-        self.visible = true;
-        self.fade_alpha = 0.08;
-        self.last_anim = Instant::now();
-        self.dirty = true;
 
         let mon = get_primary_monitor_rect();
         let x = (anchor_x_px - (self.w_px as i32) / 2)
             .clamp(mon.left + 8, (mon.right - self.w_px as i32 - 8).max(mon.left));
         let y = (dock_top_px - self.h_px as i32 + (PAD * self.dpi_scale) as i32 - 8)
             .clamp(mon.top + 8, (mon.bottom - self.h_px as i32).max(mon.top));
+        self.anchor_x = x;
+        self.anchor_y = y;
+
+        if !was_closing {
+            self.backdrop_bmp = None;
+            self.backdrop_pixels = capture_screen_region_blurred(
+                windows::Win32::Foundation::RECT {
+                    left: x,
+                    top: y,
+                    right: x + self.w_px as i32,
+                    bottom: y + self.h_px as i32,
+                },
+                0.64,
+            );
+            self.alpha_spring.snap(0.06);
+            self.slide_spring.snap(16.0);
+        }
+        self.alpha_spring.set_target(1.0);
+        self.slide_spring.set_target(0.0);
+        self.visible = true;
+        self.closing = false;
+        self.last_anim = Instant::now();
+        self.dirty = true;
 
         unsafe {
             let _ = SetWindowPos(
                 self.hwnd,
                 HWND_TOPMOST,
                 x,
-                y,
+                y + (self.slide_spring.pos * self.dpi_scale).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_SHOWWINDOW,
@@ -212,9 +257,28 @@ impl DownloadsStackPopup {
     }
 
     pub fn close(&mut self) {
+        if !self.visible || self.closing {
+            return;
+        }
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(14.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
         self.visible = false;
-        self.surface = None; // 0 MB RAM while closed!
-        self.icon_cache.clear();
+        self.closing = false;
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
+        // V5.1 Velocity: keep DCompSurface & icon_cache warm in RAM for instant reopen!
+        if self.icon_cache.len() > 64 {
+            self.icon_cache.clear();
+        }
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -227,19 +291,30 @@ impl DownloadsStackPopup {
         let now = Instant::now();
         let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
         self.last_anim = now;
-        let mut fade_moved = false;
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-24.0 * dt).exp());
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_m = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_m = self.slide_spring.step(dt, slide_cfg);
+        let cur_y = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+
+        if self.closing {
+            let a = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if a <= 4 || (!a_m && !y_m) {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.anchor_x, cur_y, a);
             }
-            fade_moved = true;
+            return;
         }
+
         if !self.dirty {
-            if fade_moved {
+            if a_m || y_m {
                 if let Some(s) = self.surface.as_ref() {
-                    let a = (self.fade_alpha.clamp(0.05, 1.0) * 255.0).round() as u8;
-                    s.present_cached_alpha(a);
+                    let a = (self.alpha_spring.pos.clamp(0.05, 1.0) * 255.0).round() as u8;
+                    s.present_cached_pos_alpha(self.anchor_x, cur_y, a);
                 }
             }
             return;
@@ -254,6 +329,12 @@ impl DownloadsStackPopup {
             } else {
                 return;
             }
+        }
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
         }
 
         if let Some(s) = self.surface.as_ref() {
@@ -285,22 +366,35 @@ impl DownloadsStackPopup {
             s.d2d.clone()
         };
 
-        draw_soft_shadow(&d2d, card, 18.0, 12.0, 5.0, 0.58);
-        let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: 18.0, radiusY: 18.0 };
-        if let Some(bg) = linear_gradient_brush(
-            &d2d,
-            D2D_POINT_2F { x: card.left, y: card.top },
-            D2D_POINT_2F { x: card.left, y: card.bottom },
-            rgba(22, 25, 36, 0.96),
-            rgba(12, 14, 22, 0.98),
-        ) {
-            unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
+        let light = cfg.is_light_mode();
+        let [ar, ag, ab] = cfg.accent_rgb();
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let sz = unsafe { bmp.GetSize() };
+            let src = map_window_backdrop_src(
+                card,
+                POP_W_DIP + PAD * 2.0,
+                POP_H_DIP + PAD * 2.0,
+                sz.width,
+                sz.height,
+            );
+            draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                Some((bmp, src)),
+                card,
+                20.0,
+                (cfg.glass_opacity + 0.14).min(0.88),
+                light,
+                [ar, ag, ab],
+                None,
+                false,
+            );
+        } else {
+            draw_ios26_liquid_glass_panel(gfx, &d2d, card, 20.0, [ar, ag, ab], light);
         }
-        draw_liquid_glass_rim(&d2d, card, 18.0, 0.36, 0.14, 0.22, 1.05);
 
         // 3-Tab macOS Folder Stack Segmented Bar (Downloads | Desktop | Documents)
         let lang = cfg.language;
-        let [ar, ag, ab] = cfg.accent_rgb();
         let tab_bar = D2D_RECT_F {
             left: card.left + 12.0,
             top: card.top + 12.0,
@@ -481,8 +575,8 @@ impl DownloadsStackPopup {
         );
 
         if let Some(s) = self.surface.as_ref() {
-            let a = (self.fade_alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-            s.end_draw_and_present_alpha(gfx, a);
+            let a = (self.alpha_spring.pos.clamp(0.05, 1.0) * 255.0).round() as u8;
+            s.end_draw_and_present_pos_alpha(self.anchor_x, cur_y, a);
         }
     }
 

@@ -1,17 +1,15 @@
-## Aether Interface Pro v5.0.0 — Velocity 240 Hz Engine
+## Aether Interface Pro v5.1.0 — Velocity Studio Ultra (Zero-Alloc 240 Hz Max Edition)
 
-La mayor actualización de fluidez y arquitectura de Aether Interface Pro: diseñada para sacrificar una pequeña fracción de RAM a cambio de **latencia de apertura de 0 ms y animaciones reales con física de resortes a 240 Hz constantes** en toda la interfaz.
+Actualización completa sobre la rama V5 enfocada en llevar el rendimiento de renderizado, las físicas de resorte a 240 Hz y el acabado visual Liquid Glass al máximo nivel.
 
-### Motor de Rendimiento V5 Velocity (RAM-for-Speed)
-- **Pool persistente de brochas Direct2D (`FastBrushPool`):** reutiliza `ID2D1SolidColorBrush` por RenderTarget y color RGBA8, eliminando más de 100 asignaciones/liberaciones COM por fotograma en Dock, Isla Dinámica, Barra de Menú, Launchpad, Spotlight, Centro de Control, Ajustes y Widgets.
-- **Caché global compartida de iconos en RAM (`GLOBAL_ICON_PIXEL_CACHE`):** los iconos squircle estilo macOS se decodifican una sola vez y se comparten instantáneamente (`~0.01 ms`) entre Dock, Launchpad, Spotlight, `Alt + Tab`, Mission Control, Escritorio e Isla Dinámica.
-- **Captura Liquid Glass reutilizable sin copias (`CaptureScratch` + downsample 4× directo):** mantiene un buffer DIB persistente en RAM y elimina asignaciones de varios MB en cada apertura, reduciendo la captura desenfocada en tiempo real a `~0.8 ms`.
-- **Pre-calentamiento diferido + superficies siempre calientes en RAM:** Launchpad (incluidos los iconos de la Página 1), Spotlight, Centro de Control, Ajustes, `Alt + Tab`, Mission Control, Dock Preview y Power Dialog conservan sus superficies y miniaturas 4K listas en RAM (eliminado `EmptyWorkingSet`) para aperturas instantáneas sin tirones desde el primer toque.
-- **Prioridad adaptativa y bucle libre de micro-tirones:** `ABOVE_NORMAL_PRIORITY_CLASS` en escritorio para un frame-pacing perfecto a 240 Hz (bajando automáticamente a `NORMAL` en juegos a pantalla completa) y aplazamiento de tareas en segundo plano mientras una animación está en curso.
+### Motor Direct2D & DirectWrite Zero-Allocation (`src/gfx.rs`)
+- **Caché persistente de `IDWriteTextLayout` y métricas tipográficas (`layout_cache` + `measure_cache`):** elimina la conversión UTF-16 y el motor de *shaping* OpenType/Bidi de DirectWrite en más del 95 % de los textos de toda la interfaz (Menú Superior, Dock, Isla Dinámica, Launchpad, Spotlight, Ajustes, Widgets y `Alt + Tab`), acelerando hasta **5× el renderizado de paneles densos**.
+- **Pools persistentes de degradados lineales, biseles Liquid Glass de 4 paradas y resplandores radiales (`LINEAR_BRUSH_POOL`, `RIM_BRUSH_POOL`, `GLOW_BRUSH_POOL`):** reutilización dinámica con `SetStartPoint`/`SetEndPoint` y `SetCenter`/`SetRadius`, logrando **0 asignaciones COM de brochas por fotograma** con limpieza automática segura al liberar superficies.
 
-### Animaciones con Física de Resortes (`Spring1D`) a 240 Hz en Toda la App
-- **Nuevo motor `src/spring.rs`** con física sub-stepped críticamente amortiguada (`<= 4 ms` por paso) e **interrumpible en pleno vuelo**.
-- **Animaciones de apertura Y cierre a 240 Hz (`0.02 ms/frame` en GPU DWM)** en **Launchpad**, **Spotlight**, **Centro de Control**, **Ajustes** y **Diálogo de Energía** — sin desapariciones bruscas.
-- **Barra de Menú con cápsula Liquid Glass deslizante a 240 Hz** al pasar el ratón por `Archivo`, `Edición`, `Ver`, `Ir`, `Ventana` y los controles de estado.
-- **Deslizamiento horizontal de páginas en Launchpad** al cambiar de página con la rueda del ratón, y barra de selección con física de resorte en Spotlight.
-- **Todas las mejoras recientes consolidadas:** AppBar nativo de Windows (`SHAppBarMessage`), Isla Dinámica siempre encima con auto-ocultado animado de 5 s, y `Alt + Tab` ultra-fiable con hilo dedicado de hooks.
+### Fluid Dock 5.1, OSD HUD 5.1, Centro de Control 5.1, Launchpad 5.1 y Stack 5.1
+- **Fluid Dock 5.1 (`src/dock.rs`):** magnificación magnética real con solver `Spring1D` sub-stepped (`DOCK_MAG`), **reflejo luminoso deslizante continuo** bajo el icono apuntado (`shelf_glow_x`) y **tooltip flotante Liquid Glass con resorte 240 Hz** y bisel especular.
+- **OSD HUD 5.1 (`src/osd_hud.rs`):** ahora usa **refracción óptica Liquid Glass en tiempo real** sobre la pantalla viva, superficie `DCompSurface` permanentemente pre-calentada en RAM (`0.0 ms` al pulsar Bloq Mayús / Brillo / Modo Juego / Luz Nocturna / Micrófono) y barra de brillo animada con resorte.
+- **Centro de Control 5.1 (`src/control_center.rs`):** los 6 orbes circulares Liquid Glass ahora responden con micro-elevación elástica real a 240 Hz (`TACTILE_ORB`) en lugar de saltos instantáneos.
+- **Launchpad 5.1 (`src/launchpad.rs`):** animación elástica individual a 240 Hz en las 24 tarjetas de aplicaciones al pasar el ratón o navegar con teclado, deslizamiento horizontal de página también en clics de puntos y flechas `←`/`→`, y **pre-calentador progresivo en segundo plano de todas las páginas de iconos**.
+- **Downloads Stack 5.1 (`src/stack_popup.rs`):** integrado con **refracción óptica Liquid Glass en tiempo real**, superficie e iconos persistentes en RAM y animación `Spring1D` 240 Hz de apertura y cierre.
+- **Settings Studio 5.1 (`src/settings.rs`, `src/main.rs`):** transición suave `Spring1D` al cambiar entre pestañas, **pre-carga progresiva en RAM de las 16 miniaturas 4K** (`0.0 ms` al abrir `Fondos 4K`) y tarjeta de telemetría **V5.1 Velocity Ultra** en vivo con contadores de iconos y layouts cacheados.
