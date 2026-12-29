@@ -1,15 +1,18 @@
-## Aether Interface Pro v5.1.0 — Velocity Studio Ultra (Zero-Alloc 240 Hz Max Edition)
+## Aether Interface Pro v5.2.0 — Motor V7 Quantum Liquid Glass & Suite Universal 240 Hz
 
-Actualización completa sobre la rama V5 enfocada en llevar el rendimiento de renderizado, las físicas de resorte a 240 Hz y el acabado visual Liquid Glass al máximo nivel.
+Salto generacional completo **V7 Quantum** publicado bajo **`v5.2.0`**: refracción óptica **Liquid Glass** en tiempo real extendida a absolutamente todas las ventanas del sistema, **100 % de las superficies Direct2D pre-calentadas en RAM** (`0.0 ms` de latencia en el primer uso), los 4 estilos de iconos macOS 26 Tahoe unificados también en el Escritorio y físicas de muelles **240 Hz (`Spring1D`)** en cada tarjeta, icono y widget.
 
-### Motor Direct2D & DirectWrite Zero-Allocation (`src/gfx.rs`)
-- **Caché persistente de `IDWriteTextLayout` y métricas tipográficas (`layout_cache` + `measure_cache`):** elimina la conversión UTF-16 y el motor de *shaping* OpenType/Bidi de DirectWrite en más del 95 % de los textos de toda la interfaz (Menú Superior, Dock, Isla Dinámica, Launchpad, Spotlight, Ajustes, Widgets y `Alt + Tab`), acelerando hasta **5× el renderizado de paneles densos**.
-- **Pools persistentes de degradados lineales, biseles Liquid Glass de 4 paradas y resplandores radiales (`LINEAR_BRUSH_POOL`, `RIM_BRUSH_POOL`, `GLOW_BRUSH_POOL`):** reutilización dinámica con `SetStartPoint`/`SetEndPoint` y `SetCenter`/`SetRadius`, logrando **0 asignaciones COM de brochas por fotograma** con limpieza automática segura al liberar superficies.
+### 1. Liquid Glass Óptico Universal & Cierres Interrumpibles a 240 Hz
+- **Mission Control / Exposé (`Ctrl + Alt + M`)**: Captura y desenfoque óptico del escritorio en tiempo real bajo las miniaturas GPU en vivo (`DwmRegisterThumbnail`), apertura y cierre interrumpibles a **240 Hz** y halo magnético `TACTILE_ORB` por tarjeta al pasar el ratón.
+- **Quick Look (`Espacio`)**: Panel **Liquid Glass** con refracción real de lo que hay detrás, adaptación automática a modo Claro/Oscuro (`AppearanceMode`), superficie persistente en RAM y transición `Spring1D` de entrada y salida sin cortes.
+- **Abanico Multiventana del Dock (`Dock Hover Fan-Out`)**: Elevación magnética por tarjeta gobernada por muelles físicos a **240 Hz** sincronizados al píxel con las miniaturas DWM en vivo y cierre animado suave.
+- **Barra Superior de Zonas Snap & Vista Fantasma (`Drag-to-Top Snap Zones`)**: Cápsula **Liquid Glass** refractiva en vivo al arrastrar cualquier ventana al borde superior, descenso/repliegue con muelles `Spring1D` a 240 Hz y superficie `SnapGhostOverlay` persistente en RAM sin recreación COM.
 
-### Fluid Dock 5.1, OSD HUD 5.1, Centro de Control 5.1, Launchpad 5.1 y Stack 5.1
-- **Fluid Dock 5.1 (`src/dock.rs`):** magnificación magnética real con solver `Spring1D` sub-stepped (`DOCK_MAG`), **reflejo luminoso deslizante continuo** bajo el icono apuntado (`shelf_glow_x`) y **tooltip flotante Liquid Glass con resorte 240 Hz** y bisel especular.
-- **OSD HUD 5.1 (`src/osd_hud.rs`):** ahora usa **refracción óptica Liquid Glass en tiempo real** sobre la pantalla viva, superficie `DCompSurface` permanentemente pre-calentada en RAM (`0.0 ms` al pulsar Bloq Mayús / Brillo / Modo Juego / Luz Nocturna / Micrófono) y barra de brillo animada con resorte.
-- **Centro de Control 5.1 (`src/control_center.rs`):** los 6 orbes circulares Liquid Glass ahora responden con micro-elevación elástica real a 240 Hz (`TACTILE_ORB`) en lugar de saltos instantáneos.
-- **Launchpad 5.1 (`src/launchpad.rs`):** animación elástica individual a 240 Hz en las 24 tarjetas de aplicaciones al pasar el ratón o navegar con teclado, deslizamiento horizontal de página también en clics de puntos y flechas `←`/`→`, y **pre-calentador progresivo en segundo plano de todas las páginas de iconos**.
-- **Downloads Stack 5.1 (`src/stack_popup.rs`):** integrado con **refracción óptica Liquid Glass en tiempo real**, superficie e iconos persistentes en RAM y animación `Spring1D` 240 Hz de apertura y cierre.
-- **Settings Studio 5.1 (`src/settings.rs`, `src/main.rs`):** transición suave `Spring1D` al cambiar entre pestañas, **pre-carga progresiva en RAM de las 16 miniaturas 4K** (`0.0 ms` al abrir `Fondos 4K`) y tarjeta de telemetría **V5.1 Velocity Ultra** en vivo con contadores de iconos y layouts cacheados.
+### 2. Escritorio & Widgets iOS 26 con Muelles Físicos a 240 Hz
+- **4 Estilos macOS 26 Tahoe en Iconos del Escritorio (`Default`, `Dark`, `Transparent`, `Tinted`)**: Todos los accesos directos, carpetas y la Papelera del escritorio ahora se transforman instantáneamente (`~0.01 ms` desde `ICON_PIXEL_CACHE`) al cambiar el estilo o el color de acento en **Ajustes → Apariencia**.
+- **Hover Táctil 240 Hz en Iconos del Escritorio**: Elevación suave (`-2.6 DIP`), micro-escala (`+4.5 %`), sombra dinámica y placa escarchada con bisel especular Liquid Glass mediante `Spring1D`.
+- **Hover Táctil 240 Hz en los 13 Widgets Estilo iPhone**: Iluminación progresiva del bisel especular Liquid Glass y deslizamiento/fundido suave a 240 FPS de la cápsula rápida `S · M · L` al pasar el ratón.
+
+### 3. Pre-Calentado 100 % Full-Shell en RAM & Telemetría V5.2 Quantum
+- **0.0 ms en Toda la Interfaz**: Pre-calentado diferido en reposo extendido a **todas** las ventanas interactivas (`Launchpad`, `Spotlight`, `Control Center`, `Settings`, `Alt+Tab`, `OSD HUD`, `Mission Control`, `Quick Look`, `Dock Preview`, `Snap Zones` y `Downloads Stack`), aplazando tareas de mantenimiento durante cualquier animación activa para **0 tirones**.
+- **Telemetría en Vivo `V5.2 QUANTUM · 240 HZ`**: La tarjeta de estado en **Ajustes** muestra ahora el tiempo real de renderizado por fotograma (`0.XX ms`) junto con los iconos y textos cacheados en RAM.

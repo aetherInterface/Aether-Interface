@@ -44,18 +44,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial, IconTint};
+use crate::config::{tr, AppConfig, IconTint};
 use crate::gfx::{
-    bitmap_from_file, draw_fallback_app_icon, draw_fast_bitmap, draw_ios26_liquid_glass_panel,
-    draw_liquid_glass_rim, draw_squircle_bitmap, draw_text_center, draw_text_left,
-    draw_text_right, extract_app_icon_bitmap, rgba, solid_brush, weight_bold, weight_medium,
-    weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+    bitmap_from_file, d2d_bitmap_from_pbgra, draw_fallback_app_icon, draw_fast_bitmap,
+    draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_squircle_bitmap, draw_text_center,
+    draw_text_left, draw_text_right, extract_app_icon_bitmap, rgba, solid_brush, weight_bold,
+    weight_medium, weight_normal, weight_semibold, wide, DCompSurface, GfxContext,
+};
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, map_window_backdrop_src,
 };
 use crate::shared::AppAction;
 use crate::shell::{
     copy_text_to_clipboard, get_cursor_monitor_rect, get_dpi_scale, get_primary_monitor_rect,
     launch_path, open_file_location,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const QL_CLASS: &str = "AetherQuickLook26Wnd";
 const PANEL_W: f32 = 650.0;
@@ -94,6 +98,8 @@ pub struct QuickLookWindow {
     preview_generation: u64,
     loading: bool,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
@@ -101,9 +107,10 @@ pub struct QuickLookWindow {
     anchor_y: i32,
 
     pub visible: bool,
+    closing: bool,
     pub dirty: bool,
-    fade_alpha: f32,
-    slide_y: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
     last_anim: Instant,
     mouse_local: Option<(f32, f32)>,
     hits: Vec<(D2D_RECT_F, QlHit)>,
@@ -167,15 +174,18 @@ impl QuickLookWindow {
                 preview_generation: 0,
                 loading: false,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 w_px: ((PANEL_W + SHADOW_PAD * 2.0) * dpi).round() as u32,
                 h_px: ((PANEL_H + SHADOW_PAD * 2.0) * dpi).round() as u32,
                 anchor_x: mon.left + 200,
                 anchor_y: mon.top + 160,
                 visible: false,
+                closing: false,
                 dirty: false,
-                fade_alpha: 1.0,
-                slide_y: 0.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(16.0),
                 last_anim: Instant::now(),
                 mouse_local: None,
                 hits: Vec::new(),
@@ -198,12 +208,30 @@ impl QuickLookWindow {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35)
+        if !self.visible {
+            return false;
+        }
+        let cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(cfg)
     }
 
     pub fn toggle_path(&mut self, path: &str) {
-        if self.visible && self.target_path.eq_ignore_ascii_case(path) {
+        if self.visible && !self.closing && self.target_path.eq_ignore_ascii_case(path) {
             self.close();
         } else {
             self.open_path(path);
@@ -242,8 +270,9 @@ impl QuickLookWindow {
         self.kind = QuickLookKind::File;
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.loading = self.preview_requests.send((self.preview_generation, path.to_owned(), refresh_siblings)).is_ok();
-        let was_visible = self.visible;
-        if !was_visible {
+        let was_open_active = self.visible && !self.closing;
+        let was_closing = self.visible && self.closing;
+        if !was_open_active {
             let mon = get_cursor_monitor_rect();
             let dpi = get_dpi_scale(self.hwnd);
             self.dpi_scale = dpi;
@@ -252,9 +281,24 @@ impl QuickLookWindow {
             self.anchor_x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
             self.anchor_y = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2;
 
+            if !was_closing {
+                self.backdrop_bmp = None;
+                self.backdrop_pixels = capture_screen_region_blurred(
+                    windows::Win32::Foundation::RECT {
+                        left: self.anchor_x,
+                        top: self.anchor_y,
+                        right: self.anchor_x + self.w_px as i32,
+                        bottom: self.anchor_y + self.h_px as i32,
+                    },
+                    0.66,
+                );
+                self.alpha_spring.snap(0.06);
+                self.slide_spring.snap(16.0);
+            }
+            self.alpha_spring.set_target(1.0);
+            self.slide_spring.set_target(0.0);
             self.visible = true;
-            self.fade_alpha = 0.08;
-            self.slide_y = 14.0;
+            self.closing = false;
             self.last_anim = Instant::now();
             self.mouse_local = None;
             unsafe {
@@ -262,7 +306,7 @@ impl QuickLookWindow {
                     self.hwnd,
                     HWND_TOPMOST,
                     self.anchor_x,
-                    self.anchor_y + (self.slide_y * dpi).round() as i32,
+                    self.anchor_y + (self.slide_spring.pos * dpi).round() as i32,
                     self.w_px as i32,
                     self.h_px as i32,
                     SWP_SHOWWINDOW,
@@ -307,22 +351,36 @@ impl QuickLookWindow {
     }
 
     pub fn close(&mut self) {
-        if !self.visible {
+        if !self.visible || self.closing {
             return;
         }
-        self.visible = false;
         self.preview_generation = self.preview_generation.wrapping_add(1);
         self.loading = false;
         self.mouse_local = None;
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(14.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.visible = false;
+        self.closing = false;
         self.hits.clear();
         self.preview_bmp = None;
         self.preview_bmp_loaded = false;
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
         self.text_preview.clear();
         self.text_lines.clear();
         self.text_scroll = 0;
         self.siblings.clear();
         self.folder_entries.clear();
-        self.surface = None; // 0.00 MB RAM!
+        // V7 Velocity: keep DCompSurface warm in RAM for 0.0 ms Spacebar Quick Look open!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -346,28 +404,31 @@ impl QuickLookWindow {
             .clamp(0.001, 0.033);
         self.last_anim = now;
 
-        let mut anim_moved = false;
-        let k = 1.0 - (-24.0 * dt).exp();
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * k;
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_m = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_m = self.slide_spring.step(dt, slide_cfg);
+        let anim_moved = a_m || y_m;
+
+        if self.closing {
+            let a = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+            if a <= 5 || !anim_moved {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.anchor_x, dy, a);
             }
-            anim_moved = true;
-        }
-        if self.slide_y.abs() > 0.25 {
-            self.slide_y += (0.0 - self.slide_y) * k;
-            if self.slide_y.abs() <= 0.25 {
-                self.slide_y = 0.0;
-            }
-            anim_moved = true;
+            return;
         }
 
         if !self.dirty {
             if anim_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    let a = (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8;
-                    let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+                    let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
                     s.present_cached_pos_alpha(self.anchor_x, dy, a);
                 }
             }
@@ -382,6 +443,12 @@ impl QuickLookWindow {
             } else {
                 return;
             }
+        }
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
         }
 
         if !self.loading && !self.preview_bmp_loaded {
@@ -419,7 +486,7 @@ impl QuickLookWindow {
         let lang = cfg.language;
         let accent = cfg.accent_rgb();
         let [ar, ag, ab] = accent;
-        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let light = cfg.is_light_mode();
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
         let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.54) };
 
@@ -429,7 +496,30 @@ impl QuickLookWindow {
             right: SHADOW_PAD + PANEL_W,
             bottom: SHADOW_PAD + PANEL_H,
         };
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 26.0, accent, light);
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let sz = unsafe { bmp.GetSize() };
+            let src = map_window_backdrop_src(
+                card,
+                PANEL_W + SHADOW_PAD * 2.0,
+                PANEL_H + SHADOW_PAD * 2.0,
+                sz.width,
+                sz.height,
+            );
+            draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                Some((bmp, src)),
+                card,
+                26.0,
+                (cfg.glass_opacity + 0.14).min(0.88),
+                light,
+                accent,
+                None,
+                false,
+            );
+        } else {
+            draw_ios26_liquid_glass_panel(gfx, &d2d, card, 26.0, accent, light);
+        }
 
         // 1. Header Bar
         let hdr_h = 46.0;
@@ -649,8 +739,8 @@ impl QuickLookWindow {
         );
 
         if let Some(s) = self.surface.as_ref() {
-            let a = (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8;
-            let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+            let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
             s.end_draw_and_present_pos_alpha(self.anchor_x, dy, a);
         }
     }

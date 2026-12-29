@@ -22,11 +22,11 @@ use crate::config::{tr, AppConfig, Language, ReminderItem, WidgetKind, WidgetSiz
 use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
     bitmap_and_accent_from_bytes, bitmap_from_file, draw_cover_squircle_bitmap, draw_glass_card,
-    draw_polygon_filled, draw_progress_ring, draw_soft_glow_ellipse, draw_soft_shadow,
-    draw_sparkline, draw_squircle_bitmap, draw_text_aligned, draw_text_center, draw_text_left,
-    draw_text_right, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_light,
-    weight_medium, weight_normal, weight_semibold, wide, with_rounded_clip, DCompSurface,
-    GfxContext,
+    draw_liquid_glass_rim, draw_polygon_filled, draw_progress_ring, draw_soft_glow_ellipse,
+    draw_soft_shadow, draw_sparkline, draw_squircle_bitmap, draw_text_aligned, draw_text_center,
+    draw_text_left, draw_text_right, linear_gradient_brush, rgba, solid_brush, weight_bold,
+    weight_light, weight_medium, weight_normal, weight_semibold, wide, with_rounded_clip,
+    DCompSurface, GfxContext,
 };
 use crate::icons_vec::{
     draw_sf_capture, draw_sf_control_center, draw_sf_gamepad, draw_sf_gear, draw_sf_moon,
@@ -39,6 +39,7 @@ use crate::shell::{
     get_dpi_scale, get_monitor_rect_for_point, get_system_uptime_secs, launch_path,
     list_local_drives, query_disk_c_usage, read_clipboard_text, DriveUsage,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const WIDGET_CLASS: &str = "AetherDesktopWidgetWnd";
 const SHADOW_PAD: f32 = 12.0;
@@ -62,6 +63,8 @@ struct SingleWidget {
     drag_moved: bool,
     snapped: bool,
     hovered: bool,
+    hover_spring: Spring1D,
+    last_anim: Instant,
     hover_local: Option<(f32, f32)>,
     dirty: bool,
 }
@@ -288,6 +291,8 @@ impl WidgetManager {
                 drag_moved: false,
                 snapped: false,
                 hovered: false,
+                hover_spring: Spring1D::new(0.0),
+                last_anim: Instant::now(),
                 hover_local: None,
                 dirty: true,
             })
@@ -350,6 +355,12 @@ impl WidgetManager {
 
     pub fn active_count(&self) -> usize {
         self.widgets.len()
+    }
+
+    pub fn is_animating(&self) -> bool {
+        self.widgets
+            .values()
+            .any(|sw| sw.dragging || sw.hover_spring.is_moving(SpringConfig::SCALAR_FAST))
     }
 
     pub fn tick_and_render(
@@ -496,10 +507,26 @@ impl WidgetManager {
                 false
             };
             if inside != sw.hovered || pill_changed {
+                if inside != sw.hovered {
+                    sw.last_anim = now;
+                }
                 sw.hovered = inside;
                 sw.dirty = true;
             }
             sw.hover_local = next_hl;
+            sw.hover_spring.set_target(if sw.hovered && !sw.dragging { 1.0 } else { 0.0 });
+            if sw.hover_spring.is_moving(SpringConfig::SCALAR_FAST) {
+                let dt = now
+                    .duration_since(sw.last_anim)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.033);
+                sw.last_anim = now;
+                if sw.hover_spring.step(dt, SpringConfig::SCALAR_FAST) {
+                    sw.dirty = true;
+                }
+            } else {
+                sw.last_anim = now;
+            }
         }
 
         if cfg.photo_path != self.cached_photo_path {
@@ -605,7 +632,8 @@ impl WidgetManager {
                 ),
             }
 
-            // Sleek macOS hover rim + floating S · M · L quick-resize pill on hover!
+            // Sleek 240 Hz macOS Liquid Glass hover rim + spring-gliding S · M · L quick-resize pill!
+            let hov_t = sw.hover_spring.pos.clamp(0.0, 1.0);
             if sw.dragging && sw.snapped {
                 // Tactile glowing magnetic snap outline when aligned to edge or sibling widget!
                 let [ar, ag, ab] = cfg.accent_rgb();
@@ -613,12 +641,25 @@ impl WidgetManager {
                     let srr = D2D1_ROUNDED_RECT { rect: card, radiusX: CARD_RADIUS, radiusY: CARD_RADIUS };
                     unsafe { d2d.DrawRoundedRectangle(&srr, &sb, 2.0, None); }
                 }
-            } else if sw.hovered && !sw.dragging {
-                if let Some(hb) = solid_brush(&d2d, rgba(255, 255, 255, 0.24)) {
-                    let hrr = D2D1_ROUNDED_RECT { rect: card, radiusX: CARD_RADIUS, radiusY: CARD_RADIUS };
-                    unsafe { d2d.DrawRoundedRectangle(&hrr, &hb, 1.1, None); }
-                }
-                draw_hover_size_pill(gfx, &d2d, card, sw.size_variant, sw.hover_local, cfg.accent_rgb());
+            } else if hov_t > 0.015 && !sw.dragging {
+                draw_liquid_glass_rim(
+                    &d2d,
+                    card,
+                    CARD_RADIUS,
+                    0.34 * hov_t,
+                    0.12 * hov_t,
+                    0.22 * hov_t,
+                    1.15,
+                );
+                draw_hover_size_pill(
+                    gfx,
+                    &d2d,
+                    card,
+                    sw.size_variant,
+                    sw.hover_local,
+                    cfg.accent_rgb(),
+                    hov_t,
+                );
             }
 
             let alpha_u8 = (cfg.widget_opacity.clamp(0.55, 1.0) * 255.0).round() as u8;

@@ -5,7 +5,9 @@ use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1Bitmap, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
+};
 use windows::Win32::Graphics::Dwm::{
     DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
     DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
@@ -27,17 +29,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::config::{tr, AppConfig};
 use crate::gfx::{
-    draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_glow_ellipse,
-    draw_text_center, draw_text_left, draw_text_right, extract_app_icon_bitmap,
-    linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium, weight_semibold, wide,
-    DCompSurface, GfxContext,
+    d2d_bitmap_from_pbgra, draw_fallback_app_icon, draw_fast_bitmap, draw_liquid_glass_rim,
+    draw_soft_glow_ellipse, draw_text_center, draw_text_left, draw_text_right,
+    extract_app_icon_bitmap, linear_gradient_brush, rgba, solid_brush, weight_bold, weight_medium,
+    weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::icons_vec::{draw_sf_search, draw_sf_windows_grid};
+use crate::liquid_glass::capture_screen_region_blurred;
 use crate::shell::{
     collect_open_windows, focus_window_hwnd, get_cursor_monitor_rect, get_dpi_scale,
     get_primary_monitor_rect, monitor_rects_at_point, snap_window_hwnd, unclip_cursor_if_stuck,
     OpenWindowInfo,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const MC_CLASS: &str = "AetherMissionControl26Wnd";
 const MC_THUMB_CLASS: &str = "AetherMissionControlThumbHostWnd";
@@ -68,6 +72,8 @@ struct McThumbHost {
 pub struct MissionControlWindow {
     pub hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     mon_rect: RECT,
     w_dip: f32,
@@ -76,8 +82,12 @@ pub struct MissionControlWindow {
     h_px: u32,
 
     pub visible: bool,
+    closing: bool,
     pub dirty: bool,
-    fade_alpha: f32,
+    alpha_spring: Spring1D,
+    card_glow: [f32; MAX_EXPOSE_WINDOWS],
+    card_glow_vel: [f32; MAX_EXPOSE_WINDOWS],
+    cards_animating: bool,
     last_anim: Instant,
 
     all_windows: Vec<OpenWindowInfo>,
@@ -146,6 +156,8 @@ impl MissionControlWindow {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 mon_rect: mon,
                 w_dip: w_px as f32 / dpi,
@@ -153,8 +165,12 @@ impl MissionControlWindow {
                 w_px: w_px as u32,
                 h_px: h_px as u32,
                 visible: false,
+                closing: false,
                 dirty: false,
-                fade_alpha: 1.0,
+                alpha_spring: Spring1D::new(0.0),
+                card_glow: [0.0; MAX_EXPOSE_WINDOWS],
+                card_glow_vel: [0.0; MAX_EXPOSE_WINDOWS],
+                cards_animating: false,
                 last_anim: Instant::now(),
                 all_windows: Vec::new(),
                 filtered_idx: Vec::new(),
@@ -171,12 +187,23 @@ impl MissionControlWindow {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.visible && self.fade_alpha < 0.995
+        self.visible
+            && (self.closing
+                || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+                || self.cards_animating)
     }
 
     pub fn toggle(&mut self, own_pid: u32) {
-        if self.visible {
+        if self.visible && !self.closing {
             self.close();
         } else {
             self.open(own_pid);
@@ -185,6 +212,7 @@ impl MissionControlWindow {
 
     pub fn open(&mut self, own_pid: u32) {
         unclip_cursor_if_stuck();
+        let was_closing = self.visible && self.closing;
         self.own_pid = own_pid;
         let mut wins = collect_open_windows(own_pid);
         wins.truncate(MAX_EXPOSE_WINDOWS);
@@ -203,9 +231,23 @@ impl MissionControlWindow {
         self.h_px = h_px as u32;
         self.w_dip = w_px as f32 / dpi;
         self.h_dip = h_px as f32 / dpi;
+        if let Some(s) = self.surface.as_mut() {
+            let _ = s.resize_if_needed(self.w_px, self.h_px, dpi);
+        }
+
+        if !was_closing {
+            // Capture live desktop & open apps BEFORE revealing Mission Control for real optical frosted backdrop!
+            self.backdrop_bmp = None;
+            self.backdrop_pixels = capture_screen_region_blurred(mon, 0.72);
+            self.alpha_spring.snap(0.08);
+        }
+        self.alpha_spring.set_target(1.0);
+        self.card_glow = [0.0; MAX_EXPOSE_WINDOWS];
+        self.card_glow_vel = [0.0; MAX_EXPOSE_WINDOWS];
+        self.cards_animating = false;
 
         self.visible = true;
-        self.fade_alpha = 0.08;
+        self.closing = false;
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.mouse_hover_unlocked = false;
@@ -230,16 +272,28 @@ impl MissionControlWindow {
     }
 
     pub fn close(&mut self) {
-        if !self.visible {
+        if !self.visible || self.closing {
             return;
         }
         self.destroy_thumbnails();
-        self.visible = false;
         self.mouse_local = None;
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.visible = false;
+        self.closing = false;
         self.hits.clear();
         self.all_windows.clear();
         self.filtered_idx.clear();
-        // V5 Velocity: keep Mission Control DCompSurface & icon bitmaps warm in RAM for instant Exposé open!
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
         if self.icons.len() > 96 {
             self.icons.clear();
         }
@@ -410,24 +464,32 @@ impl MissionControlWindow {
             .as_secs_f32()
             .clamp(0.001, 0.033);
         self.last_anim = now;
-        let mut fade_moved = false;
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-24.0 * dt).exp());
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let fade_moved = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+
+        if self.closing {
+            let a = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            if a <= 6 || !fade_moved {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_alpha(a);
             }
-            fade_moved = true;
+            return;
+        }
+
+        if self.cards_animating {
+            self.dirty = true;
         }
 
         if !self.dirty {
             if fade_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    s.present_cached_alpha((self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8);
+                    s.present_cached_alpha((self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8);
                 }
             }
             return;
         }
         self.dirty = false;
+        self.cards_animating = false;
         self.hits.clear();
 
         if self.surface.is_none() {
@@ -436,6 +498,12 @@ impl MissionControlWindow {
             } else {
                 return;
             }
+        }
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
         }
 
         let d2d = {
@@ -464,8 +532,27 @@ impl MissionControlWindow {
         let [ar, ag, ab] = cfg.accent_rgb();
         let full = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w_dip, bottom: self.h_dip };
 
-        // Deep frosted obsidian Mission Control stage backdrop
-        if let Some(bg) = linear_gradient_brush(
+        // V7 Real-Time Optical Blurred Desktop Stage + Deep Obsidian Glass Veil!
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            unsafe {
+                d2d.DrawBitmap(
+                    bmp,
+                    Some(&full),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            }
+            if let Some(bg) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: 0.0, y: 0.0 },
+                D2D_POINT_2F { x: 0.0, y: self.h_dip },
+                rgba(10, 13, 24, 0.56),
+                rgba(5, 7, 14, 0.68),
+            ) {
+                unsafe { d2d.FillRectangle(&full, &bg); }
+            }
+        } else if let Some(bg) = linear_gradient_brush(
             &d2d,
             D2D_POINT_2F { x: 0.0, y: 0.0 },
             D2D_POINT_2F { x: 0.0, y: self.h_dip },
@@ -621,8 +708,20 @@ impl MissionControlWindow {
                 };
                 let hov = self.is_hov(card) || slot_i == self.selected;
                 let close_hov = self.is_hov(close_r);
+                let mut gsp = Spring1D {
+                    pos: self.card_glow[slot_i],
+                    vel: self.card_glow_vel[slot_i],
+                    target: if hov { 1.0 } else { 0.0 },
+                };
+                gsp.step(dt, SpringConfig::TACTILE_ORB);
+                self.card_glow[slot_i] = gsp.pos;
+                self.card_glow_vel[slot_i] = gsp.vel;
+                if gsp.is_moving(SpringConfig::TACTILE_ORB) {
+                    self.cards_animating = true;
+                }
+                let glow_f = gsp.pos.clamp(0.0, 1.15);
 
-                if hov {
+                if glow_f > 0.015 {
                     draw_soft_glow_ellipse(
                         &d2d,
                         (card.left + card.right) * 0.5,
@@ -632,7 +731,7 @@ impl MissionControlWindow {
                         ar,
                         ag,
                         ab,
-                        0.22,
+                        (0.24 * glow_f).min(0.32),
                     );
                 }
                 if let Some(bg) = linear_gradient_brush(
@@ -763,7 +862,7 @@ impl MissionControlWindow {
         );
 
         if let Some(s) = self.surface.as_ref() {
-            s.end_draw_and_present_alpha(gfx, (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8);
+            s.end_draw_and_present_alpha(gfx, (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8);
         }
     }
 

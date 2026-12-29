@@ -95,7 +95,7 @@ impl SnapGhostOverlay {
         }
         self.persistent = false;
         self.active = false;
-        self.surface = None; // 0.00 MB RAM!
+        // V7 Velocity: keep DCompSurface warm in RAM (resize_if_needed reuses it cleanly)!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -119,7 +119,12 @@ impl SnapGhostOverlay {
         }
 
         let dpi = get_dpi_scale(self.hwnd);
-        let Ok(surf) = DCompSurface::new(gfx, self.hwnd, w_px, h_px, dpi) else {
+        if let Some(existing) = self.surface.as_mut() {
+            let _ = existing.resize_if_needed(w_px, h_px, dpi);
+        } else if let Ok(created) = DCompSurface::new(gfx, self.hwnd, w_px, h_px, dpi) {
+            self.surface = Some(created);
+        }
+        let Some(surf) = self.surface.as_ref() else {
             return;
         };
         let w_dip = w_px as f32 / dpi;
@@ -181,7 +186,6 @@ impl SnapGhostOverlay {
         draw_text_center(gfx, &d2d, label, pill, 13.0, weight_semibold(), rgba(255, 255, 255, 0.96));
 
         surf.end_draw_and_present_alpha(gfx, 220);
-        self.surface = Some(surf);
         self.active = true;
         self.started_at = Instant::now();
     }
@@ -193,7 +197,6 @@ impl SnapGhostOverlay {
         let t = self.started_at.elapsed().as_secs_f32() / TOTAL_DURATION_SECS;
         if t >= 1.0 {
             self.active = false;
-            self.surface = None; // 0.00 MB RAM!
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }

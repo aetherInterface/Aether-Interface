@@ -27,12 +27,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, IconTint};
+use crate::config::{tr, AppConfig, IconStyle, IconTint};
 use crate::context_menu::{cursor_screen_point, show_glass_context_menu, GlassMenuItem};
 use crate::gfx::{
-    build_macos_folder_icon, build_macos_trash_icon, draw_fallback_app_icon, draw_fast_bitmap,
-    draw_soft_shadow, draw_text_aligned, extract_app_icon_with_index, rgba, solid_brush,
-    weight_semibold, wide, DCompSurface, GfxContext,
+    build_macos_folder_icon_styled, build_macos_trash_icon_styled, draw_fallback_app_icon,
+    draw_fast_bitmap, draw_liquid_glass_rim, draw_soft_shadow, draw_text_aligned,
+    extract_app_icon_styled, rgba, solid_brush, weight_semibold, wide, DCompSurface, GfxContext,
 };
 use crate::shared::AppAction;
 use crate::shell::{
@@ -40,6 +40,7 @@ use crate::shell::{
     get_primary_monitor_rect, launch_path, open_file_location, query_recycle_bin_items,
     resolve_lnk, resolve_url_shortcut,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const DESKTOP_ICON_CLASS: &str = "AetherDesktopIconWnd";
 const MARQUEE_CLASS: &str = "AetherDesktopMarqueeWnd";
@@ -93,6 +94,8 @@ struct SingleDesktopIcon {
     drag_origin_y: i32,
     blocked_by_widget: bool,
     hovered: bool,
+    hover_spring: Spring1D,
+    last_anim: Instant,
     dirty: bool,
 }
 
@@ -121,6 +124,7 @@ pub struct DesktopIconManager {
     last_trash_scan: Instant,
     last_dir_sig: (usize, u64),
     last_trash_has_items: bool,
+    last_icon_style: IconStyle,
     last_tint: IconTint,
     last_accent: [u8; 3],
     last_macos_flag: bool,
@@ -154,6 +158,7 @@ impl DesktopIconManager {
             last_trash_scan: Instant::now() - Duration::from_secs(20),
             last_dir_sig: (0, 0),
             last_trash_has_items: false,
+            last_icon_style: IconStyle::Default,
             last_tint: IconTint::Original,
             last_accent: [0, 0, 0],
             last_macos_flag: true,
@@ -162,7 +167,11 @@ impl DesktopIconManager {
     }
 
     pub fn is_animating(&self) -> bool {
-        self.marquee_active || self.icons.values().any(|ic| ic.dragging)
+        self.marquee_active
+            || self
+                .icons
+                .values()
+                .any(|ic| ic.dragging || ic.hover_spring.is_moving(SpringConfig::TACTILE_ORB))
     }
 
     pub fn active_count(&self) -> usize {
@@ -331,12 +340,15 @@ impl DesktopIconManager {
             self.destroy_all();
         }
         self.last_icon_scale = next_scale;
-        let style_changed = self.last_tint != cfg.icon_tint
-            || self.last_accent != cfg.wallpaper_accent_rgb
+        let effective_accent = cfg.accent_rgb();
+        let style_changed = self.last_icon_style != cfg.icon_style
+            || self.last_tint != cfg.icon_tint
+            || self.last_accent != effective_accent
             || self.last_macos_flag != cfg.macos_app_icons;
         let trash_changed = trash_has_items != self.last_trash_has_items;
+        self.last_icon_style = cfg.icon_style;
         self.last_tint = cfg.icon_tint;
-        self.last_accent = cfg.wallpaper_accent_rgb;
+        self.last_accent = effective_accent;
         self.last_macos_flag = cfg.macos_app_icons;
         self.last_trash_has_items = trash_has_items;
 
@@ -731,8 +743,27 @@ impl DesktopIconManager {
                     && cursor.y <= ic.y_px + ic.h_px;
                 if inside != ic.hovered {
                     ic.hovered = inside;
+                    ic.hover_spring.set_target(if inside { 1.0 } else { 0.0 });
+                    ic.last_anim = Instant::now();
                     ic.dirty = true;
                 }
+            }
+        }
+
+        let anim_now = Instant::now();
+        for ic in self.icons.values_mut() {
+            ic.hover_spring.set_target(if ic.hovered { 1.0 } else { 0.0 });
+            if ic.hover_spring.is_moving(SpringConfig::TACTILE_ORB) {
+                let dt = anim_now
+                    .duration_since(ic.last_anim)
+                    .as_secs_f32()
+                    .clamp(0.001, 0.033);
+                ic.last_anim = anim_now;
+                if ic.hover_spring.step(dt, SpringConfig::TACTILE_ORB) {
+                    ic.dirty = true;
+                }
+            } else {
+                ic.last_anim = anim_now;
             }
         }
 
@@ -1082,6 +1113,8 @@ fn create_icon_window(
             drag_origin_y: y_px,
             blocked_by_widget: false,
             hovered: false,
+            hover_spring: Spring1D::new(0.0),
+            last_anim: Instant::now(),
             dirty: true,
         })
     }
@@ -1113,30 +1146,36 @@ fn build_item_bitmap(
     trash_has_items: bool,
     cfg: &AppConfig,
 ) -> Option<ID2D1Bitmap> {
-    let tint_rgb = cfg.icon_tint.tint_rgb(cfg.wallpaper_accent_rgb);
+    let accent_rgb = cfg.accent_rgb();
+    let tint_rgb = match cfg.icon_style {
+        IconStyle::Tinted => Some(accent_rgb),
+        _ => cfg.icon_tint.tint_rgb(accent_rgb),
+    };
     if info.is_trash {
-        return build_macos_trash_icon(gfx, d2d, trash_has_items, tint_rgb);
+        return build_macos_trash_icon_styled(gfx, d2d, trash_has_items, tint_rgb, cfg.icon_style);
     }
     if info.is_dir {
-        return build_macos_folder_icon(gfx, d2d, tint_rgb);
+        return build_macos_folder_icon_styled(gfx, d2d, tint_rgb, cfg.icon_style);
     }
-    extract_app_icon_with_index(
+    extract_app_icon_styled(
         gfx,
         d2d,
         &info.icon_path,
         info.icon_index,
+        cfg.icon_style,
         cfg.icon_tint,
-        cfg.wallpaper_accent_rgb,
+        accent_rgb,
         cfg.macos_app_icons,
     )
     .or_else(|| {
-        extract_app_icon_with_index(
+        extract_app_icon_styled(
             gfx,
             d2d,
             &info.file_path,
             0,
+            cfg.icon_style,
             cfg.icon_tint,
-            cfg.wallpaper_accent_rgb,
+            accent_rgb,
             cfg.macos_app_icons,
         )
     })
@@ -1155,9 +1194,13 @@ fn render_single_icon(
     let win_w_dip = ic.w_px as f32 / ic.dpi_scale.max(0.5);
     let win_h_dip = ic.h_px as f32 / ic.dpi_scale.max(0.5);
     let scale = ic.icon_scale.clamp(0.80, 1.25);
-    let icon_sz = (56.0 * scale).round();
+    let hov_t = ic.hover_spring.pos.clamp(0.0, 1.15);
+    let base_icon_sz = (56.0 * scale).round();
+    let icon_sz = base_icon_sz * (1.0 + 0.045 * hov_t);
+    let lift_y = 2.6 * hov_t;
+    let base_icon_t = (8.0 * scale).round();
     let icon_l = (win_w_dip - icon_sz) * 0.5;
-    let icon_t = (8.0 * scale).round();
+    let icon_t = (base_icon_t - lift_y).max(1.5);
     let icon_r = D2D_RECT_F {
         left: icon_l,
         top: icon_t,
@@ -1168,10 +1211,10 @@ fn render_single_icon(
 
     // Selection / Hover / Blocked-by-widget macOS glass highlight around icon
     let tile_box = D2D_RECT_F {
-        left: icon_r.left - 6.0,
-        top: icon_r.top - 5.0,
-        right: icon_r.right + 6.0,
-        bottom: icon_r.bottom + 5.0,
+        left: (win_w_dip - base_icon_sz) * 0.5 - 6.0,
+        top: base_icon_t - 5.0,
+        right: (win_w_dip + base_icon_sz) * 0.5 + 6.0,
+        bottom: base_icon_t + base_icon_sz + 5.0,
     };
     if ic.blocked_by_widget {
         let rr = D2D1_ROUNDED_RECT { rect: tile_box, radiusX: 14.0, radiusY: 14.0 };
@@ -1186,24 +1229,26 @@ fn render_single_icon(
         if let Some(bg) = solid_brush(&d2d, rgba(255, 255, 255, 0.16)) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
-        if let Some(bd) = solid_brush(&d2d, rgba(255, 255, 255, 0.36)) {
-            unsafe { d2d.DrawRoundedRectangle(&rr, &bd, 1.1, None); }
-        }
-    } else if ic.hovered {
+        draw_liquid_glass_rim(&d2d, tile_box, 14.0, 0.42, 0.16, 0.28, 1.1);
+    } else if hov_t > 0.015 {
+        let ha = hov_t.clamp(0.0, 1.0);
         let rr = D2D1_ROUNDED_RECT { rect: tile_box, radiusX: 14.0, radiusY: 14.0 };
-        if let Some(bg) = solid_brush(&d2d, rgba(255, 255, 255, 0.09)) {
+        if let Some(bg) = solid_brush(&d2d, rgba(255, 255, 255, 0.105 * ha)) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }
+        draw_liquid_glass_rim(&d2d, tile_box, 14.0, 0.26 * ha, 0.08 * ha, 0.16 * ha, 0.95);
     }
 
     // Crisp macOS drop shadow + pre-framed 256px Retina macOS squircle icon!
+    let sh_spread = 5.0 + 2.5 * hov_t + if ic.dragging { 2.0 } else { 0.0 };
+    let sh_alpha = 0.38 + 0.12 * hov_t.min(1.0) + if ic.dragging { 0.08 } else { 0.0 };
     draw_soft_shadow(
         &d2d,
         icon_r,
         icon_rad,
-        if ic.hovered || ic.dragging { 7.0 } else { 5.0 },
-        3.0,
-        if ic.hovered || ic.dragging { 0.48 } else { 0.38 },
+        sh_spread,
+        3.0 + 1.2 * hov_t,
+        sh_alpha,
     );
     if let Some(bmp) = &ic.bmp {
         draw_fast_bitmap(&d2d, bmp, icon_r, if ic.blocked_by_widget { 0.62 } else { 1.0 });
@@ -1214,7 +1259,7 @@ fn render_single_icon(
     // Crisp macOS Sequoia desktop label (full 36 DIPs reserved for 2-line wrap — NEVER clips at any scale!)
     let lbl_r = D2D_RECT_F {
         left: 2.0,
-        top: icon_r.bottom + ICON_LABEL_GAP_DIP,
+        top: base_icon_t + base_icon_sz + ICON_LABEL_GAP_DIP,
         right: win_w_dip - 2.0,
         bottom: win_h_dip - 2.0,
     };

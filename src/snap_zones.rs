@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
-use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -13,15 +13,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::config::{tr, AppConfig, DockMaterial, Language};
+use crate::config::{tr, AppConfig, Language};
 use crate::gfx::{
-    draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_text_center, rgba, solid_brush,
-    weight_bold, weight_semibold, wide, DCompSurface, GfxContext,
+    d2d_bitmap_from_pbgra, draw_ios26_liquid_glass_panel, draw_liquid_glass_rim, draw_text_center,
+    rgba, solid_brush, weight_bold, weight_semibold, wide, DCompSurface, GfxContext,
+};
+use crate::liquid_glass::{
+    capture_screen_region_blurred, draw_liquid_glass_capsule, map_window_backdrop_src,
 };
 use crate::shell::{
     compute_snap_rect, get_dpi_scale, is_snappable_window, monitor_rects_at_point, snap_window_hwnd,
 };
 use crate::snap_preview::SnapGhostOverlay;
+use crate::spring::{Spring1D, SpringConfig};
 
 const SNAP_ZONES_CLASS: &str = "AetherSnapZonesBar26Wnd";
 const BAR_W: f32 = 668.0;
@@ -43,6 +47,8 @@ struct ZoneHit {
 pub struct SnapZonesBar {
     hwnd: HWND,
     surface: Option<DCompSurface>,
+    backdrop_pixels: Option<(u32, u32, Vec<u8>)>,
+    backdrop_bmp: Option<ID2D1Bitmap>,
     dpi_scale: f32,
     w_px: u32,
     h_px: u32,
@@ -52,9 +58,10 @@ pub struct SnapZonesBar {
     target_wa: RECT,
 
     pub visible: bool,
+    closing: bool,
     demo_until: Option<Instant>,
-    fade_alpha: f32,
-    slide_y: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
     last_anim: Instant,
     dirty: bool,
 
@@ -102,6 +109,8 @@ impl SnapZonesBar {
             Ok(Self {
                 hwnd,
                 surface: None,
+                backdrop_pixels: None,
+                backdrop_bmp: None,
                 dpi_scale: dpi,
                 w_px: ((BAR_W + SHADOW_PAD * 2.0) * dpi).round() as u32,
                 h_px: ((BAR_H + SHADOW_PAD * 2.0) * dpi).round() as u32,
@@ -110,9 +119,10 @@ impl SnapZonesBar {
                 target_mon: zero,
                 target_wa: zero,
                 visible: false,
+                closing: false,
                 demo_until: None,
-                fade_alpha: 0.0,
-                slide_y: -18.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(-18.0),
                 last_anim: Instant::now(),
                 dirty: false,
                 prev_lbtn: false,
@@ -124,8 +134,26 @@ impl SnapZonesBar {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.35)
+        if !self.visible {
+            return false;
+        }
+        let cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(cfg)
     }
 
     /// Shows a short interactive demo preview of the Snap Zones bar (used for QA & discovery).
@@ -157,10 +185,27 @@ impl SnapZonesBar {
         self.anchor_x = mon.left + ((mon.right - mon.left) - self.w_px as i32) / 2;
         self.anchor_y = mon.top + top_offset.round() as i32;
 
-        if !self.visible {
+        let was_open_active = self.visible && !self.closing;
+        let was_closing = self.visible && self.closing;
+        if !was_open_active || self.target_mon != mon {
+            if !was_closing {
+                self.backdrop_bmp = None;
+                self.backdrop_pixels = capture_screen_region_blurred(
+                    RECT {
+                        left: self.anchor_x,
+                        top: self.anchor_y,
+                        right: self.anchor_x + self.w_px as i32,
+                        bottom: self.anchor_y + self.h_px as i32,
+                    },
+                    cfg.glass_blur,
+                );
+                self.alpha_spring.snap(0.06);
+                self.slide_spring.snap(-18.0);
+            }
+            self.alpha_spring.set_target(1.0);
+            self.slide_spring.set_target(0.0);
             self.visible = true;
-            self.fade_alpha = 0.08;
-            self.slide_y = -18.0;
+            self.closing = false;
             self.last_anim = Instant::now();
             self.dirty = true;
         }
@@ -169,7 +214,7 @@ impl SnapZonesBar {
                 self.hwnd,
                 HWND_TOPMOST,
                 self.anchor_x,
-                self.anchor_y + (self.slide_y * dpi).round() as i32,
+                self.anchor_y + (self.slide_spring.pos * dpi).round() as i32,
                 self.w_px as i32,
                 self.h_px as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -179,15 +224,29 @@ impl SnapZonesBar {
     }
 
     pub fn close(&mut self, snap_ghost: &mut SnapGhostOverlay) {
-        if !self.visible {
+        if !self.visible || self.closing {
             return;
         }
-        self.visible = false;
         self.demo_until = None;
         self.hovered_mode = None;
-        self.zones.clear();
-        self.surface = None; // 0.00 MB RAM!
         snap_ghost.hide_persistent();
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(-16.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
+        self.visible = false;
+        self.closing = false;
+        self.zones.clear();
+        self.backdrop_bmp = None;
+        self.backdrop_pixels = None;
+        // V7 Velocity: keep DCompSurface warm in RAM for instant 0.0 ms Snap Bar drop!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -263,13 +322,14 @@ impl SnapZonesBar {
                 let (mon, wa) = monitor_rects_at_point(pt);
                 let in_trigger = pt.y <= mon.top + 30;
                 let in_bar_zone = self.visible
+                    && !self.closing
                     && pt.x >= self.anchor_x - 36
                     && pt.x <= self.anchor_x + self.w_px as i32 + 36
                     && pt.y >= mon.top
                     && pt.y <= self.anchor_y + self.h_px as i32 + 28;
 
                 if in_trigger || in_bar_zone {
-                    if !self.visible || self.target_mon != mon {
+                    if !self.visible || self.closing || self.target_mon != mon {
                         self.open_on_monitor(mon, wa, cfg);
                     }
                     // Map cursor into local DIP coordinates to find hovered layout tile
@@ -329,28 +389,31 @@ impl SnapZonesBar {
             .clamp(0.001, 0.033);
         self.last_anim = now;
 
-        let mut anim_moved = false;
-        let k = 1.0 - (-24.0 * dt).exp();
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * k;
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_m = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_m = self.slide_spring.step(dt, slide_cfg);
+        let anim_moved = a_m || y_m;
+
+        if self.closing {
+            let a = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+            if a <= 5 || !anim_moved {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.anchor_x, dy, a);
             }
-            anim_moved = true;
-        }
-        if self.slide_y.abs() > 0.25 {
-            self.slide_y += (0.0 - self.slide_y) * k;
-            if self.slide_y.abs() <= 0.25 {
-                self.slide_y = 0.0;
-            }
-            anim_moved = true;
+            return;
         }
 
         if !self.dirty {
             if anim_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    let a = (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8;
-                    let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+                    let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
                     s.present_cached_pos_alpha(self.anchor_x, dy, a);
                 }
             }
@@ -366,6 +429,12 @@ impl SnapZonesBar {
                 return;
             }
         }
+        if self.backdrop_bmp.is_none() {
+            if let (Some((bw, bh, ref px)), Some(s)) = (&self.backdrop_pixels, self.surface.as_ref()) {
+                self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
+            }
+            self.backdrop_pixels = None;
+        }
 
         let d2d = {
             let s = self.surface.as_ref().unwrap();
@@ -376,7 +445,7 @@ impl SnapZonesBar {
         let lang = cfg.language;
         let accent = cfg.accent_rgb();
         let [ar, ag, ab] = accent;
-        let light = cfg.dock_material == DockMaterial::FrostLight;
+        let light = cfg.is_light_mode();
         let fg = if light { rgba(18, 20, 30, 0.94) } else { rgba(255, 255, 255, 0.94) };
         let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.54) };
 
@@ -386,7 +455,30 @@ impl SnapZonesBar {
             right: SHADOW_PAD + BAR_W,
             bottom: SHADOW_PAD + BAR_H,
         };
-        draw_ios26_liquid_glass_panel(gfx, &d2d, card, 24.0, accent, light);
+        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+            let sz = unsafe { bmp.GetSize() };
+            let src = map_window_backdrop_src(
+                card,
+                BAR_W + SHADOW_PAD * 2.0,
+                BAR_H + SHADOW_PAD * 2.0,
+                sz.width,
+                sz.height,
+            );
+            draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                Some((bmp, src)),
+                card,
+                24.0,
+                (cfg.glass_opacity + 0.12).min(0.88),
+                light,
+                accent,
+                None,
+                false,
+            );
+        } else {
+            draw_ios26_liquid_glass_panel(gfx, &d2d, card, 24.0, accent, light);
+        }
 
         // 6 Visual Layout Cards across the bar (card 5 = Thirds 1/3, card 6 = Quarters 1/4!)
         let pad_x = 12.0;
@@ -507,8 +599,8 @@ impl SnapZonesBar {
         );
 
         if let Some(s) = self.surface.as_ref() {
-            let a = (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8;
-            let dy = self.anchor_y + (self.slide_y * self.dpi_scale).round() as i32;
+            let a = (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8;
+            let dy = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
             s.end_draw_and_present_pos_alpha(self.anchor_x, dy, a);
         }
     }

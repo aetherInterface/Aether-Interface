@@ -231,6 +231,7 @@ pub struct SettingsWindow {
     switch_slot_counter: usize,
     switch_any_moving: bool,
     frame_dt: f32,
+    pub avg_frame_ms: f32,
     last_anim: Instant,
     reset_confirm_until: Option<Instant>,
 }
@@ -316,6 +317,7 @@ impl SettingsWindow {
                 switch_slot_counter: 0,
                 switch_any_moving: false,
                 frame_dt: 0.016,
+                avg_frame_ms: 0.38,
                 last_anim: Instant::now(),
                 reset_confirm_until: None,
             })
@@ -848,11 +850,11 @@ impl SettingsWindow {
             if perf_hov {
                 tr(lang, "COPIAR DIAGNÓSTICO", "COPY DIAGNOSTICS")
             } else {
-                tr(lang, "V5.1 VELOCITY ULTRA", "V5.1 VELOCITY ULTRA")
+                tr(lang, "V5.2 QUANTUM · 240 HZ", "V5.2 QUANTUM · 240 HZ")
             },
             D2D_RECT_F { left: perf.left + 22.0, top: perf.top + 7.5, right: perf.right - 10.0, bottom: perf.top + 22.0 },
             9.2, weight_bold(),
-            if perf_hov { rgba(ar, ag, ab, 0.98) } else { rgba(255, 255, 255, 0.48) },
+            if perf_hov { rgba(ar, ag, ab, 0.98) } else { rgba(255, 255, 255, 0.52) },
         );
 
         // RAM row + live micro-bar
@@ -918,7 +920,7 @@ impl SettingsWindow {
                 );
             }
         }
-        // 3rd Telemetry Row: Live Hardware GPU °C/% or V5.1 Cache Stats + Active Studio Mode Dots
+        // 3rd Telemetry Row: Live Hardware GPU °C/% or V5.2 Quantum Frame-Time & RAM Cache Stats + Mode Dots
         let net_txt = if let Some(gpu_s) = crate::media_audio::format_gpu_badge(
             live.telemetry.gpu_util_pct,
             live.telemetry.gpu_temp_c,
@@ -926,7 +928,8 @@ impl SettingsWindow {
             gpu_s
         } else {
             format!(
-                "240 Hz · {} ico · {} txt",
+                "{:.2} ms · {} ico · {} txt",
+                self.avg_frame_ms.clamp(0.05, 9.99),
                 crate::gfx::cached_icon_pixel_count(),
                 gfx.cached_layout_count()
             )

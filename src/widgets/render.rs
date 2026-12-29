@@ -1396,7 +1396,7 @@ pub(super) fn hover_size_pill_rect(card_right: f32) -> D2D_RECT_F {
     }
 }
 
-/// Translucent macOS floating S · M · L quick-resize capsule revealed only while hovering a widget!
+/// Translucent macOS floating S · M · L quick-resize capsule revealed with a 240 Hz spring on widget hover!
 pub(super) fn draw_hover_size_pill(
     gfx: &mut GfxContext,
     d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
@@ -1404,13 +1404,25 @@ pub(super) fn draw_hover_size_pill(
     cur_sz: WidgetSize,
     hover_local: Option<(f32, f32)>,
     accent_rgb: [u8; 3],
+    hover_t: f32,
 ) {
-    let pill = hover_size_pill_rect(card.right);
+    let t = hover_t.clamp(0.0, 1.0);
+    if t <= 0.015 {
+        return;
+    }
+    let lift = (1.0 - t) * -3.5;
+    let raw = hover_size_pill_rect(card.right);
+    let pill = D2D_RECT_F {
+        left: raw.left,
+        top: raw.top + lift,
+        right: raw.right,
+        bottom: raw.bottom + lift,
+    };
     let prr = D2D1_ROUNDED_RECT { rect: pill, radiusX: 10.0, radiusY: 10.0 };
-    if let Some(bg) = solid_brush(d2d, rgba(12, 14, 22, 0.84)) {
+    if let Some(bg) = solid_brush(d2d, rgba(12, 14, 22, 0.84 * t)) {
         unsafe { d2d.FillRoundedRectangle(&prr, &bg); }
     }
-    if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.24)) {
+    if let Some(bd) = solid_brush(d2d, rgba(255, 255, 255, 0.26 * t)) {
         unsafe { d2d.DrawRoundedRectangle(&prr, &bd, 0.9, None); }
     }
     let [ar, ag, ab] = accent_rgb;
@@ -1428,7 +1440,11 @@ pub(super) fn draw_hover_size_pill(
             .map(|(mx, my)| mx >= sr.left && mx <= sr.right && my >= sr.top && my <= sr.bottom)
             .unwrap_or(false);
         if is_cur || is_hov {
-            let col = if is_cur { rgba(ar, ag, ab, 0.96) } else { rgba(255, 255, 255, 0.18) };
+            let col = if is_cur {
+                rgba(ar, ag, ab, 0.96 * t)
+            } else {
+                rgba(255, 255, 255, 0.18 * t)
+            };
             if let Some(sb) = solid_brush(d2d, col) {
                 unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: sr, radiusX: 7.5, radiusY: 7.5 }, &sb); }
             }
@@ -1440,7 +1456,11 @@ pub(super) fn draw_hover_size_pill(
             sr,
             9.5,
             if is_cur { weight_bold() } else { weight_semibold() },
-            if is_cur { rgba(255, 255, 255, 0.99) } else { rgba(255, 255, 255, 0.68) },
+            if is_cur {
+                rgba(255, 255, 255, 0.99 * t)
+            } else {
+                rgba(255, 255, 255, 0.68 * t)
+            },
         );
     }
 }

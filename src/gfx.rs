@@ -1871,27 +1871,6 @@ pub fn extract_app_icon_bitmap(
     )
 }
 
-pub fn extract_app_icon_with_index(
-    gfx: &GfxContext,
-    d2d: &ID2D1RenderTarget,
-    file_path: &str,
-    icon_index: i32,
-    tint: IconTint,
-    wallpaper_accent: [u8; 3],
-    macos_icons: bool,
-) -> Option<ID2D1Bitmap> {
-    extract_app_icon_styled(
-        gfx,
-        d2d,
-        file_path,
-        icon_index,
-        IconStyle::Default,
-        tint,
-        wallpaper_accent,
-        macos_icons,
-    )
-}
-
 /// Extracts and renders an app icon using macOS 26 Tahoe / Yadokari 4-style pipeline:
 /// `Default` (full color), `Dark` (deep obsidian glass tile), `Transparent` (crystal clear frosted monochrome glass!),
 /// or `Tinted` (accent-tinted translucent monochrome glass).
@@ -2004,7 +1983,7 @@ fn extract_app_icon_styled_uncached(
     }
     if macos_icons {
         if Path::new(file_path).is_dir() {
-            return build_macos_folder_icon(gfx, d2d, tint_rgb);
+            return build_macos_folder_icon_styled(gfx, d2d, tint_rgb, icon_style);
         }
         if let Some(custom) = build_macos_app_icon(gfx, d2d, file_path, tint_rgb, icon_style) {
             return Some(custom);
@@ -2018,11 +1997,12 @@ fn extract_app_icon_styled_uncached(
     bmp
 }
 
-/// Procedural authentic macOS Sequoia Sky-Blue Translucent Folder Icon for Desktop Folders!
-pub fn build_macos_folder_icon(
+/// Procedural macOS 26 Tahoe / Yadokari 4-style (`Default`, `Dark`, `Transparent`, `Tinted`) Desktop Folder Icon!
+pub fn build_macos_folder_icon_styled(
     gfx: &GfxContext,
     d2d: &ID2D1RenderTarget,
     tint_rgb: Option<[u8; 3]>,
+    icon_style: IconStyle,
 ) -> Option<ID2D1Bitmap> {
     let sz: u32 = 128;
     let mut pixels = vec![0u8; (sz * sz * 4) as usize];
@@ -2085,12 +2065,14 @@ pub fn build_macos_folder_icon(
                 (52.0, 150.0, 232.0)
             };
 
-            if let Some([tr, tg, tb]) = tint_rgb {
-                let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-                let f = 0.28 + 0.82 * lum;
-                r = (tr as f32 * f).min(255.0);
-                g = (tg as f32 * f).min(255.0);
-                b = (tb as f32 * f).min(255.0);
+            if icon_style == IconStyle::Default {
+                if let Some([tr, tg, tb]) = tint_rgb {
+                    let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+                    let f = 0.28 + 0.82 * lum;
+                    r = (tr as f32 * f).min(255.0);
+                    g = (tg as f32 * f).min(255.0);
+                    b = (tb as f32 * f).min(255.0);
+                }
             }
 
             let i = ((y * sz + x) * 4) as usize;
@@ -2100,15 +2082,33 @@ pub fn build_macos_folder_icon(
             pixels[i + 3] = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
         }
     }
-    d2d_bitmap_from_pbgra(gfx, d2d, sz, sz, &pixels)
+    match icon_style {
+        IconStyle::Dark => {
+            let (fw, fh, mut dark_px) = stylize_dark_glass_icon(&pixels, sz, sz);
+            bake_squircle_mask(&mut dark_px, fw, fh);
+            d2d_bitmap_from_pbgra(gfx, d2d, fw, fh, &dark_px)
+        }
+        IconStyle::Transparent => {
+            let (fw, fh, mut glass) = stylize_transparent_glass_icon(&pixels, sz, sz, None);
+            bake_squircle_mask(&mut glass, fw, fh);
+            d2d_bitmap_from_pbgra(gfx, d2d, fw, fh, &glass)
+        }
+        IconStyle::Tinted => {
+            let (fw, fh, mut tinted) = stylize_transparent_glass_icon(&pixels, sz, sz, tint_rgb);
+            bake_squircle_mask(&mut tinted, fw, fh);
+            d2d_bitmap_from_pbgra(gfx, d2d, fw, fh, &tinted)
+        }
+        IconStyle::Default => d2d_bitmap_from_pbgra(gfx, d2d, sz, sz, &pixels),
+    }
 }
 
-/// Procedural authentic macOS Sequoia Glass Trash / Recycle Bin Icon for Desktop!
-pub fn build_macos_trash_icon(
+/// Procedural macOS 26 Tahoe / Yadokari 4-style (`Default`, `Dark`, `Transparent`, `Tinted`) Trash Icon!
+pub fn build_macos_trash_icon_styled(
     gfx: &GfxContext,
     d2d: &ID2D1RenderTarget,
     has_items: bool,
     tint_rgb: Option<[u8; 3]>,
+    icon_style: IconStyle,
 ) -> Option<ID2D1Bitmap> {
     let sz: u32 = 128;
     let mut pixels = vec![0u8; (sz * sz * 4) as usize];
@@ -2158,12 +2158,14 @@ pub fn build_macos_trash_icon(
                 g = (g + sheen).min(255.0);
                 b = (b + sheen).min(255.0);
             }
-            if let Some([tr, tg, tb]) = tint_rgb {
-                let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
-                let f = 0.25 + 0.85 * lum;
-                r = (tr as f32 * f).min(255.0);
-                g = (tg as f32 * f).min(255.0);
-                b = (tb as f32 * f).min(255.0);
+            if icon_style == IconStyle::Default {
+                if let Some([tr, tg, tb]) = tint_rgb {
+                    let lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0;
+                    let f = 0.25 + 0.85 * lum;
+                    r = (tr as f32 * f).min(255.0);
+                    g = (tg as f32 * f).min(255.0);
+                    b = (tb as f32 * f).min(255.0);
+                }
             }
             let i = ((y * sz + x) * 4) as usize;
             pixels[i] = b.clamp(0.0, 255.0) as u8;
@@ -2171,6 +2173,21 @@ pub fn build_macos_trash_icon(
             pixels[i + 2] = r.clamp(0.0, 255.0) as u8;
             pixels[i + 3] = 255;
         }
+    }
+    match icon_style {
+        IconStyle::Dark => {
+            let (_, _, dark_px) = stylize_dark_glass_icon(&pixels, sz, sz);
+            pixels = dark_px;
+        }
+        IconStyle::Transparent => {
+            let (_, _, glass) = stylize_transparent_glass_icon(&pixels, sz, sz, None);
+            pixels = glass;
+        }
+        IconStyle::Tinted => {
+            let (_, _, tinted) = stylize_transparent_glass_icon(&pixels, sz, sz, tint_rgb);
+            pixels = tinted;
+        }
+        IconStyle::Default => {}
     }
     bake_squircle_mask(&mut pixels, sz, sz);
     d2d_bitmap_from_pbgra(gfx, d2d, sz, sz, &pixels)

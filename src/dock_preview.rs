@@ -38,6 +38,7 @@ use crate::shell::{
     focus_window_hwnd, get_dpi_scale, get_monitor_rect_for_point, get_window_title_short,
     snap_window_hwnd,
 };
+use crate::spring::{Spring1D, SpringConfig};
 
 const PREVIEW_CLASS: &str = "AetherDockHoverPreviewWnd";
 const PREVIEW_THUMB_CLASS: &str = "AetherDockHoverThumbHostWnd";
@@ -77,10 +78,12 @@ pub struct DockHoverPreview {
     h_px: u32,
 
     pub visible: bool,
+    closing: bool,
     pub dirty: bool,
-    fade_alpha: f32,
-    slide_y: f32,
+    alpha_spring: Spring1D,
+    slide_spring: Spring1D,
     card_lifts: [f32; MAX_PREVIEW_CARDS],
+    card_vels: [f32; MAX_PREVIEW_CARDS],
     lifts_moving: bool,
     last_anim: Instant,
 
@@ -154,10 +157,12 @@ impl DockHoverPreview {
                 w_px: 260,
                 h_px: 190,
                 visible: false,
+                closing: false,
                 dirty: false,
-                fade_alpha: 1.0,
-                slide_y: 0.0,
+                alpha_spring: Spring1D::new(0.0),
+                slide_spring: Spring1D::new(14.0),
                 card_lifts: [0.0; MAX_PREVIEW_CARDS],
+                card_vels: [0.0; MAX_PREVIEW_CARDS],
                 lifts_moving: false,
                 last_anim: Instant::now(),
                 app_id: String::new(),
@@ -172,25 +177,56 @@ impl DockHoverPreview {
         }
     }
 
+    pub fn prewarm(&mut self, gfx: &GfxContext) {
+        if self.surface.is_none() {
+            if let Ok(s) = DCompSurface::new(gfx, self.hwnd, self.w_px, self.h_px, self.dpi_scale) {
+                self.surface = Some(s);
+            }
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
-        self.visible && (self.fade_alpha < 0.995 || self.slide_y.abs() > 0.3 || self.lifts_moving)
+        if !self.visible {
+            return false;
+        }
+        let cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        self.closing
+            || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
+            || self.slide_spring.is_moving(cfg)
+            || self.lifts_moving
     }
 
     pub fn close(&mut self) {
         self.pending_app = None;
         self.leave_since = None;
-        if !self.visible {
+        if !self.visible || self.closing {
             return;
         }
         self.destroy_thumbs();
+        self.mouse_local = None;
+        if self.surface.is_some() {
+            self.closing = true;
+            self.alpha_spring.set_target(0.0);
+            self.slide_spring.set_target(12.0);
+            self.last_anim = Instant::now();
+        } else {
+            self.finish_close();
+        }
+    }
+
+    fn finish_close(&mut self) {
         self.visible = false;
+        self.closing = false;
         self.app_id.clear();
         self.items.clear();
         self.hits.clear();
-        self.mouse_local = None;
         self.backdrop_bmp = None;
         self.backdrop_pixels = None;
-        // V5 Velocity: keep DCompSurface resident in RAM so Dock hover previews appear with 0 ms stall!
+        // V7 Velocity: keep DCompSurface resident in RAM so Dock hover previews appear with 0 ms stall!
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -241,7 +277,7 @@ impl DockHoverPreview {
 
         if let Some((id, name, hwnds, anchor_cx, anchor_top_y)) = hovered_anchor {
             self.leave_since = None;
-            if self.visible && self.app_id == id {
+            if self.visible && !self.closing && self.app_id == id {
                 // Keep active
             } else if self.visible {
                 self.open_for_app(cfg, id, name, hwnds, anchor_cx, anchor_top_y);
@@ -297,22 +333,24 @@ impl DockHoverPreview {
             .as_secs_f32()
             .clamp(0.001, 0.033);
         self.last_anim = now;
-        let k = 1.0 - (-28.0 * dt).exp();
+        let slide_cfg = if self.closing {
+            SpringConfig::PANEL_CLOSE
+        } else {
+            SpringConfig::PANEL_OPEN
+        };
+        let a_m = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
+        let y_m = self.slide_spring.step(dt, slide_cfg);
+        let win_moved = a_m || y_m;
 
-        let mut win_moved = false;
-        if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * k;
-            if self.fade_alpha >= 0.995 {
-                self.fade_alpha = 1.0;
+        if self.closing {
+            let a = (self.alpha_spring.pos.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let dy = self.win_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
+            if a <= 5 || !win_moved {
+                self.finish_close();
+            } else if let Some(s) = self.surface.as_ref() {
+                s.present_cached_pos_alpha(self.win_x, dy, a);
             }
-            win_moved = true;
-        }
-        if self.slide_y.abs() > 0.25 {
-            self.slide_y += (0.0 - self.slide_y) * k;
-            if self.slide_y.abs() <= 0.25 {
-                self.slide_y = 0.0;
-            }
-            win_moved = true;
+            return;
         }
 
         let mut lifts_moved = false;
@@ -322,15 +360,19 @@ impl DockHoverPreview {
                 .mouse_local
                 .map(|(mx, my)| mx >= base.left && mx <= base.right && my >= base.top - 8.0 && my <= base.bottom)
                 .unwrap_or(false);
-            let tgt = if hov { -6.0f32 } else { 0.0f32 };
-            if (tgt - self.card_lifts[i]).abs() > 0.08 {
-                self.card_lifts[i] += (tgt - self.card_lifts[i]) * k;
-                if (tgt - self.card_lifts[i]).abs() <= 0.08 {
-                    self.card_lifts[i] = tgt;
-                } else {
-                    lifts_moved = true;
-                }
+            let tgt = if hov { -6.5f32 } else { 0.0f32 };
+            let mut sp = Spring1D {
+                pos: self.card_lifts[i],
+                vel: self.card_vels[i],
+                target: tgt,
+            };
+            if sp.step(dt, SpringConfig::TACTILE_ORB) {
+                self.card_lifts[i] = sp.pos;
+                self.card_vels[i] = sp.vel;
                 self.dirty = true;
+            }
+            if sp.is_moving(SpringConfig::TACTILE_ORB) {
+                lifts_moved = true;
             }
         }
         self.lifts_moving = lifts_moved;
@@ -342,11 +384,11 @@ impl DockHoverPreview {
         if !self.dirty {
             if win_moved {
                 if let Some(s) = self.surface.as_ref() {
-                    let dy = self.win_y + (self.slide_y * self.dpi_scale).round() as i32;
+                    let dy = self.win_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
                     s.present_cached_pos_alpha(
                         self.win_x,
                         dy,
-                        (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8,
+                        (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8,
                     );
                 }
             }
@@ -383,9 +425,13 @@ impl DockHoverPreview {
         self.app_name = name;
         self.items = live_items;
         self.visible = true;
-        self.fade_alpha = 0.12;
-        self.slide_y = 14.0;
+        self.closing = false;
+        self.alpha_spring.snap(0.10);
+        self.alpha_spring.set_target(1.0);
+        self.slide_spring.snap(14.0);
+        self.slide_spring.set_target(0.0);
         self.card_lifts = [0.0; MAX_PREVIEW_CARDS];
+        self.card_vels = [0.0; MAX_PREVIEW_CARDS];
         self.last_anim = Instant::now();
         self.mouse_local = None;
         self.backdrop_bmp = None;
@@ -428,7 +474,7 @@ impl DockHoverPreview {
                 self.hwnd,
                 HWND_TOPMOST,
                 win_x,
-                win_y + (self.slide_y * dpi).round() as i32,
+                win_y + (self.slide_spring.pos * dpi).round() as i32,
                 w_px as i32,
                 h_px as i32,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -468,7 +514,7 @@ impl DockHoverPreview {
 
     fn sync_thumb_positions(&mut self) {
         let dpi = self.dpi_scale;
-        let slide_px = (self.slide_y * dpi).round() as i32;
+        let slide_px = (self.slide_spring.pos * dpi).round() as i32;
         for i in 0..self.thumb_hosts.len() {
             let slot = self.thumb_slot_rect(i);
             let sx = self.win_x + (slot.left * dpi).round() as i32;
@@ -502,7 +548,7 @@ impl DockHoverPreview {
         };
         let tcls = wide(PREVIEW_THUMB_CLASS);
         let dpi = self.dpi_scale;
-        let slide_px = (self.slide_y * dpi).round() as i32;
+        let slide_px = (self.slide_spring.pos * dpi).round() as i32;
 
         for (i, (raw_hwnd, _)) in self.items.iter().enumerate() {
             let src_hwnd = HWND(*raw_hwnd as *mut _);
@@ -716,11 +762,11 @@ impl DockHoverPreview {
         }
 
         if let Some(s) = self.surface.as_ref() {
-            let dy = self.win_y + (self.slide_y * self.dpi_scale).round() as i32;
+            let dy = self.win_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
             s.end_draw_and_present_pos_alpha(
                 self.win_x,
                 dy,
-                (self.fade_alpha.clamp(0.08, 1.0) * 255.0).round() as u8,
+                (self.alpha_spring.pos.clamp(0.06, 1.0) * 255.0).round() as u8,
             );
         }
     }
