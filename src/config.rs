@@ -594,6 +594,8 @@ pub struct RecoveryState {
     pub taskbar_was_hidden: bool,
     pub desktop_icons_were_hidden: bool,
     pub original_work_area: [i32; 4],
+    #[serde(default)]
+    pub original_monitor_work_areas: Vec<[i32; 4]>,
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -996,5 +998,14 @@ mod tests {
         assert_eq!(back.icon_style, IconStyle::Tinted);
         assert!((back.glass_blur - 0.85).abs() < 1e-4);
         assert!((back.glass_opacity - 0.42).abs() < 1e-4);
+    }
+
+    #[test]
+    fn recovery_state_deserializes_legacy_json_without_monitor_list() {
+        let legacy = r#"{"taskbar_was_hidden":true,"desktop_icons_were_hidden":false,"original_work_area":[0,0,1920,1040]}"#;
+        let parsed: RecoveryState = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.taskbar_was_hidden);
+        assert_eq!(parsed.original_work_area, [0, 0, 1920, 1040]);
+        assert!(parsed.original_monitor_work_areas.is_empty());
     }
 }

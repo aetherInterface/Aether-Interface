@@ -115,15 +115,17 @@ use crate::quick_look::QuickLookWindow;
 use crate::settings::{SettingsTab, SettingsWindow};
 use crate::shared::{AppAction, SharedNetState, SharedTimer};
 use crate::shell::{
-    apply_primary_work_area, capture_primary_screen_png_and_clipboard, cleanup_legacy_aether_cache, collect_open_windows,
-    copy_text_to_clipboard, empty_recycle_bin, enforce_desktop_icons_hidden_if_enabled,
-    enforce_taskbar_hidden_if_enabled, focus_window_hwnd, foreground_top_bar_info,
+    apply_all_monitors_work_area, capture_primary_screen_png_and_clipboard,
+    cleanup_legacy_aether_cache, collect_open_windows, copy_text_to_clipboard, empty_recycle_bin,
+    enforce_desktop_icons_hidden_if_enabled, enforce_taskbar_hidden_if_enabled,
+    enforce_work_area_if_needed, focus_window_hwnd, foreground_top_bar_info,
     get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
-    is_foreground_true_fullscreen, launch_path, launch_snipping_tool,
-    open_recycle_bin, query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
+    is_foreground_true_fullscreen, launch_path, launch_snipping_tool, open_recycle_bin,
+    query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
     resume_wallpaper_engine_if_running, set_desktop_icons_visible, set_keep_awake,
     set_start_with_windows, set_windows_dark_mode, set_windows_power_plan, should_dock_auto_hide,
-    snap_foreground_window, snap_window_hwnd, unclip_cursor_if_stuck,
+    snap_foreground_window, snap_window_hwnd, snapshot_original_work_areas_if_unset,
+    unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
@@ -149,6 +151,7 @@ const WM_NET_UPDATED: u32 = WM_APP + 11;
 const WM_CLI_CMD: u32 = WM_APP + 12;
 const WM_UPDATE_STATE: u32 = WM_APP + 13;
 const WM_WORK_DONE: u32 = WM_APP + 14;
+const WM_RECLAIM_WORKAREA: u32 = WM_APP + 15;
 static WORK_RESULTS: std::sync::OnceLock<Mutex<Vec<WorkResult>>> = std::sync::OnceLock::new();
 enum WorkResult {
     Screenshot(Result<String, String>),
@@ -179,6 +182,17 @@ pub fn queue_recycle_file(path: String) -> bool {
         true
     } else {
         false
+    }
+}
+
+pub fn notify_appbar_pos_changed() {
+    let name = wide(HOST_CLASS);
+    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(name.as_ptr()), PCWSTR::null()) } {
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = PostMessageW(hwnd, WM_RECLAIM_WORKAREA, WPARAM(0), LPARAM(0));
+            }
+        }
     }
 }
 
@@ -795,6 +809,11 @@ fn tick_frame(app: &mut AppState) -> bool {
         if app.prev_true_fullscreen && !next_fs {
             // Leaving fullscreen game (e.g. pausing/alt-tabbing out of Rocket League) -> guarantee cursor is never trapped in a stale ClipCursor box!
             unclip_cursor_if_stuck();
+            enforce_work_area_if_needed(
+                app.cfg.hide_taskbar && app.cfg.reclaim_work_area,
+                app.menu_bar.reserved_top_px(&app.cfg),
+                app.own_pid,
+            );
         }
         app.prev_true_fullscreen = next_fs;
         app.is_true_fullscreen = next_fs;
@@ -834,17 +853,30 @@ fn tick_frame(app: &mut AppState) -> bool {
             let cur_primary = get_primary_monitor_rect();
             if cur_primary != app.last_primary_mon {
                 app.last_primary_mon = cur_primary;
-                if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
-                } else if app.cfg.show_menu_bar {
-                    apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg));
-                }
                 app.dock.sync_layout(&app.cfg);
                 app.island.reposition(&app.cfg);
                 app.menu_bar.sync_config(&app.cfg);
                 app.tray_capsule.sync_config(&app.cfg);
+                if app.cfg.hide_taskbar {
+                    hide_windows_taskbar(
+                        app.cfg.reclaim_work_area,
+                        app.menu_bar.reserved_top_px(&app.cfg),
+                        app.own_pid,
+                    );
+                } else if app.cfg.show_menu_bar {
+                    let _ = apply_all_monitors_work_area(
+                        false,
+                        app.menu_bar.reserved_top_px(&app.cfg),
+                        app.own_pid,
+                    );
+                }
             }
             enforce_taskbar_hidden_if_enabled(app.cfg.hide_taskbar);
+            enforce_work_area_if_needed(
+                app.cfg.hide_taskbar && app.cfg.reclaim_work_area,
+                app.menu_bar.reserved_top_px(&app.cfg),
+                app.own_pid,
+            );
             enforce_desktop_icons_hidden_if_enabled(
                 app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons,
             );
@@ -1224,20 +1256,28 @@ unsafe extern "system" fn host_wnd_proc(
             if let Ok(mut opt) = cell.try_borrow_mut() {
                 if let Some(app) = opt.as_deref_mut() {
                     app.tray.reinstall();
-                    if app.cfg.hide_taskbar {
-                        hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
-                    } else if app.cfg.show_menu_bar {
-                        apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg));
-                    }
-                    if app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons {
-                        set_desktop_icons_visible(false);
-                    }
                     app.widgets.reanchor_all();
                     app.desktop_icons.reanchor_all();
                     app.dock.sync_layout(&app.cfg);
                     app.island.reposition(&app.cfg);
                     app.menu_bar.sync_config(&app.cfg);
                     app.tray_capsule.sync_config(&app.cfg);
+                    if app.cfg.hide_taskbar {
+                        hide_windows_taskbar(
+                            app.cfg.reclaim_work_area,
+                            app.menu_bar.reserved_top_px(&app.cfg),
+                            app.own_pid,
+                        );
+                    } else if app.cfg.show_menu_bar {
+                        let _ = apply_all_monitors_work_area(
+                            false,
+                            app.menu_bar.reserved_top_px(&app.cfg),
+                            app.own_pid,
+                        );
+                    }
+                    if app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons {
+                        set_desktop_icons_visible(false);
+                    }
                 }
             }
         });
@@ -1580,20 +1620,44 @@ unsafe extern "system" fn host_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_RECLAIM_WORKAREA => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        if !app.is_true_fullscreen && app.cfg.hide_taskbar && app.cfg.reclaim_work_area {
+                            enforce_work_area_if_needed(
+                                true,
+                                app.menu_bar.reserved_top_px(&app.cfg),
+                                app.own_pid,
+                            );
+                        }
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             crate::shell::rebase_work_area();
             APP.with(|cell| {
                 if let Ok(mut opt) = cell.try_borrow_mut() {
                     if let Some(app) = opt.as_deref_mut() {
-                        if app.cfg.hide_taskbar {
-                            hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
-                        } else if app.cfg.show_menu_bar {
-                            apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg));
-                        }
                         app.dock.sync_layout(&app.cfg);
                         app.island.reposition(&app.cfg);
                         app.menu_bar.sync_config(&app.cfg);
                         app.tray_capsule.sync_config(&app.cfg);
+                        if app.cfg.hide_taskbar {
+                            hide_windows_taskbar(
+                                app.cfg.reclaim_work_area,
+                                app.menu_bar.reserved_top_px(&app.cfg),
+                                app.own_pid,
+                            );
+                        } else if app.cfg.show_menu_bar {
+                            let _ = apply_all_monitors_work_area(
+                                false,
+                                app.menu_bar.reserved_top_px(&app.cfg),
+                                app.own_pid,
+                            );
+                        }
                         app.widgets.clamp_all_to_monitor(&mut app.cfg);
                         app.desktop_icons.resolve_widget_collisions(&mut app.cfg, false);
                     }
@@ -1604,6 +1668,13 @@ unsafe extern "system" fn host_wnd_proc(
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION if wparam.0 == 0 => LRESULT(0),
         WM_ENDSESSION | WM_CLOSE => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        app.menu_bar.unregister_appbar();
+                    }
+                }
+            });
             restore_all_windows_ui();
             if msg == WM_CLOSE {
                 PostQuitMessage(0);
@@ -1611,6 +1682,13 @@ unsafe extern "system" fn host_wnd_proc(
             LRESULT(1)
         }
         WM_DESTROY => {
+            APP.with(|cell| {
+                if let Ok(mut opt) = cell.try_borrow_mut() {
+                    if let Some(app) = opt.as_deref_mut() {
+                        app.menu_bar.unregister_appbar();
+                    }
+                }
+            });
             restore_all_windows_ui();
             PostQuitMessage(0);
             LRESULT(0)
@@ -1867,6 +1945,9 @@ fn main() {
         cleanup_legacy_aether_cache();
     }
 
+    let own_pid = unsafe { GetCurrentProcessId() };
+    snapshot_original_work_areas_if_unset();
+
     let gfx = GfxContext::new().expect("Direct2D init failed");
     let dock = DockWindow::new(&gfx, &cfg).expect("DockWindow init failed");
     let dock_preview = DockHoverPreview::new().expect("DockHoverPreview init failed");
@@ -1930,9 +2011,9 @@ fn main() {
     let media_svc = MediaAudioService::start();
 
     if cfg.hide_taskbar {
-        hide_windows_taskbar(cfg.reclaim_work_area, menu_bar.reserved_top_px(&cfg));
+        hide_windows_taskbar(cfg.reclaim_work_area, menu_bar.reserved_top_px(&cfg), own_pid);
     } else if cfg.show_menu_bar {
-        apply_primary_work_area(false, menu_bar.reserved_top_px(&cfg));
+        let _ = apply_all_monitors_work_area(false, menu_bar.reserved_top_px(&cfg), own_pid);
     }
     if cfg.hide_desktop_icons || cfg.macos_desktop_icons {
         set_desktop_icons_visible(false);
@@ -1974,7 +2055,6 @@ fn main() {
         );
     }
 
-    let own_pid = unsafe { GetCurrentProcessId() };
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
@@ -2120,6 +2200,7 @@ fn main() {
 
     APP.with(|cell| {
         if let Some(mut app) = cell.borrow_mut().take() {
+            app.menu_bar.unregister_appbar();
             app.siri.stop_worker();
             app.media_svc.send(AudioCommand::Shutdown);
         }

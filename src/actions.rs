@@ -179,10 +179,12 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 launch_path("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0");
             }
             AppAction::PowerRestart => {
+                app.menu_bar.unregister_appbar();
                 restore_all_windows_ui();
                 launch_path("shutdown.exe", "/r /t 0");
             }
             AppAction::PowerShutdown => {
+                app.menu_bar.unregister_appbar();
                 restore_all_windows_ui();
                 launch_path("shutdown.exe", "/s /t 0");
             }
@@ -381,14 +383,25 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.cfg.hide_taskbar = !app.cfg.hide_taskbar;
                 app.cfg.save();
                 if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
+                    hide_windows_taskbar(
+                        app.cfg.reclaim_work_area,
+                        app.menu_bar.reserved_top_px(&app.cfg),
+                        app.own_pid,
+                    );
                     app.island.show_toast(
                         tr(app.cfg.language, "Barra de Windows oculta", "Windows Taskbar hidden").into(),
                         [56, 189, 248],
                     );
                 } else {
                     restore_windows_taskbar();
-                    if app.cfg.show_menu_bar { apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg)); }
+                    if app.cfg.show_menu_bar {
+                        app.menu_bar.sync_config(&app.cfg);
+                        let _ = apply_all_monitors_work_area(
+                            false,
+                            app.menu_bar.reserved_top_px(&app.cfg),
+                            app.own_pid,
+                        );
+                    }
                     app.island.show_toast(
                         tr(app.cfg.language, "Barra de Windows visible", "Windows Taskbar restored").into(),
                         [48, 209, 88],
@@ -577,13 +590,24 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 app.island.mark_dirty();
             }
             AppAction::ApplyConfigChanges => {
+                app.menu_bar.sync_config(&app.cfg);
                 if app.cfg.hide_taskbar {
-                    hide_windows_taskbar(app.cfg.reclaim_work_area, app.menu_bar.reserved_top_px(&app.cfg));
+                    hide_windows_taskbar(
+                        app.cfg.reclaim_work_area,
+                        app.menu_bar.reserved_top_px(&app.cfg),
+                        app.own_pid,
+                    );
                 } else {
                     restore_windows_taskbar();
-                    if app.cfg.show_menu_bar { apply_primary_work_area(false, app.menu_bar.reserved_top_px(&app.cfg)); }
+                    if app.cfg.show_menu_bar {
+                        app.menu_bar.sync_config(&app.cfg);
+                        let _ = apply_all_monitors_work_area(
+                            false,
+                            app.menu_bar.reserved_top_px(&app.cfg),
+                            app.own_pid,
+                        );
+                    }
                 }
-                app.menu_bar.sync_config(&app.cfg);
                 app.island.reposition(&app.cfg);
                 app.island.mark_dirty();
                 set_start_with_windows(app.cfg.start_with_windows);
@@ -809,6 +833,23 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                             app.island.reposition(&app.cfg);
                             app.island.mark_dirty();
                             app.menu_bar.sync_config(&app.cfg);
+                            if app.cfg.hide_taskbar {
+                                hide_windows_taskbar(
+                                    app.cfg.reclaim_work_area,
+                                    app.menu_bar.reserved_top_px(&app.cfg),
+                                    app.own_pid,
+                                );
+                            } else {
+                                restore_windows_taskbar();
+                                if app.cfg.show_menu_bar {
+                                    app.menu_bar.sync_config(&app.cfg);
+                                    let _ = apply_all_monitors_work_area(
+                                        false,
+                                        app.menu_bar.reserved_top_px(&app.cfg),
+                                        app.own_pid,
+                                    );
+                                }
+                            }
                             app.tray_capsule.sync_config(&app.cfg);
                             app.tray_capsule.mark_dirty();
                             app.settings.dirty = true;
@@ -883,6 +924,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                 }
             }
             AppAction::QuitAndRestore => {
+                app.menu_bar.unregister_appbar();
                 app.media_svc.send(AudioCommand::Shutdown);
                 restore_all_windows_ui();
                 unsafe { PostQuitMessage(0); }

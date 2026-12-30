@@ -67,9 +67,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsZoomed, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SwitchToThisWindow, SystemParametersInfoW,
     ASFW_ANY, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_TOP,
     LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW,
-    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_THICKFRAME,
 };
 
 use crate::config::{AppConfig, RecoveryState};
@@ -92,18 +93,57 @@ static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static DESKTOP_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static TOPLEVEL_WW_CACHE: Mutex<Option<(Instant, Option<isize>)>> = Mutex::new(None);
 static ORIGINAL_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
+static ORIGINAL_MONITOR_WORK_AREAS: Mutex<Vec<(RECT, RECT)>> = Mutex::new(Vec::new());
 static WORK_AREA_MARGINS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
 
-/// Rebase the saved work area on the new primary display after a resolution change.
+/// Rebase saved work areas after a resolution or display topology change.
 pub fn rebase_work_area() {
     let margins = *WORK_AREA_MARGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let mons = get_all_monitor_infos();
+    let mut updated_primary: Option<RECT> = None;
+
     if let Some([l, t, r, b]) = margins {
         let mon = get_primary_monitor_rect();
-        let area = RECT { left: mon.left + l, top: mon.top + t, right: mon.right - r, bottom: mon.bottom - b };
+        let area = RECT {
+            left: mon.left + l,
+            top: mon.top + t,
+            right: mon.right - r,
+            bottom: mon.bottom - b,
+        };
         if area.right > area.left && area.bottom > area.top {
             *ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner()) = Some(area);
-            save_recovery_snapshot(TASKBAR_HIDDEN.load(Ordering::SeqCst), DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst), area);
+            updated_primary = Some(area);
         }
+    }
+
+    {
+        let mut all_guard = ORIGINAL_MONITOR_WORK_AREAS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut next_all: Vec<(RECT, RECT)> = Vec::with_capacity(mons.len());
+        for (mon, cur_work, is_primary) in &mons {
+            let wa = if *is_primary {
+                updated_primary
+                    .or_else(|| all_guard.iter().find(|(m, _)| *m == *mon).map(|(_, w)| *w))
+                    .unwrap_or(*cur_work)
+            } else {
+                all_guard
+                    .iter()
+                    .find(|(m, _)| *m == *mon)
+                    .map(|(_, w)| *w)
+                    .unwrap_or(*cur_work)
+            };
+            next_all.push((*mon, sanitize_captured_work_area(*mon, wa)));
+        }
+        *all_guard = next_all;
+    }
+
+    if let Some(area) = updated_primary {
+        save_recovery_snapshot(
+            TASKBAR_HIDDEN.load(Ordering::SeqCst),
+            DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst),
+            area,
+        );
     }
 }
 /// Caches resolved Windows Taskbar `.lnk` shortcuts by folder signature `(count, max_mtime)` so
@@ -137,45 +177,54 @@ pub fn get_primary_monitor_rect() -> RECT {
     RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
 }
 
-/// Returns all connected monitors as `(rcMonitor, is_primary)`, sorted Primary first, then left-to-right.
-pub fn get_all_monitor_rects() -> Vec<(RECT, bool)> {
-    unsafe extern "system" fn enum_mon_cb(
+/// Returns all connected monitors as `(rcMonitor, rcWork, is_primary)`,
+/// sorted Primary first, then left-to-right.
+pub fn get_all_monitor_infos() -> Vec<(RECT, RECT, bool)> {
+    unsafe extern "system" fn enum_mon_info_cb(
         hmon: HMONITOR,
         _hdc: HDC,
         _clip: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        let list = &mut *(lparam.0 as *mut Vec<(RECT, bool)>);
+        let list = &mut *(lparam.0 as *mut Vec<(RECT, RECT, bool)>);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
             let is_primary = (mi.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY == 0x1
-            list.push((mi.rcMonitor, is_primary));
+            list.push((mi.rcMonitor, mi.rcWork, is_primary));
         }
         BOOL(1)
     }
 
-    let mut list: Vec<(RECT, bool)> = Vec::new();
+    let mut list: Vec<(RECT, RECT, bool)> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
             HDC::default(),
             None,
-            Some(enum_mon_cb),
-            LPARAM(&mut list as *mut Vec<(RECT, bool)> as isize),
+            Some(enum_mon_info_cb),
+            LPARAM(&mut list as *mut Vec<(RECT, RECT, bool)> as isize),
         );
     }
     if list.is_empty() {
-        list.push((get_primary_monitor_rect(), true));
+        list.push((get_primary_monitor_rect(), get_primary_work_area(), true));
     } else {
         list.sort_by(|a, b| {
-            b.1.cmp(&a.1)
+            b.2.cmp(&a.2)
                 .then_with(|| a.0.left.cmp(&b.0.left))
                 .then_with(|| a.0.top.cmp(&b.0.top))
         });
     }
     list
+}
+
+/// Returns all connected monitors as `(rcMonitor, is_primary)`, sorted Primary first, then left-to-right.
+pub fn get_all_monitor_rects() -> Vec<(RECT, bool)> {
+    get_all_monitor_infos()
+        .into_iter()
+        .map(|(mon, _, is_primary)| (mon, is_primary))
+        .collect()
 }
 
 /// Returns the monitor `RECT` containing (or nearest to) the given virtual desktop point.
@@ -495,74 +544,377 @@ fn find_all_taskbars() -> Vec<HWND> {
     list
 }
 
-/// Applies primary monitor work area so maximized apps reclaim the hidden Windows taskbar
-/// at the bottom AND optionally sit cleanly BELOW the macOS top Menu Bar (`top_bar_reserve_px`),
-/// guaranteeing Minimize / Maximize / Close buttons are NEVER covered!
-pub fn apply_primary_work_area(reclaim_bottom: bool, top_bar_reserve_px: i32) {
-    let orig = {
+fn rects_belong_to_monitor(mon: RECT, wa: RECT) -> bool {
+    wa.right > wa.left
+        && wa.bottom > wa.top
+        && wa.left >= mon.left
+        && wa.top >= mon.top
+        && wa.right <= mon.right
+        && wa.bottom <= mon.bottom
+}
+
+/// Removes any stale top Menu Bar AppBar offset accidentally persisted in `recovery.json`
+/// by earlier builds (Windows never docks taskbars on BOTH top and bottom simultaneously).
+fn sanitize_captured_work_area(mon: RECT, mut work: RECT) -> RECT {
+    if work.top > mon.top
+        && work.top - mon.top <= 64
+        && work.bottom < mon.bottom
+        && work.bottom > work.top + 200
+    {
+        work.top = mon.top;
+    }
+    work
+}
+
+/// Captures every connected monitor's native Windows work area BEFORE Aether registers its
+/// top Menu Bar AppBar or hides the Windows taskbar, so shutdown restores every monitor cleanly.
+pub fn snapshot_original_work_areas_if_unset() {
+    let mons = get_all_monitor_infos();
+    let prev_recovery = RecoveryState::load();
+
+    let primary_wa = {
         let mut orig_guard = ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
         if orig_guard.is_none() {
-            if let Some(prev) = RecoveryState::load() {
+            let primary_mon = mons
+                .first()
+                .map(|m| m.0)
+                .unwrap_or_else(get_primary_monitor_rect);
+            let raw_wa = if let Some(prev) = prev_recovery.as_ref() {
                 let r = prev.original_work_area;
-                *orig_guard = Some(RECT {
+                RECT {
                     left: r[0],
                     top: r[1],
                     right: r[2],
                     bottom: r[3],
-                });
+                }
             } else {
-                *orig_guard = Some(get_primary_work_area());
-            }
+                mons.first()
+                    .map(|m| m.1)
+                    .unwrap_or_else(get_primary_work_area)
+            };
+            *orig_guard = Some(sanitize_captured_work_area(primary_mon, raw_wa));
         }
         orig_guard.unwrap_or_else(get_primary_work_area)
     };
-    let mut mon = get_primary_monitor_rect();
-    let top_pad = top_bar_reserve_px.clamp(0, 64);
-    mon.top = (mon.top + top_pad).min(mon.bottom - 480);
-    if reclaim_bottom {
-        // Leave a 1px bottom safety margin behind the Dock so maximized apps never trigger
-        // Wallpaper Engine's "Other application fullscreen -> Stop" across monitors!
-        mon.bottom = (mon.bottom - 1).max(mon.top + 480);
-    } else {
-        mon.bottom = orig.bottom.max(mon.top + 480);
-    }
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_SETWORKAREA,
-            0,
-            Some(&mut mon as *mut _ as *mut _),
-            SPIF_SENDCHANGE,
-        );
-    }
-}
 
-/// Completely hides the original Windows taskbar(s) and reclaims work area while reserving top Menu Bar space.
-pub fn hide_windows_taskbar(reclaim_work_area: bool, top_bar_reserve_px: i32) {
-    let mut orig_guard = ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
-    if orig_guard.is_none() {
-        if let Some(prev) = RecoveryState::load() {
-            let r = prev.original_work_area;
-            *orig_guard = Some(RECT {
-                left: r[0],
-                top: r[1],
-                right: r[2],
-                bottom: r[3],
-            });
-        } else {
-            let wa = get_primary_work_area();
-            *orig_guard = Some(wa);
-        }
-    }
-    let orig = orig_guard.unwrap_or_else(get_primary_work_area);
     {
         let mut margins = WORK_AREA_MARGINS.lock().unwrap_or_else(|e| e.into_inner());
         if margins.is_none() {
             let mon = get_primary_monitor_rect();
-            *margins = Some([(orig.left - mon.left).max(0), (orig.top - mon.top).max(0),
-                (mon.right - orig.right).max(0), (mon.bottom - orig.bottom).max(0)]);
+            *margins = Some([
+                (primary_wa.left - mon.left).max(0),
+                (primary_wa.top - mon.top).max(0),
+                (mon.right - primary_wa.right).max(0),
+                (mon.bottom - primary_wa.bottom).max(0),
+            ]);
         }
     }
-    drop(orig_guard);
+
+    let mut orig_all = ORIGINAL_MONITOR_WORK_AREAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if orig_all.is_empty() {
+        for (mon, cur_work, is_primary) in &mons {
+            let saved_wa = if let Some(prev) = prev_recovery.as_ref() {
+                prev.original_monitor_work_areas
+                    .iter()
+                    .map(|r| RECT {
+                        left: r[0],
+                        top: r[1],
+                        right: r[2],
+                        bottom: r[3],
+                    })
+                    .find(|wa| rects_belong_to_monitor(*mon, *wa))
+                    .or_else(|| if *is_primary { Some(primary_wa) } else { None })
+                    .unwrap_or(*cur_work)
+            } else if *is_primary {
+                primary_wa
+            } else {
+                *cur_work
+            };
+            orig_all.push((*mon, sanitize_captured_work_area(*mon, saved_wa)));
+        }
+    }
+}
+
+/// Computes the exact target work area for a single monitor (`is_primary` or secondary).
+/// - When `reclaim_bottom` is `true`, reclaims the entire hidden Windows taskbar strip on EVERY
+///   monitor (bottom, top, left, or right edge) while keeping the top Menu Bar reserved on the
+///   primary monitor.
+/// - Leaves a 1px bottom safety margin ONLY when a monitor has no top bar reserve AND a live
+///   wallpaper engine is actively running, preventing Wallpaper Engine fullscreen auto-pause.
+pub fn compute_target_work_area(
+    mon: RECT,
+    orig_work: RECT,
+    is_primary: bool,
+    reclaim_bottom: bool,
+    top_bar_reserve_px: i32,
+    live_wallpaper_active: bool,
+) -> RECT {
+    let top_pad = if is_primary {
+        top_bar_reserve_px.clamp(0, 64)
+    } else {
+        0
+    };
+    let mon_h = (mon.bottom - mon.top).max(1);
+    let min_h = 480.min(mon_h);
+
+    if reclaim_bottom {
+        let top = (mon.top + top_pad).min(mon.bottom - min_h);
+        let bottom_pad = if top == mon.top && live_wallpaper_active {
+            1
+        } else {
+            0
+        };
+        let bottom = (mon.bottom - bottom_pad).max(top + min_h);
+        RECT {
+            left: mon.left,
+            top,
+            right: mon.right,
+            bottom,
+        }
+    } else {
+        let base = if rects_belong_to_monitor(mon, orig_work) {
+            orig_work
+        } else {
+            mon
+        };
+        let top = base.top.max((mon.top + top_pad).min(mon.bottom - min_h));
+        let bottom = base.bottom.max(top + min_h).min(mon.bottom);
+        RECT {
+            left: base.left,
+            top,
+            right: base.right,
+            bottom,
+        }
+    }
+}
+
+/// Computes `(x, y, w, h)` to expand or adjust an already-maximized window to match `target_wa`
+/// while preserving its invisible DWM frame borders. Returns `None` if already aligned.
+fn compute_maximized_sync_pos(
+    raw_rc: RECT,
+    vis_rc: RECT,
+    target_wa: RECT,
+) -> Option<(i32, i32, i32, i32)> {
+    if (vis_rc.left - target_wa.left).abs() <= 2
+        && (vis_rc.top - target_wa.top).abs() <= 2
+        && (vis_rc.right - target_wa.right).abs() <= 2
+        && (vis_rc.bottom - target_wa.bottom).abs() <= 2
+    {
+        return None;
+    }
+    let pad_l = (vis_rc.left - raw_rc.left).clamp(0, 16);
+    let pad_t = (vis_rc.top - raw_rc.top).clamp(0, 16);
+    let pad_r = (raw_rc.right - vis_rc.right).clamp(0, 16);
+    let pad_b = (raw_rc.bottom - vis_rc.bottom).clamp(0, 16);
+    let x = target_wa.left - pad_l;
+    let y = target_wa.top - pad_t;
+    let w = (target_wa.right - target_wa.left) + pad_l + pad_r;
+    let h = (target_wa.bottom - target_wa.top) + pad_t + pad_b;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((x, y, w, h))
+}
+
+/// Smoothly resizes already-maximized (`IsZoomed`) normal windows living on monitors whose work
+/// area just changed so they immediately reclaim the bottom taskbar space without losing
+/// `IsZoomed` state and without broadcasting `WM_SETTINGCHANGE` to Windows 10 `Shell_TrayWnd`.
+fn sync_maximized_windows_to_work_area(changed: &[(RECT, RECT)], own_pid: u32) {
+    if changed.is_empty() {
+        return;
+    }
+    struct SyncCtx<'a> {
+        changed: &'a [(RECT, RECT)],
+        own_pid: u32,
+    }
+    unsafe extern "system" fn sync_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &*(lparam.0 as *const SyncCtx<'_>);
+        if !IsWindowVisible(hwnd).as_bool()
+            || IsIconic(hwnd).as_bool()
+            || !IsZoomed(hwnd).as_bool()
+        {
+            return BOOL(1);
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW.0) != 0 && (ex & WS_EX_APPWINDOW.0) == 0 {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "WPWorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "ApplicationManager_ImmersiveShellWindow"
+                | "Xaml_WindowedPopupClass"
+                | "ForegroundStaging"
+        ) || is_live_wallpaper_window(hwnd, pid)
+        {
+            return BOOL(1);
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if (style & WS_CAPTION.0) == 0 && (style & WS_THICKFRAME.0) == 0 {
+            return BOOL(1);
+        }
+
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return BOOL(1);
+        }
+        let Some(&(mon, target_wa)) = ctx.changed.iter().find(|(m, _)| *m == mi.rcMonitor) else {
+            return BOOL(1);
+        };
+
+        let mut raw_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut raw_rc).is_err() {
+            return BOOL(1);
+        }
+        let mut vis_rc = raw_rc;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut vis_rc as *mut _ as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        );
+
+        // Never touch a window already covering the full physical monitor (borderless fullscreen/F11).
+        if target_wa != mon
+            && vis_rc.left <= mon.left + 2
+            && vis_rc.top <= mon.top + 2
+            && vis_rc.right >= mon.right - 2
+            && vis_rc.bottom >= mon.bottom - 2
+        {
+            return BOOL(1);
+        }
+
+        if let Some((x, y, w, h)) = compute_maximized_sync_pos(raw_rc, vis_rc, target_wa) {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+        BOOL(1)
+    }
+
+    let ctx = SyncCtx { changed, own_pid };
+    unsafe {
+        let _ = EnumWindows(Some(sync_enum_cb), LPARAM(&ctx as *const _ as isize));
+    }
+}
+
+/// Applies the target work area to EVERY connected monitor (primary + all secondary monitors).
+/// Uses `fWinIni = 0` so Windows 10 `Shell_TrayWnd` does NOT receive a synchronous
+/// `WM_SETTINGCHANGE(SPI_SETWORKAREA)` broadcast that immediately re-imposes the 40px bottom
+/// taskbar gap across all monitors, and then smoothly syncs any already-maximized windows!
+pub fn apply_all_monitors_work_area(
+    reclaim_bottom: bool,
+    top_bar_reserve_px: i32,
+    own_pid: u32,
+) -> bool {
+    snapshot_original_work_areas_if_unset();
+    let mons = get_all_monitor_infos();
+    let orig_all = ORIGINAL_MONITOR_WORK_AREAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let orig_primary = ORIGINAL_WORK_AREA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(get_primary_work_area);
+    let live_wp = is_live_wallpaper_running();
+
+    let mut changed: Vec<(RECT, RECT)> = Vec::new();
+    for (mon, cur_work, is_primary) in mons {
+        let orig_work = orig_all
+            .iter()
+            .find(|(m, _)| *m == mon)
+            .map(|(_, w)| *w)
+            .or_else(|| if is_primary { Some(orig_primary) } else { None })
+            .unwrap_or(cur_work);
+
+        let mut target = compute_target_work_area(
+            mon,
+            orig_work,
+            is_primary,
+            reclaim_bottom,
+            top_bar_reserve_px,
+            live_wp,
+        );
+        if cur_work != target {
+            unsafe {
+                let _ = SystemParametersInfoW(
+                    SPI_SETWORKAREA,
+                    0,
+                    Some(&mut target as *mut _ as *mut _),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                );
+            }
+            changed.push((mon, target));
+        }
+    }
+
+    if !changed.is_empty() {
+        sync_maximized_windows_to_work_area(&changed, own_pid);
+        true
+    } else {
+        false
+    }
+}
+
+/// Zero-overhead drift guard (~0.02 ms when aligned): if Windows 10 `explorer.exe` resets any
+/// monitor's work area back to reserve the hidden taskbar (after `ABM_SETPOS`, fullscreen exit,
+/// monitor wake, or shell events), immediately reclaims it across all monitors!
+pub fn enforce_work_area_if_needed(
+    reclaim_bottom: bool,
+    top_bar_reserve_px: i32,
+    own_pid: u32,
+) {
+    if !reclaim_bottom {
+        return;
+    }
+    let _ = apply_all_monitors_work_area(true, top_bar_reserve_px, own_pid);
+}
+
+/// Completely hides the original Windows taskbar(s) and reclaims work area across ALL monitors
+/// while reserving top Menu Bar space on the primary monitor.
+pub fn hide_windows_taskbar(reclaim_work_area: bool, top_bar_reserve_px: i32, own_pid: u32) {
+    snapshot_original_work_areas_if_unset();
+    let orig = ORIGINAL_WORK_AREA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(get_primary_work_area);
 
     save_recovery_snapshot(true, DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst), orig);
 
@@ -572,30 +924,63 @@ pub fn hide_windows_taskbar(reclaim_work_area: bool, top_bar_reserve_px: i32) {
         }
     }
     if reclaim_work_area || top_bar_reserve_px > 0 {
-        apply_primary_work_area(reclaim_work_area, top_bar_reserve_px);
+        let _ = apply_all_monitors_work_area(reclaim_work_area, top_bar_reserve_px, own_pid);
     }
     TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
 }
 
 pub fn restore_windows_taskbar() {
+    let prev_recovery = RecoveryState::load();
+    let primary_mon = get_primary_monitor_rect();
     let orig = {
         let guard = ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner());
-        guard.or_else(|| {
-            RecoveryState::load().map(|r| RECT {
-                left: r.original_work_area[0],
-                top: r.original_work_area[1],
-                right: r.original_work_area[2],
-                bottom: r.original_work_area[3],
+        guard
+            .or_else(|| {
+                prev_recovery.as_ref().map(|r| RECT {
+                    left: r.original_work_area[0],
+                    top: r.original_work_area[1],
+                    right: r.original_work_area[2],
+                    bottom: r.original_work_area[3],
+                })
             })
-        })
+            .map(|wa| sanitize_captured_work_area(primary_mon, wa))
     };
+
+    let mut restore_rects: Vec<RECT> = {
+        let guard = ORIGINAL_MONITOR_WORK_AREAS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.is_empty() {
+            guard
+                .iter()
+                .map(|(m, w)| sanitize_captured_work_area(*m, *w))
+                .collect()
+        } else if let Some(prev) = prev_recovery.as_ref() {
+            prev.original_monitor_work_areas
+                .iter()
+                .map(|r| RECT {
+                    left: r[0],
+                    top: r[1],
+                    right: r[2],
+                    bottom: r[3],
+                })
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    if restore_rects.is_empty() {
+        if let Some(wa) = orig {
+            restore_rects.push(wa);
+        }
+    }
 
     unsafe {
         for hwnd in find_all_taskbars() {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
-        if let Some(mut wa) = orig {
-            if wa.right - wa.left >= 640 && wa.bottom - wa.top >= 480 {
+        for mut wa in restore_rects {
+            if wa.right - wa.left >= 320 && wa.bottom - wa.top >= 240 {
                 let _ = SystemParametersInfoW(
                     SPI_SETWORKAREA,
                     0,
@@ -607,6 +992,10 @@ pub fn restore_windows_taskbar() {
     }
     TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     *ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    ORIGINAL_MONITOR_WORK_AREAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     *WORK_AREA_MARGINS.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if !DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst) {
         RecoveryState::clear();
@@ -892,10 +1281,17 @@ pub fn restore_after_crash() {
 }
 
 fn save_recovery_snapshot(taskbar_hidden: bool, icons_hidden: bool, orig: RECT) {
+    let monitor_areas: Vec<[i32; 4]> = ORIGINAL_MONITOR_WORK_AREAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, wa)| [wa.left, wa.top, wa.right, wa.bottom])
+        .collect();
     RecoveryState {
         taskbar_was_hidden: taskbar_hidden,
         desktop_icons_were_hidden: icons_hidden,
         original_work_area: [orig.left, orig.top, orig.right, orig.bottom],
+        original_monitor_work_areas: monitor_areas,
     }
     .save();
 }
@@ -3354,5 +3750,75 @@ mod tests {
         assert!(!fg_desk);
         let ids_desk: Vec<isize> = ordered_desk.iter().map(|w| w.hwnd).collect();
         assert_eq!(ids_desk, vec![20, 30, 10, 40]);
+    }
+
+    #[test]
+    fn compute_target_work_area_reclaims_bottom_gap_on_all_monitors() {
+        let m1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let w1_orig = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        let w2_orig = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        let m_left = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+        let w_left_orig = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
+
+        // Primary monitor with 30px top Menu Bar: 0px bottom gap even with live wallpaper!
+        assert_eq!(
+            compute_target_work_area(m1, w1_orig, true, true, 30, true),
+            RECT { left: 0, top: 30, right: 1920, bottom: 1080 }
+        );
+        // Secondary monitor (right): 0px bottom gap normally, 1px guard only when live wallpaper runs
+        assert_eq!(
+            compute_target_work_area(m2, w2_orig, false, true, 30, false),
+            RECT { left: 1920, top: 0, right: 3840, bottom: 1080 }
+        );
+        assert_eq!(
+            compute_target_work_area(m2, w2_orig, false, true, 30, true),
+            RECT { left: 1920, top: 0, right: 3840, bottom: 1079 }
+        );
+        // Secondary monitor on negative X coordinates
+        assert_eq!(
+            compute_target_work_area(m_left, w_left_orig, false, true, 30, false),
+            RECT { left: -1920, top: 0, right: 0, bottom: 1080 }
+        );
+        // When NOT reclaiming bottom (taskbar visible), preserve native bottom taskbar space
+        assert_eq!(
+            compute_target_work_area(m1, w1_orig, true, false, 30, false),
+            RECT { left: 0, top: 30, right: 1920, bottom: 1040 }
+        );
+        assert_eq!(
+            compute_target_work_area(m2, w2_orig, false, false, 30, false),
+            RECT { left: 1920, top: 0, right: 3840, bottom: 1040 }
+        );
+    }
+
+    #[test]
+    fn sanitize_captured_work_area_strips_stale_menu_bar_offset_only() {
+        let m1 = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // Stale recovery.json from earlier build had both top=30 (Menu Bar) and bottom=1040 (Taskbar)
+        assert_eq!(
+            sanitize_captured_work_area(m1, RECT { left: 0, top: 30, right: 1920, bottom: 1040 }),
+            RECT { left: 0, top: 0, right: 1920, bottom: 1040 }
+        );
+        // Genuine top-docked Windows taskbar (bottom == mon.bottom) is preserved intact!
+        assert_eq!(
+            sanitize_captured_work_area(m1, RECT { left: 0, top: 40, right: 1920, bottom: 1080 }),
+            RECT { left: 0, top: 40, right: 1920, bottom: 1080 }
+        );
+    }
+
+    #[test]
+    fn compute_maximized_sync_pos_expands_stuck_windows_preserving_dwm_borders() {
+        let target_m2 = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        // Maximized Win32 window stuck at bottom=1040 with 8px invisible borders
+        let raw = RECT { left: 1912, top: -8, right: 3848, bottom: 1048 };
+        let vis = RECT { left: 1920, top: 0, right: 3840, bottom: 1040 };
+        assert_eq!(
+            compute_maximized_sync_pos(raw, vis, target_m2),
+            Some((1912, -8, 1936, 1096))
+        );
+        // Already aligned window returns None (no-op)
+        let ok_raw = RECT { left: 1912, top: -8, right: 3848, bottom: 1088 };
+        let ok_vis = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
+        assert_eq!(compute_maximized_sync_pos(ok_raw, ok_vis, target_m2), None);
     }
 }

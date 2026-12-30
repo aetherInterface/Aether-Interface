@@ -49,6 +49,8 @@ use crate::spring::{Spring1D, SpringConfig};
 
 const BAR_CLASS: &str = "AetherMenuBarTahoe26Wnd";
 const BAR_H_DIP: f32 = 30.0;
+const APPBAR_CALLBACK_MSG: u32 = WM_APP + 55;
+const ABN_POSCHANGED_EVENT: usize = 1;
 
 #[derive(Debug, Clone, Copy)]
 enum BarHit {
@@ -208,7 +210,7 @@ impl MenuBarWindow {
         let mut abd = APPBARDATA {
             cbSize: std::mem::size_of::<APPBARDATA>() as u32,
             hWnd: self.hwnd,
-            uCallbackMessage: WM_APP + 55,
+            uCallbackMessage: APPBAR_CALLBACK_MSG,
             uEdge: ABE_TOP,
             rc: RECT {
                 left: self.mon_rect.left,
@@ -1066,6 +1068,12 @@ unsafe extern "system" fn menu_bar_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        msg if msg == APPBAR_CALLBACK_MSG => {
+            if wparam.0 == ABN_POSCHANGED_EVENT {
+                crate::notify_appbar_pos_changed();
+            }
+            LRESULT(0)
+        }
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL => {
             crate::dispatch_menu_bar_message(hwnd, msg, wparam, lparam);
             LRESULT(0)
