@@ -124,6 +124,7 @@ enum ControlAction {
     QuitAndRestore,
 
     ToggleShowDock,
+    ToggleDockFollowCursor,
     ToggleTrayCapsule,
     ToggleDockHoverPreviews,
     ToggleDodgeWindows,
@@ -143,6 +144,8 @@ enum ControlAction {
     ToggleShowIsland,
     ToggleIslandDodge,
     ToggleShowMenuBar,
+    ToggleMenuBarAllMonitors,
+    ToggleMenuBarLiveChips,
     ToggleShowOsdHud,
     ToggleIslandHover,
     ToggleIslandScrollVol,
@@ -850,7 +853,7 @@ impl SettingsWindow {
             if perf_hov {
                 tr(lang, "COPIAR DIAGNÓSTICO", "COPY DIAGNOSTICS")
             } else {
-                tr(lang, "V5.2 QUANTUM · 240 HZ", "V5.2 QUANTUM · 240 HZ")
+                tr(lang, "V6.0 QUANTUM · 240 HZ", "V6.0 QUANTUM · 240 HZ")
             },
             D2D_RECT_F { left: perf.left + 22.0, top: perf.top + 7.5, right: perf.right - 10.0, bottom: perf.top + 22.0 },
             9.2, weight_bold(),
@@ -1209,6 +1212,19 @@ impl SettingsWindow {
                         ControlAction::QuitAndRestore => actions.push(AppAction::QuitAndRestore),
 
                         ControlAction::ToggleShowDock => actions.push(AppAction::ToggleDock),
+                        ControlAction::ToggleDockFollowCursor => {
+                            cfg.dock_follow_cursor = !cfg.dock_follow_cursor;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.dock_follow_cursor {
+                                    tr(cfg.language, "Dock multimonitor activado (toca el borde inferior)", "Multi-monitor Dock follow ON (touch bottom edge)").into()
+                                } else {
+                                    tr(cfg.language, "Dock fijado en el monitor principal", "Dock locked to primary monitor").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
                         ControlAction::ToggleTrayCapsule => {
                             cfg.show_tray_capsule = !cfg.show_tray_capsule;
                             cfg.save();
@@ -1330,6 +1346,24 @@ impl SettingsWindow {
                         }
                         ControlAction::ToggleShowMenuBar => {
                             cfg.show_menu_bar = !cfg.show_menu_bar;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                        }
+                        ControlAction::ToggleMenuBarAllMonitors => {
+                            cfg.menu_bar_all_monitors = !cfg.menu_bar_all_monitors;
+                            cfg.save();
+                            actions.push(AppAction::ApplyConfigChanges);
+                            actions.push(AppAction::ShowIslandToast(
+                                if cfg.menu_bar_all_monitors {
+                                    tr(cfg.language, "Barra superior en TODOS los monitores", "Menu Bar enabled on ALL monitors").into()
+                                } else {
+                                    tr(cfg.language, "Barra superior solo en monitor principal", "Menu Bar on primary monitor only").into()
+                                },
+                                cfg.accent_rgb(),
+                            ));
+                        }
+                        ControlAction::ToggleMenuBarLiveChips => {
+                            cfg.menu_bar_show_live_chips = !cfg.menu_bar_show_live_chips;
                             cfg.save();
                             actions.push(AppAction::ApplyConfigChanges);
                         }

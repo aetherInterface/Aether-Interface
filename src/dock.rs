@@ -35,9 +35,10 @@ use crate::liquid_glass::{
 };
 use crate::shared::AppAction;
 use crate::shell::{
-    activate_or_launch_app, close_app_windows, collect_dock_apps, focus_window_hwnd, get_dpi_scale,
-    get_primary_monitor_rect, get_window_title_short, launch_path, open_file_location,
-    query_recycle_bin_items, set_click_through, user_folder_path, AppEntry,
+    activate_or_launch_app, close_app_windows, collect_dock_apps, focus_window_hwnd,
+    get_all_monitor_rects, get_dpi_scale, get_monitor_rect_for_point, get_primary_monitor_rect,
+    get_window_title_short, launch_path, open_file_location, query_recycle_bin_items,
+    set_click_through, user_folder_path, AppEntry,
 };
 use crate::spring::{Spring1D, SpringConfig};
 
@@ -133,6 +134,7 @@ pub struct DockWindow {
     hide_vel: f32,
     target_hidden: bool,
     reveal_until: Option<Instant>,
+    follow_dwell: Option<(RECT, Instant)>,
     pill_rect: D2D_RECT_F,
     spotlight_rect: D2D_RECT_F,
     launchpad_rect: D2D_RECT_F,
@@ -263,6 +265,7 @@ impl DockWindow {
                 hide_vel: 0.0,
                 target_hidden: false,
                 reveal_until: None,
+                follow_dwell: None,
                 pill_rect: D2D_RECT_F::default(),
                 spotlight_rect: D2D_RECT_F::default(),
                 launchpad_rect: D2D_RECT_F::default(),
@@ -319,6 +322,10 @@ impl DockWindow {
     pub fn icon_counts(&self) -> (usize, usize) {
         let loaded = self.icon_cache.values().filter(|v| v.is_some()).count();
         (self.slots.len(), loaded)
+    }
+
+    pub fn active_monitor_rect(&self) -> RECT {
+        self.active_mon
     }
 
     pub fn dock_zone_top_px(&self, cfg: &AppConfig) -> i32 {
@@ -433,9 +440,18 @@ impl DockWindow {
         self.dirty = true;
     }
 
-    /// Computes fixed generous window bounds anchored strictly to the Windows Primary Monitor!
+    /// Computes fixed generous window bounds anchored to the active monitor (or Primary when locked).
     fn ensure_window_bounds(&mut self, cfg: &AppConfig) {
-        let mon = get_primary_monitor_rect();
+        let mon = if cfg.dock_follow_cursor {
+            let mons = get_all_monitor_rects();
+            if mons.iter().any(|(r, _)| *r == self.active_mon) {
+                self.active_mon
+            } else {
+                get_primary_monitor_rect()
+            }
+        } else {
+            get_primary_monitor_rect()
+        };
         self.active_mon = mon;
         let dpi = get_dpi_scale(self.hwnd);
         self.dpi_scale = dpi;
@@ -553,11 +569,40 @@ impl DockWindow {
             let _ = GetCursorPos(&mut pt);
         }
 
-        // Always keep Dock strictly pinned to the Windows Primary Monitor configured in Windows Display Settings!
-        let primary = get_primary_monitor_rect();
-        if primary != self.active_mon {
-            self.active_mon = primary;
-            self.ensure_window_bounds(cfg);
+        // Multi-monitor macOS Dock following: touching the bottom edge of another monitor for
+        // 180 ms glides the Fluid Dock smoothly onto that display (or stays pinned to Primary if OFF).
+        if cfg.dock_follow_cursor {
+            let cursor_mon = get_monitor_rect_for_point(pt);
+            if cursor_mon != self.active_mon
+                && pt.y >= cursor_mon.bottom - 4
+                && pt.x >= cursor_mon.left
+                && pt.x <= cursor_mon.right
+                && self.drag_idx.is_none()
+            {
+                match self.follow_dwell {
+                    Some((m, since)) if m == cursor_mon => {
+                        if now.duration_since(since) >= Duration::from_millis(180) {
+                            self.follow_dwell = None;
+                            self.active_mon = cursor_mon;
+                            self.ensure_window_bounds(cfg);
+                            self.reveal_until = Some(now + Duration::from_millis(900));
+                            self.dirty = true;
+                        }
+                    }
+                    _ => {
+                        self.follow_dwell = Some((cursor_mon, now));
+                    }
+                }
+            } else if pt.y < cursor_mon.bottom - 12 {
+                self.follow_dwell = None;
+            }
+        } else {
+            self.follow_dwell = None;
+            let primary = get_primary_monitor_rect();
+            if primary != self.active_mon {
+                self.active_mon = primary;
+                self.ensure_window_bounds(cfg);
+            }
         }
         let mon = self.active_mon;
 
@@ -1897,7 +1942,7 @@ impl DockWindow {
         } else {
             let items = vec![
                 GlassMenuItem::item(200, tr(lang, "Buscar con Spotlight", "Search with Spotlight")).with_shortcut("Alt+Space"),
-                GlassMenuItem::item(208, tr(lang, "Centro de Control", "Control Center")).with_shortcut("Ctrl+Alt+C"),
+                GlassMenuItem::item(208, tr(lang, "Centro de Control", "Control Center")).with_shortcut("Ctrl+Alt+N"),
                 GlassMenuItem::item(209, "Mission Control").with_shortcut("Ctrl+Alt+M"),
                 GlassMenuItem::item(201, tr(lang, "Ajustes de Aether...", "Aether Settings...")).with_shortcut("Ctrl+Alt+S"),
                 GlassMenuItem::separator(),

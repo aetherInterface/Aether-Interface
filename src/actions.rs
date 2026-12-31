@@ -375,6 +375,38 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     app.island.show_toast(msg.into(), app.cfg.accent_rgb());
                 }
             }
+            AppAction::MoveWindowToMonitor(delta) => {
+                if let Some((dst_rc, mon_num)) =
+                    move_foreground_window_to_adjacent_monitor(app.own_pid, delta)
+                {
+                    let msg = format!(
+                        "{} {}",
+                        tr(app.cfg.language, "Monitor", "Display"),
+                        mon_num
+                    );
+                    app.snap_ghost
+                        .flash(&mut app.gfx, dst_rc, app.cfg.accent_rgb(), &msg);
+                    app.island.show_toast(msg, app.cfg.accent_rgb());
+                }
+            }
+            AppAction::OpenIslandTab(tab_idx) => {
+                app.power_dialog.close();
+                app.spotlight.close();
+                app.control_center.close();
+                app.island.active_tab = match tab_idx {
+                    0 => island::IslandTab::Media,
+                    1 => island::IslandTab::Mixer,
+                    2 => island::IslandTab::Timer,
+                    3 => island::IslandTab::Weather,
+                    4 => island::IslandTab::Shelf,
+                    _ => island::IslandTab::System,
+                };
+                app.island.expanded = true;
+                app.island.mark_dirty();
+            }
+            AppAction::ToggleMicMute => {
+                app.media_svc.send(AudioCommand::ToggleMicMute);
+            }
             AppAction::ToggleDownloadsStack(anchor_x) => {
                 let top_px = app.dock.dock_zone_top_px(&app.cfg);
                 app.downloads_stack.toggle_at(anchor_x, top_px);
@@ -386,6 +418,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     hide_windows_taskbar(
                         app.cfg.reclaim_work_area,
                         app.menu_bar.reserved_top_px(&app.cfg),
+                        app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                         app.own_pid,
                     );
                     app.island.show_toast(
@@ -399,7 +432,9 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                         let _ = apply_all_monitors_work_area(
                             false,
                             app.menu_bar.reserved_top_px(&app.cfg),
+                            app.cfg.menu_bar_all_monitors,
                             app.own_pid,
+                            false,
                         );
                     }
                     app.island.show_toast(
@@ -595,6 +630,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     hide_windows_taskbar(
                         app.cfg.reclaim_work_area,
                         app.menu_bar.reserved_top_px(&app.cfg),
+                        app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                         app.own_pid,
                     );
                 } else {
@@ -604,7 +640,9 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                         let _ = apply_all_monitors_work_area(
                             false,
                             app.menu_bar.reserved_top_px(&app.cfg),
+                            app.cfg.menu_bar_all_monitors,
                             app.own_pid,
+                            false,
                         );
                     }
                 }
@@ -837,6 +875,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                                 hide_windows_taskbar(
                                     app.cfg.reclaim_work_area,
                                     app.menu_bar.reserved_top_px(&app.cfg),
+                                    app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                                     app.own_pid,
                                 );
                             } else {
@@ -846,7 +885,9 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                                     let _ = apply_all_monitors_work_area(
                                         false,
                                         app.menu_bar.reserved_top_px(&app.cfg),
+                                        app.cfg.menu_bar_all_monitors,
                                         app.own_pid,
+                                        false,
                                     );
                                 }
                             }

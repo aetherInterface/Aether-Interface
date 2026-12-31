@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap, D2D1_ROUNDED_RECT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -25,7 +25,7 @@ use crate::liquid_glass::{
 };
 use crate::shared::AppAction;
 use crate::shell::{
-    get_dpi_scale, get_primary_monitor_rect, launch_path, list_recent_in_dir, open_file_location,
+    get_dpi_scale, get_monitor_rect_for_point, launch_path, list_recent_in_dir, open_file_location,
     user_folder_path, DownloadFileEntry,
 };
 use crate::spring::{Spring1D, SpringConfig};
@@ -219,7 +219,7 @@ impl DownloadsStackPopup {
         self.hovered_footer = false;
         self.hovered_tab = None;
 
-        let mon = get_primary_monitor_rect();
+        let mon = get_monitor_rect_for_point(POINT { x: anchor_x_px, y: dock_top_px });
         let x = (anchor_x_px - (self.w_px as i32) / 2)
             .clamp(mon.left + 8, (mon.right - self.w_px as i32 - 8).max(mon.left));
         let y = (dock_top_px - self.h_px as i32 + (PAD * self.dpi_scale) as i32 - 8)

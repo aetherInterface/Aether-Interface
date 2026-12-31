@@ -1361,11 +1361,12 @@ impl SettingsWindow {
             tr(lang, "Auto-ocultado inteligente, tamaño, magnificación a 240 FPS y temas de iconos", "Smart window dodging, 240 FPS magnification and icon tint themes"),
         );
 
-        // Group 1: Behavior toggles (10 compact rows * 32.5px = 325px — Dock permanently locked to Windows Primary Monitor)
+        // Group 1: Behavior toggles (11 compact rows * 29.6px = 326px — multi-monitor aware!)
         self.draw_group_box(d2d, c.left, y, w, 326.0);
         let mut gy = y;
-        let rows_dock: [(&str, bool, ControlAction); 10] = [
-            (tr(lang, "Mostrar Fluid Dock inferior (pantalla principal)", "Show Bottom Fluid Dock (primary display)"), cfg.show_dock, ControlAction::ToggleShowDock),
+        let rows_dock: [(&str, bool, ControlAction); 11] = [
+            (tr(lang, "Mostrar Fluid Dock inferior", "Show Bottom Fluid Dock"), cfg.show_dock, ControlAction::ToggleShowDock),
+            (tr(lang, "Seguir ratón a otros monitores (borde inferior)", "Follow cursor across monitors (bottom edge)"), cfg.dock_follow_cursor, ControlAction::ToggleDockFollowCursor),
             (tr(lang, "Vista previa GPU al pasar el ratón por apps abiertas", "Live GPU Window Previews on Dock icon hover"), cfg.dock_hover_previews, ControlAction::ToggleDockHoverPreviews),
             (tr(lang, "Cápsula inferior derecha (Control Center, ^ procesos y reloj)", "Bottom-right Status Capsule (Control Center, ^ apps & clock)"), cfg.show_tray_capsule, ControlAction::ToggleTrayCapsule),
             (tr(lang, "Ocultar al maximizar o solapar ventanas (no tapa texto)", "Auto-dodge maximized & overlapping windows"), cfg.dock_dodge_windows, ControlAction::ToggleDodgeWindows),
@@ -1377,7 +1378,7 @@ impl SettingsWindow {
             (tr(lang, "Iconos estilo macOS / iOS para TODAS las apps instaladas", "Universal macOS / iOS icons for ALL installed apps"), cfg.macos_app_icons, ControlAction::ToggleMacAppIcons),
         ];
         for (i, (lbl, checked, act)) in rows_dock.into_iter().enumerate() {
-            let rh = 32.5;
+            let rh = 29.6;
             if i > 0 {
                 self.draw_row_divider(d2d, c.left, gy, w);
             }
@@ -1533,21 +1534,23 @@ impl SettingsWindow {
             tr(lang, "Música SMTC, mezclador WASAPI por app, temporizador y asistente local por voz", "SMTC media, per-app WASAPI mixer, timer & offline voice assistant"),
         );
 
-        // Group 1: Island + Tab Dodge + macOS 26 Top Bar + OSD HUD Toggles + Top Margin Slider (7*26 + 44 = 226px)
-        y -= 8.0;
-        self.draw_group_box(d2d, c.left, y, w, 226.0);
+        // Group 1: Island + Multi-Monitor Tahoe Menu Bar + Live Studio Chips + OSD + Margin Slider (9*22.5 + 42 = 244.5px)
+        y -= 10.0;
+        self.draw_group_box(d2d, c.left, y, w, 245.0);
         let mut gy = y;
-        let island_rows: [(&str, bool, ControlAction); 7] = [
+        let island_rows: [(&str, bool, ControlAction); 9] = [
             (tr(lang, "Mostrar Isla Dinámica superior (Estante archivos + Mixer)", "Show Top Dynamic Island (File Shelf + Mixer)"), cfg.show_island, ControlAction::ToggleShowIsland),
             (tr(lang, "Esquivar pestañas de ventanas maximizadas (revela arriba)", "Auto-dodge maximized window tabs (reveal at top edge)"), cfg.island_dodge_windows, ControlAction::ToggleIslandDodge),
-            (tr(lang, "Barra superior macOS Tahoe (auto-oculta al maximizar)", "macOS Tahoe Top Menu Bar (auto-hides on maximize)"), cfg.show_menu_bar, ControlAction::ToggleShowMenuBar),
+            (tr(lang, "Barra superior macOS Tahoe (auto-oculta en pantalla completa)", "macOS Tahoe Top Menu Bar (auto-hides in fullscreen)"), cfg.show_menu_bar, ControlAction::ToggleShowMenuBar),
+            (tr(lang, "Barra superior macOS en TODOS los monitores", "Show macOS Menu Bar on ALL monitors"), cfg.menu_bar_all_monitors, ControlAction::ToggleMenuBarAllMonitors),
+            (tr(lang, "Chips en vivo en Barra (Música · Clima · CPU/GPU · Mic)", "Live Menu Bar Chips (Now Playing · Weather · CPU/GPU · Mic)"), cfg.menu_bar_show_live_chips, ControlAction::ToggleMenuBarLiveChips),
             (tr(lang, "OSD Liquid Glass (Bloq Mayús, Modo Juego y Enfoque)", "Liquid Glass OSD HUD (Caps Lock, Game Mode & Focus)"), cfg.show_osd_hud, ControlAction::ToggleShowOsdHud),
             (tr(lang, "Expandir Isla automáticamente al pasar el ratón", "Auto-expand Island on hover"), cfg.island_expand_on_hover, ControlAction::ToggleIslandHover),
             (tr(lang, "Subir / bajar volumen con la rueda sobre la Isla", "Scroll mouse wheel over Island for Master Volume"), cfg.island_scroll_volume, ControlAction::ToggleIslandScrollVol),
             (tr(lang, "Avisos en vivo al conectar / desconectar cargador", "Show live charging / battery status alerts"), cfg.island_show_charging_alerts, ControlAction::ToggleIslandCharging),
         ];
         for (i, (lbl, checked, act)) in island_rows.into_iter().enumerate() {
-            let rh = 26.0;
+            let rh = 22.5;
             if i > 0 {
                 self.draw_row_divider(d2d, c.left, gy, w);
             }
@@ -1560,7 +1563,7 @@ impl SettingsWindow {
             draw_text_left(
                 gfx, d2d, lbl,
                 D2D_RECT_F { left: c.left + 16.0, top: gy, right: c.left + w - 72.0, bottom: gy + rh },
-                12.5, weight_medium(), rgba(255, 255, 255, 0.92),
+                11.8, weight_medium(), rgba(255, 255, 255, 0.92),
             );
             self.draw_ios_switch(d2d, c.left + w - 14.0, gy + rh * 0.5, checked);
             self.hits.push(HitItem { rect: row, action: act });
@@ -1576,10 +1579,10 @@ impl SettingsWindow {
             rgba(ar, ag, ab, 0.96),
             true,
         );
-        y += 234.0;
+        y += 251.0;
 
-        // Group 2: «Oye Siri» V3 Anti-Noise Voice Assistant Card (172px)
-        self.draw_group_box(d2d, c.left, y, w, 172.0);
+        // Group 2: «Oye Siri» V3 Anti-Noise Voice Assistant Card (166px)
+        self.draw_group_box(d2d, c.left, y, w, 166.0);
         let mut sy = y;
         sy = self.draw_studio_toggle_row(
             gfx, d2d, c.left, sy, w,
@@ -1644,15 +1647,15 @@ impl SettingsWindow {
             rgba(255, 255, 255, 0.99),
             ControlAction::TriggerSiriNow,
         );
-        y += 180.0;
+        y += 172.0;
 
-        // Group 3: Quick Timer Launcher Card (76px)
-        self.draw_group_box(d2d, c.left, y, w, 76.0);
+        // Group 3: Quick Timer Launcher Card (68px)
+        self.draw_group_box(d2d, c.left, y, w, 68.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "LANZAR TEMPORIZADOR RÁPIDO EN LA ISLA", "LAUNCH QUICK TIMER ON ISLAND"),
-            D2D_RECT_F { left: c.left + 16.0, top: y + 7.0, right: c.right - 16.0, bottom: y + 22.0 },
-            9.6, weight_bold(), rgba(255, 168, 52, 0.90),
+            D2D_RECT_F { left: c.left + 16.0, top: y + 6.0, right: c.right - 16.0, bottom: y + 20.0 },
+            9.5, weight_bold(), rgba(255, 168, 52, 0.90),
         );
         let presets = [5u64, 10, 25, 45];
         let bw = (w - 32.0 - 24.0) / 4.0;
@@ -1661,9 +1664,9 @@ impl SettingsWindow {
                 gfx, d2d,
                 D2D_RECT_F {
                     left: c.left + 16.0 + i as f32 * (bw + 8.0),
-                    top: y + 30.0,
+                    top: y + 26.0,
                     right: c.left + 16.0 + i as f32 * (bw + 8.0) + bw,
-                    bottom: y + 64.0,
+                    bottom: y + 58.0,
                 },
                 &format!("{} min", m),
                 rgba(255, 159, 10, 0.22),
@@ -1671,10 +1674,10 @@ impl SettingsWindow {
                 ControlAction::StartTimer(m),
             );
         }
-        y += 84.0;
+        y += 74.0;
 
-        // Group 4: Configurable 4-Corner macOS Hot Corners Studio (136px)
-        self.draw_group_box(d2d, c.left, y, w, 136.0);
+        // Group 4: Configurable 4-Corner macOS Hot Corners Studio (128px)
+        self.draw_group_box(d2d, c.left, y, w, 128.0);
         draw_text_left(
             gfx, d2d,
             tr(lang, "ESQUINAS ACTIVAS macOS (HOT CORNERS) · CLIC PARA CAMBIAR", "macOS HOT CORNERS STUDIO · CLICK TO CYCLE"),

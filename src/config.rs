@@ -385,6 +385,9 @@ pub struct AppConfig {
     pub custom_desktop_menu: bool,
     pub show_tray_capsule: bool,
     pub show_menu_bar: bool,
+    pub menu_bar_all_monitors: bool,
+    pub menu_bar_show_live_chips: bool,
+    pub menu_bar_show_telemetry: bool,
     pub show_osd_hud: bool,
     pub snap_zones_enabled: bool,
     pub desktop_icon_scale: f32,
@@ -486,6 +489,9 @@ impl Default for AppConfig {
             custom_desktop_menu: true,
             show_tray_capsule: false,
             show_menu_bar: true,
+            menu_bar_all_monitors: true,
+            menu_bar_show_live_chips: true,
+            menu_bar_show_telemetry: true,
             show_osd_hud: true,
             snap_zones_enabled: true,
             desktop_icon_scale: 1.0,
@@ -596,6 +602,8 @@ pub struct RecoveryState {
     pub original_work_area: [i32; 4],
     #[serde(default)]
     pub original_monitor_work_areas: Vec<[i32; 4]>,
+    #[serde(default)]
+    pub original_taskbar_state: Option<u32>,
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -1007,5 +1015,6 @@ mod tests {
         assert!(parsed.taskbar_was_hidden);
         assert_eq!(parsed.original_work_area, [0, 0, 1920, 1040]);
         assert!(parsed.original_monitor_work_areas.is_empty());
+        assert!(parsed.original_taskbar_state.is_none());
     }
 }

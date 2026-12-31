@@ -71,8 +71,8 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, VK_DOWN, VK_LEFT,
-    VK_RIGHT, VK_UP,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, VK_DOWN,
+    VK_LEFT, VK_RIGHT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
@@ -120,12 +120,12 @@ use crate::shell::{
     enforce_desktop_icons_hidden_if_enabled, enforce_taskbar_hidden_if_enabled,
     enforce_work_area_if_needed, focus_window_hwnd, foreground_top_bar_info,
     get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
-    is_foreground_true_fullscreen, launch_path, launch_snipping_tool, open_recycle_bin,
-    query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
-    resume_wallpaper_engine_if_running, set_desktop_icons_visible, set_keep_awake,
-    set_start_with_windows, set_windows_dark_mode, set_windows_power_plan, should_dock_auto_hide,
-    snap_foreground_window, snap_window_hwnd, snapshot_original_work_areas_if_unset,
-    unclip_cursor_if_stuck,
+    install_taskbar_hide_hook, is_foreground_true_fullscreen, launch_path, launch_snipping_tool,
+    move_foreground_window_to_adjacent_monitor, open_recycle_bin, query_active_power_plan,
+    restore_all_windows_ui, restore_windows_taskbar, resume_wallpaper_engine_if_running,
+    set_desktop_icons_visible, set_keep_awake, set_start_with_windows, set_windows_dark_mode,
+    set_windows_power_plan, should_dock_auto_hide_on_monitor, snap_foreground_window,
+    snap_window_hwnd, snapshot_original_work_areas_if_unset, unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
@@ -214,6 +214,8 @@ const HK_SIRI: i32 = 13;
 const HK_CONTROL_CENTER: i32 = 14;
 const HK_MISSION_CONTROL: i32 = 15;
 const HK_STUDIO_SCREENSHOT: i32 = 16;
+const HK_MOVE_MON_NEXT: i32 = 17;
+const HK_MOVE_MON_PREV: i32 = 18;
 
 struct RestoreGuard;
 impl Drop for RestoreGuard {
@@ -812,6 +814,7 @@ fn tick_frame(app: &mut AppState) -> bool {
             enforce_work_area_if_needed(
                 app.cfg.hide_taskbar && app.cfg.reclaim_work_area,
                 app.menu_bar.reserved_top_px(&app.cfg),
+                app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                 app.own_pid,
             );
         }
@@ -829,8 +832,9 @@ fn tick_frame(app: &mut AppState) -> bool {
             true
         } else {
             let zone_top = app.dock.dock_zone_top_px(&app.cfg);
-            should_dock_auto_hide(
+            should_dock_auto_hide_on_monitor(
                 app.own_pid,
+                app.dock.active_monitor_rect(),
                 zone_top,
                 app.cfg.dock_dodge_windows,
                 app.cfg.dock_auto_hide_fullscreen,
@@ -861,13 +865,16 @@ fn tick_frame(app: &mut AppState) -> bool {
                     hide_windows_taskbar(
                         app.cfg.reclaim_work_area,
                         app.menu_bar.reserved_top_px(&app.cfg),
+                        app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                         app.own_pid,
                     );
                 } else if app.cfg.show_menu_bar {
                     let _ = apply_all_monitors_work_area(
                         false,
                         app.menu_bar.reserved_top_px(&app.cfg),
+                        app.cfg.menu_bar_all_monitors,
                         app.own_pid,
+                        false,
                     );
                 }
             }
@@ -875,6 +882,7 @@ fn tick_frame(app: &mut AppState) -> bool {
             enforce_work_area_if_needed(
                 app.cfg.hide_taskbar && app.cfg.reclaim_work_area,
                 app.menu_bar.reserved_top_px(&app.cfg),
+                app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                 app.own_pid,
             );
             enforce_desktop_icons_hidden_if_enabled(
@@ -1002,11 +1010,13 @@ fn tick_frame(app: &mut AppState) -> bool {
         &mut app.gfx,
         &app.cfg,
         &live_snap,
+        &net_snap,
         &app.active_app_name,
         app.mission_control.visible || app.launchpad.visible,
         app.is_true_fullscreen,
         &app.wallpaper_glass,
         app.island.hwnd,
+        app.own_pid,
     );
 
     app.widgets.tick_and_render(
@@ -1263,16 +1273,20 @@ unsafe extern "system" fn host_wnd_proc(
                     app.menu_bar.sync_config(&app.cfg);
                     app.tray_capsule.sync_config(&app.cfg);
                     if app.cfg.hide_taskbar {
+                        install_taskbar_hide_hook(true);
                         hide_windows_taskbar(
                             app.cfg.reclaim_work_area,
                             app.menu_bar.reserved_top_px(&app.cfg),
+                            app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                             app.own_pid,
                         );
                     } else if app.cfg.show_menu_bar {
                         let _ = apply_all_monitors_work_area(
                             false,
                             app.menu_bar.reserved_top_px(&app.cfg),
+                            app.cfg.menu_bar_all_monitors,
                             app.own_pid,
+                            false,
                         );
                     }
                     if app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons {
@@ -1329,6 +1343,8 @@ unsafe extern "system" fn host_wnd_proc(
                             HK_CONTROL_CENTER => app.pending_actions.push(AppAction::ToggleControlCenter),
                             HK_MISSION_CONTROL => app.pending_actions.push(AppAction::ToggleMissionControl),
                             HK_STUDIO_SCREENSHOT => app.pending_actions.push(AppAction::CaptureStudioScreenshot),
+                            HK_MOVE_MON_NEXT => app.pending_actions.push(AppAction::MoveWindowToMonitor(1)),
+                            HK_MOVE_MON_PREV => app.pending_actions.push(AppAction::MoveWindowToMonitor(-1)),
                             _ => {}
                         }
                         process_actions_inner(app);
@@ -1628,6 +1644,7 @@ unsafe extern "system" fn host_wnd_proc(
                             enforce_work_area_if_needed(
                                 true,
                                 app.menu_bar.reserved_top_px(&app.cfg),
+                                app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                                 app.own_pid,
                             );
                         }
@@ -1649,13 +1666,16 @@ unsafe extern "system" fn host_wnd_proc(
                             hide_windows_taskbar(
                                 app.cfg.reclaim_work_area,
                                 app.menu_bar.reserved_top_px(&app.cfg),
+                                app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
                                 app.own_pid,
                             );
                         } else if app.cfg.show_menu_bar {
                             let _ = apply_all_monitors_work_area(
                                 false,
                                 app.menu_bar.reserved_top_px(&app.cfg),
+                                app.cfg.menu_bar_all_monitors,
                                 app.own_pid,
+                                false,
                             );
                         }
                         app.widgets.clamp_all_to_monitor(&mut app.cfg);
@@ -1940,6 +1960,8 @@ fn main() {
         let _ = RegisterHotKey(host_hwnd, HK_CONTROL_CENTER, mods, b'N' as u32); // Ctrl + Alt + N -> iOS 27 Control Center!
         let _ = RegisterHotKey(host_hwnd, HK_MISSION_CONTROL, mods, b'M' as u32); // Ctrl + Alt + M -> macOS 27 Mission Control!
         let _ = RegisterHotKey(host_hwnd, HK_STUDIO_SCREENSHOT, mods, b'P' as u32); // Ctrl + Alt + P -> Studio Instant Screenshot!
+        let _ = RegisterHotKey(host_hwnd, HK_MOVE_MON_NEXT, mods | MOD_SHIFT, VK_RIGHT.0 as u32); // Ctrl + Alt + Shift + → -> Move window to next monitor!
+        let _ = RegisterHotKey(host_hwnd, HK_MOVE_MON_PREV, mods | MOD_SHIFT, VK_LEFT.0 as u32); // Ctrl + Alt + Shift + ← -> Move window to prev monitor!
     }
     if !benchmark_mode {
         cleanup_legacy_aether_cache();
@@ -2011,9 +2033,20 @@ fn main() {
     let media_svc = MediaAudioService::start();
 
     if cfg.hide_taskbar {
-        hide_windows_taskbar(cfg.reclaim_work_area, menu_bar.reserved_top_px(&cfg), own_pid);
+        hide_windows_taskbar(
+            cfg.reclaim_work_area,
+            menu_bar.reserved_top_px(&cfg),
+            cfg.show_menu_bar && cfg.menu_bar_all_monitors,
+            own_pid,
+        );
     } else if cfg.show_menu_bar {
-        let _ = apply_all_monitors_work_area(false, menu_bar.reserved_top_px(&cfg), own_pid);
+        let _ = apply_all_monitors_work_area(
+            false,
+            menu_bar.reserved_top_px(&cfg),
+            cfg.menu_bar_all_monitors,
+            own_pid,
+            false,
+        );
     }
     if cfg.hide_desktop_icons || cfg.macos_desktop_icons {
         set_desktop_icons_visible(false);
@@ -2196,6 +2229,8 @@ fn main() {
         let _ = UnregisterHotKey(host_hwnd, HK_CONTROL_CENTER);
         let _ = UnregisterHotKey(host_hwnd, HK_MISSION_CONTROL);
         let _ = UnregisterHotKey(host_hwnd, HK_STUDIO_SCREENSHOT);
+        let _ = UnregisterHotKey(host_hwnd, HK_MOVE_MON_NEXT);
+        let _ = UnregisterHotKey(host_hwnd, HK_MOVE_MON_PREV);
     }
 
     APP.with(|cell| {

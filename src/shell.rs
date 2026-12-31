@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -50,14 +50,15 @@ use windows::Win32::System::Threading::{
     AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
     QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW,
-    SHEmptyRecycleBinW, SHFileOperationW, SHGetKnownFolderItem, SHQueryRecycleBinW,
-    SHQueryUserNotificationState, ShellExecuteW, ShellLink, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
-    FOF_SILENT, FO_DELETE, KF_FLAG_DEFAULT, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHERB_NOPROGRESSUI, SHERB_NOSOUND,
-    SHFILEOPSTRUCTW, SHQUERYRBINFO, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
+    SHAppBarMessage, SHEmptyRecycleBinW, SHFileOperationW, SHGetKnownFolderItem,
+    SHQueryRecycleBinW, SHQueryUserNotificationState, ShellExecuteW, ShellLink, ABM_GETSTATE,
+    ABM_SETSTATE, ABS_AUTOHIDE, APPBARDATA, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
+    FO_DELETE, KF_FLAG_DEFAULT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHFILEOPSTRUCTW, SHQUERYRBINFO, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, ClipCursor, EnumChildWindows, EnumWindows,
@@ -90,11 +91,143 @@ pub fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {
 use crate::gfx::wide;
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
+static TASKBAR_HIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
+static WORK_AREA_BROADCAST_SYNCED: AtomicBool = AtomicBool::new(false);
 static DESKTOP_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static TOPLEVEL_WW_CACHE: Mutex<Option<(Instant, Option<isize>)>> = Mutex::new(None);
 static ORIGINAL_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
 static ORIGINAL_MONITOR_WORK_AREAS: Mutex<Vec<(RECT, RECT)>> = Mutex::new(Vec::new());
+static ORIGINAL_TASKBAR_STATE: Mutex<Option<u32>> = Mutex::new(None);
 static WORK_AREA_MARGINS: Mutex<Option<[i32; 4]>> = Mutex::new(None);
+
+type WinEventProc = unsafe extern "system" fn(
+    h_win_event_hook: isize,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    dw_event_thread: u32,
+    dwms_event_time: u32,
+);
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: isize,
+        pfn_win_event_proc: WinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> isize;
+    fn UnhookWinEvent(h_win_event_hook: isize) -> BOOL;
+}
+
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const OBJID_WINDOW: i32 = 0;
+
+unsafe extern "system" fn taskbar_show_event_proc(
+    _hook: isize,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _tid: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_SHOW
+        || id_object != OBJID_WINDOW
+        || hwnd.0.is_null()
+        || !TASKBAR_HIDDEN.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut cls_buf = [0u16; 48];
+    let len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+    if len == 0 {
+        return;
+    }
+    let cls = String::from_utf16_lossy(&cls_buf[..len]);
+    if cls == "Shell_TrayWnd" || cls == "Shell_SecondaryTrayWnd" {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// Installs a zero-CPU Win32 `EVENT_OBJECT_SHOW` hook scoped to `explorer.exe` so Windows 10/11
+/// can NEVER flash or reveal `Shell_TrayWnd` / `Shell_SecondaryTrayWnd` on bottom-edge hover or
+/// `ABS_AUTOHIDE` transitions while Aether is hiding the taskbar.
+pub fn install_taskbar_hide_hook(reinstall: bool) {
+    if reinstall {
+        uninstall_taskbar_hide_hook();
+    } else if TASKBAR_HIDE_HOOK.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    unsafe {
+        let primary_cls = wide("Shell_TrayWnd");
+        let explorer_pid = FindWindowW(PCWSTR(primary_cls.as_ptr()), PCWSTR::null())
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .map(|h| {
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                pid
+            })
+            .unwrap_or(0);
+        let h = SetWinEventHook(
+            EVENT_OBJECT_SHOW,
+            EVENT_OBJECT_SHOW,
+            0,
+            taskbar_show_event_proc,
+            explorer_pid,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
+        if h != 0 {
+            let prev = TASKBAR_HIDE_HOOK.swap(h, Ordering::SeqCst);
+            if prev != 0 {
+                let _ = UnhookWinEvent(prev);
+            }
+        }
+    }
+}
+
+pub fn uninstall_taskbar_hide_hook() {
+    let prev = TASKBAR_HIDE_HOOK.swap(0, Ordering::SeqCst);
+    if prev != 0 {
+        unsafe {
+            let _ = UnhookWinEvent(prev);
+        }
+    }
+}
+
+fn query_taskbar_appbar_state() -> u32 {
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) as u32 }
+}
+
+fn set_taskbar_appbar_state(state_flags: u32) {
+    unsafe {
+        let primary_cls = wide("Shell_TrayWnd");
+        let Ok(tray) = FindWindowW(PCWSTR(primary_cls.as_ptr()), PCWSTR::null()) else {
+            return;
+        };
+        if tray.0.is_null() {
+            return;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: tray,
+            lParam: LPARAM(state_flags as isize),
+            ..Default::default()
+        };
+        let _ = SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
 
 /// Rebase saved work areas after a resolution or display topology change.
 pub fn rebase_work_area() {
@@ -175,6 +308,47 @@ pub fn get_primary_monitor_rect() -> RECT {
         }
     }
     RECT { left: 0, top: 0, right: 1920, bottom: 1080 }
+}
+
+/// Returns the DPI scale factor (`1.0` = 96 DPI, `1.25` = 120 DPI, etc.) for the monitor
+/// containing `rect`.
+pub fn get_monitor_dpi_scale(mon: RECT) -> f32 {
+    unsafe {
+        let center = POINT {
+            x: (mon.left + mon.right) / 2,
+            y: (mon.top + mon.bottom) / 2,
+        };
+        let hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        let mut dx = 96u32;
+        let mut dy = 96u32;
+        if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx >= 96 {
+            return (dx as f32) / 96.0;
+        }
+    }
+    1.0
+}
+
+/// Returns the monitor `RECT` currently owning user focus (foreground window's monitor,
+/// or cursor's monitor when the desktop or Aether itself is active).
+pub fn get_active_monitor_rect(own_pid: u32) -> RECT {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.0.is_null() && IsWindowVisible(fg).as_bool() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid != 0 && pid != own_pid && !is_live_wallpaper_window(fg, pid) {
+                let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    return mi.rcMonitor;
+                }
+            }
+        }
+    }
+    get_cursor_monitor_rect()
 }
 
 /// Returns all connected monitors as `(rcMonitor, rcWork, is_primary)`,
@@ -635,23 +809,34 @@ pub fn snapshot_original_work_areas_if_unset() {
             orig_all.push((*mon, sanitize_captured_work_area(*mon, saved_wa)));
         }
     }
+
+    let mut state_guard = ORIGINAL_TASKBAR_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if state_guard.is_none() {
+        let saved_state = prev_recovery
+            .as_ref()
+            .and_then(|r| r.original_taskbar_state)
+            .unwrap_or_else(query_taskbar_appbar_state);
+        *state_guard = Some(saved_state);
+    }
 }
 
 /// Computes the exact target work area for a single monitor (`is_primary` or secondary).
+/// - `top_bar_reserve_px` is the pixel height reserved at the top of THIS monitor (`0` if no bar).
 /// - When `reclaim_bottom` is `true`, reclaims the entire hidden Windows taskbar strip on EVERY
-///   monitor (bottom, top, left, or right edge) while keeping the top Menu Bar reserved on the
-///   primary monitor.
+///   monitor (bottom, top, left, or right edge) while keeping any top Menu Bar cleanly reserved.
 /// - Leaves a 1px bottom safety margin ONLY when a monitor has no top bar reserve AND a live
 ///   wallpaper engine is actively running, preventing Wallpaper Engine fullscreen auto-pause.
 pub fn compute_target_work_area(
     mon: RECT,
     orig_work: RECT,
-    is_primary: bool,
+    reserve_top_on_this_monitor: bool,
     reclaim_bottom: bool,
     top_bar_reserve_px: i32,
     live_wallpaper_active: bool,
 ) -> RECT {
-    let top_pad = if is_primary {
+    let top_pad = if reserve_top_on_this_monitor {
         top_bar_reserve_px.clamp(0, 64)
     } else {
         0
@@ -718,23 +903,49 @@ fn compute_maximized_sync_pos(
     Some((x, y, w, h))
 }
 
-/// Smoothly resizes already-maximized (`IsZoomed`) normal windows living on monitors whose work
-/// area just changed so they immediately reclaim the bottom taskbar space without losing
-/// `IsZoomed` state and without broadcasting `WM_SETTINGCHANGE` to Windows 10 `Shell_TrayWnd`.
-fn sync_maximized_windows_to_work_area(changed: &[(RECT, RECT)], own_pid: u32) {
+/// Detects Aero-snapped half/third windows whose bottom edge was clipped by the old Windows 10
+/// taskbar (`orig_work.bottom`, e.g. `1040`) and expands ONLY their vertical span to `target_wa`
+/// while preserving their exact horizontal position and width.
+fn compute_snapped_expand_pos(
+    raw_rc: RECT,
+    vis_rc: RECT,
+    orig_work: RECT,
+    target_wa: RECT,
+) -> Option<(i32, i32, i32, i32)> {
+    // Only touch tall windows snapped from top to old taskbar bottom (e.g. Win+Left / Win+Right)
+    let clipped_by_old_taskbar = orig_work.bottom < target_wa.bottom - 12
+        && (vis_rc.bottom - orig_work.bottom).abs() <= 10
+        && vis_rc.top <= target_wa.top + 12
+        && (vis_rc.bottom - vis_rc.top) >= ((orig_work.bottom - orig_work.top) * 85) / 100;
+    if !clipped_by_old_taskbar {
+        return None;
+    }
+    let pad_t = (vis_rc.top - raw_rc.top).clamp(0, 16);
+    let pad_b = (raw_rc.bottom - vis_rc.bottom).clamp(0, 16);
+    let new_top_vis = vis_rc.top.max(target_wa.top);
+    let y = new_top_vis - pad_t;
+    let w = raw_rc.right - raw_rc.left;
+    let h = (target_wa.bottom - new_top_vis) + pad_t + pad_b;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some((raw_rc.left, y, w, h))
+}
+
+/// Smoothly resizes already-maximized (`IsZoomed`) AND previously taskbar-clipped Aero-snapped
+/// windows living on monitors whose work area just changed so they immediately reclaim the bottom
+/// taskbar space cleanly across every monitor!
+fn sync_maximized_windows_to_work_area(changed: &[(RECT, RECT, RECT)], own_pid: u32) {
     if changed.is_empty() {
         return;
     }
     struct SyncCtx<'a> {
-        changed: &'a [(RECT, RECT)],
+        changed: &'a [(RECT, RECT, RECT)], // (mon, orig_work, target_wa)
         own_pid: u32,
     }
     unsafe extern "system" fn sync_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let ctx = &*(lparam.0 as *const SyncCtx<'_>);
-        if !IsWindowVisible(hwnd).as_bool()
-            || IsIconic(hwnd).as_bool()
-            || !IsZoomed(hwnd).as_bool()
-        {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return BOOL(1);
         }
         let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
@@ -788,7 +999,9 @@ fn sync_maximized_windows_to_work_area(changed: &[(RECT, RECT)], own_pid: u32) {
         if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
             return BOOL(1);
         }
-        let Some(&(mon, target_wa)) = ctx.changed.iter().find(|(m, _)| *m == mi.rcMonitor) else {
+        let Some(&(mon, orig_work, target_wa)) =
+            ctx.changed.iter().find(|(m, _, _)| *m == mi.rcMonitor)
+        else {
             return BOOL(1);
         };
 
@@ -814,7 +1027,13 @@ fn sync_maximized_windows_to_work_area(changed: &[(RECT, RECT)], own_pid: u32) {
             return BOOL(1);
         }
 
-        if let Some((x, y, w, h)) = compute_maximized_sync_pos(raw_rc, vis_rc, target_wa) {
+        let next_pos = if IsZoomed(hwnd).as_bool() {
+            compute_maximized_sync_pos(raw_rc, vis_rc, target_wa)
+        } else {
+            compute_snapped_expand_pos(raw_rc, vis_rc, orig_work, target_wa)
+        };
+
+        if let Some((x, y, w, h)) = next_pos {
             let _ = SetWindowPos(
                 hwnd,
                 HWND::default(),
@@ -835,13 +1054,16 @@ fn sync_maximized_windows_to_work_area(changed: &[(RECT, RECT)], own_pid: u32) {
 }
 
 /// Applies the target work area to EVERY connected monitor (primary + all secondary monitors).
-/// Uses `fWinIni = 0` so Windows 10 `Shell_TrayWnd` does NOT receive a synchronous
-/// `WM_SETTINGCHANGE(SPI_SETWORKAREA)` broadcast that immediately re-imposes the 40px bottom
-/// taskbar gap across all monitors, and then smoothly syncs any already-maximized windows!
+/// When `reclaim_bottom` is enabled, coordinates with Windows 10/11 `ABS_AUTOHIDE` + `SPIF_SENDCHANGE`
+/// so `twinui.pcshell.dll` (Aero Snap `Win+Left/Right` & edge snap), UWP apps, AND Chromium/Electron
+/// (`Antigravity`, `Chrome`, `Brave`, `Discord`, `VS Code`) all flush their stale taskbar margins
+/// and expand cleanly to the very bottom pixel of every monitor!
 pub fn apply_all_monitors_work_area(
     reclaim_bottom: bool,
     top_bar_reserve_px: i32,
+    reserve_all_monitors_top: bool,
     own_pid: u32,
+    force_broadcast: bool,
 ) -> bool {
     snapshot_original_work_areas_if_unset();
     let mons = get_all_monitor_infos();
@@ -854,8 +1076,17 @@ pub fn apply_all_monitors_work_area(
         .unwrap_or_else(|e| e.into_inner())
         .unwrap_or_else(get_primary_work_area);
     let live_wp = is_live_wallpaper_running();
+    let autohide_active = (query_taskbar_appbar_state() & ABS_AUTOHIDE) != 0;
+    let use_sendchange = reclaim_bottom && autohide_active;
+    let flags = if use_sendchange {
+        SPIF_SENDCHANGE
+    } else {
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)
+    };
+    let need_initial_flush =
+        use_sendchange && (force_broadcast || !WORK_AREA_BROADCAST_SYNCED.load(Ordering::Relaxed));
 
-    let mut changed: Vec<(RECT, RECT)> = Vec::new();
+    let mut changed: Vec<(RECT, RECT, RECT)> = Vec::new();
     for (mon, cur_work, is_primary) in mons {
         let orig_work = orig_all
             .iter()
@@ -864,24 +1095,54 @@ pub fn apply_all_monitors_work_area(
             .or_else(|| if is_primary { Some(orig_primary) } else { None })
             .unwrap_or(cur_work);
 
+        let reserve_top = is_primary || reserve_all_monitors_top;
+        let mon_top_px = if is_primary || top_bar_reserve_px == 0 {
+            top_bar_reserve_px
+        } else {
+            (30.0 * get_monitor_dpi_scale(mon)).round() as i32
+        };
         let mut target = compute_target_work_area(
             mon,
             orig_work,
-            is_primary,
+            reserve_top,
             reclaim_bottom,
-            top_bar_reserve_px,
+            mon_top_px,
             live_wp,
         );
-        if cur_work != target {
+        if cur_work != target || need_initial_flush {
             unsafe {
+                // If `cur_work == target` already (e.g. set silently earlier without broadcast),
+                // perform a 1px nudge before setting `target` with `SPIF_SENDCHANGE` so Windows 10
+                // Aero Snap (`twinui.pcshell.dll`) & Chromium immediately refresh their cached rect!
+                if cur_work == target && need_initial_flush && target.bottom > target.top + 481 {
+                    let mut nudge = target;
+                    nudge.bottom -= 1;
+                    let _ = SystemParametersInfoW(
+                        SPI_SETWORKAREA,
+                        0,
+                        Some(&mut nudge as *mut _ as *mut _),
+                        SPIF_SENDCHANGE,
+                    );
+                }
                 let _ = SystemParametersInfoW(
                     SPI_SETWORKAREA,
                     0,
                     Some(&mut target as *mut _ as *mut _),
-                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                    flags,
                 );
             }
-            changed.push((mon, target));
+            changed.push((mon, orig_work, target));
+        }
+    }
+
+    if use_sendchange && (!changed.is_empty() || need_initial_flush) {
+        WORK_AREA_BROADCAST_SYNCED.store(true, Ordering::SeqCst);
+        if TASKBAR_HIDDEN.load(Ordering::Relaxed) {
+            unsafe {
+                for hwnd in find_all_taskbars() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+            }
         }
     }
 
@@ -894,22 +1155,44 @@ pub fn apply_all_monitors_work_area(
 }
 
 /// Zero-overhead drift guard (~0.02 ms when aligned): if Windows 10 `explorer.exe` resets any
-/// monitor's work area back to reserve the hidden taskbar (after `ABM_SETPOS`, fullscreen exit,
-/// monitor wake, or shell events), immediately reclaims it across all monitors!
+/// monitor's work area or disables `ABS_AUTOHIDE`, immediately reclaims it across all monitors!
 pub fn enforce_work_area_if_needed(
     reclaim_bottom: bool,
     top_bar_reserve_px: i32,
+    reserve_all_monitors_top: bool,
     own_pid: u32,
 ) {
     if !reclaim_bottom {
         return;
     }
-    let _ = apply_all_monitors_work_area(true, top_bar_reserve_px, own_pid);
+    if TASKBAR_HIDDEN.load(Ordering::Relaxed) && (query_taskbar_appbar_state() & ABS_AUTOHIDE) == 0
+    {
+        set_taskbar_appbar_state(ABS_AUTOHIDE);
+        unsafe {
+            for hwnd in find_all_taskbars() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        WORK_AREA_BROADCAST_SYNCED.store(false, Ordering::SeqCst);
+    }
+    let _ = apply_all_monitors_work_area(
+        true,
+        top_bar_reserve_px,
+        reserve_all_monitors_top,
+        own_pid,
+        false,
+    );
 }
 
-/// Completely hides the original Windows taskbar(s) and reclaims work area across ALL monitors
-/// while reserving top Menu Bar space on the primary monitor.
-pub fn hide_windows_taskbar(reclaim_work_area: bool, top_bar_reserve_px: i32, own_pid: u32) {
+/// Completely hides the original Windows taskbar(s), enables native `ABS_AUTOHIDE` + zero-CPU
+/// `EVENT_OBJECT_SHOW` suppression, and reclaims work area across ALL monitors while reserving
+/// top Menu Bar space cleanly.
+pub fn hide_windows_taskbar(
+    reclaim_work_area: bool,
+    top_bar_reserve_px: i32,
+    reserve_all_monitors_top: bool,
+    own_pid: u32,
+) {
     snapshot_original_work_areas_if_unset();
     let orig = ORIGINAL_WORK_AREA
         .lock()
@@ -918,15 +1201,40 @@ pub fn hide_windows_taskbar(reclaim_work_area: bool, top_bar_reserve_px: i32, ow
 
     save_recovery_snapshot(true, DESKTOP_ICONS_HIDDEN.load(Ordering::SeqCst), orig);
 
+    TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
+    install_taskbar_hide_hook(false);
+
+    if reclaim_work_area && (query_taskbar_appbar_state() & ABS_AUTOHIDE) == 0 {
+        set_taskbar_appbar_state(ABS_AUTOHIDE);
+        unsafe {
+            for hwnd in find_all_taskbars() {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        WORK_AREA_BROADCAST_SYNCED.store(false, Ordering::SeqCst);
+    }
+
     unsafe {
         for hwnd in find_all_taskbars() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
     if reclaim_work_area || top_bar_reserve_px > 0 {
-        let _ = apply_all_monitors_work_area(reclaim_work_area, top_bar_reserve_px, own_pid);
+        let _ = apply_all_monitors_work_area(
+            reclaim_work_area,
+            top_bar_reserve_px,
+            reserve_all_monitors_top,
+            own_pid,
+            true,
+        );
     }
-    TASKBAR_HIDDEN.store(true, Ordering::SeqCst);
+    // Re-assert SW_HIDE in case Explorer queued a show during ABM_SETSTATE
+    unsafe {
+        for hwnd in find_all_taskbars() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
 }
 
 pub fn restore_windows_taskbar() {
@@ -944,6 +1252,13 @@ pub fn restore_windows_taskbar() {
                 })
             })
             .map(|wa| sanitize_captured_work_area(primary_mon, wa))
+    };
+
+    let orig_state = {
+        let guard = ORIGINAL_TASKBAR_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (*guard).or_else(|| prev_recovery.as_ref().and_then(|r| r.original_taskbar_state))
     };
 
     let mut restore_rects: Vec<RECT> = {
@@ -975,6 +1290,17 @@ pub fn restore_windows_taskbar() {
         }
     }
 
+    // Disable hide hook BEFORE restoring taskbar state & showing taskbars!
+    TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
+    WORK_AREA_BROADCAST_SYNCED.store(false, Ordering::SeqCst);
+    uninstall_taskbar_hide_hook();
+
+    if let Some(prev_st) = orig_state {
+        if query_taskbar_appbar_state() != prev_st {
+            set_taskbar_appbar_state(prev_st);
+        }
+    }
+
     unsafe {
         for hwnd in find_all_taskbars() {
             let _ = ShowWindow(hwnd, SW_SHOW);
@@ -990,8 +1316,8 @@ pub fn restore_windows_taskbar() {
             }
         }
     }
-    TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
     *ORIGINAL_WORK_AREA.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *ORIGINAL_TASKBAR_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     ORIGINAL_MONITOR_WORK_AREAS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1287,11 +1613,15 @@ fn save_recovery_snapshot(taskbar_hidden: bool, icons_hidden: bool, orig: RECT) 
         .iter()
         .map(|(_, wa)| [wa.left, wa.top, wa.right, wa.bottom])
         .collect();
+    let orig_state = *ORIGINAL_TASKBAR_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     RecoveryState {
         taskbar_was_hidden: taskbar_hidden,
         desktop_icons_were_hidden: icons_hidden,
         original_work_area: [orig.left, orig.top, orig.right, orig.bottom],
         original_monitor_work_areas: monitor_areas,
+        original_taskbar_state: orig_state,
     }
     .save();
 }
@@ -1400,15 +1730,103 @@ pub fn is_foreground_true_fullscreen(own_pid: u32) -> bool {
     }
 }
 
-/// Intelligent Dock Window Dodging: returns true whenever any visible normal window on the
-/// primary monitor is maximized or overlaps the bottom dock zone, or on true fullscreen.
-pub fn should_dock_auto_hide(
+/// Returns true if ANY visible non-minimized fullscreen window (F11 video player, Netflix,
+/// YouTube, or borderless/exclusive fullscreen game) is currently covering `target_mon` —
+/// even when keyboard focus is on a DIFFERENT monitor!
+pub fn is_monitor_true_fullscreen(target_mon: RECT, own_pid: u32) -> bool {
+    struct MonFsCtx {
+        target_mon: RECT,
+        own_pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn fs_enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut MonFsCtx);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == ctx.own_pid {
+            return BOOL(1);
+        }
+        let mut cloaked: u32 = 0;
+        let _ = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let cls_len = GetClassNameW(hwnd, &mut cls_buf) as usize;
+        let cls = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if matches!(
+            cls.as_str(),
+            "Progman"
+                | "WorkerW"
+                | "WPWorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+                | "ApplicationManager_ImmersiveShellWindow"
+                | "Xaml_WindowedPopupClass"
+                | "ForegroundStaging"
+        ) || is_live_wallpaper_window(hwnd, pid)
+        {
+            return BOOL(1);
+        }
+
+        let mut win_rc = RECT::default();
+        if GetWindowRect(hwnd, &mut win_rc).is_err() {
+            return BOOL(1);
+        }
+        let m = ctx.target_mon;
+        let covers = win_rc.left <= m.left + 2
+            && win_rc.top <= m.top + 2
+            && win_rc.right >= m.right - 2
+            && win_rc.bottom >= m.bottom - 2;
+        if !covers {
+            return BOOL(1);
+        }
+        // Ignore multi-monitor spanning desktop surfaces (width > 1.2x monitor width)
+        if (win_rc.right - win_rc.left) > ((m.right - m.left) * 12) / 10 {
+            return BOOL(1);
+        }
+
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let has_thickframe = (style & WS_THICKFRAME.0) != 0;
+        let has_caption = (style & WS_CAPTION.0) != 0;
+        let zoomed = IsZoomed(hwnd).as_bool();
+        if !has_thickframe || !has_caption || !zoomed {
+            ctx.found = true;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = MonFsCtx {
+        target_mon,
+        own_pid,
+        found: false,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(fs_enum_cb), LPARAM(&mut ctx as *mut _ as isize));
+    }
+    ctx.found
+}
+
+/// Intelligent Dock Window Dodging on ANY target monitor (`target_mon`): returns true whenever
+/// any visible normal window on `target_mon` is maximized or overlaps the bottom dock zone.
+pub fn should_dock_auto_hide_on_monitor(
     own_pid: u32,
+    target_mon: RECT,
     dock_zone_top: i32,
     dodge_windows: bool,
     hide_fullscreen: bool,
 ) -> bool {
-    if hide_fullscreen && is_foreground_true_fullscreen(own_pid) {
+    if hide_fullscreen && is_monitor_true_fullscreen(target_mon, own_pid) {
         return true;
     }
     if !dodge_windows {
@@ -1418,7 +1836,7 @@ pub fn should_dock_auto_hide(
     struct DodgeCtx {
         own_pid: u32,
         dock_zone_top: i32,
-        primary: RECT,
+        target_mon: RECT,
         overlapped: bool,
     }
 
@@ -1475,15 +1893,20 @@ pub fn should_dock_auto_hide(
             std::mem::size_of::<RECT>() as u32,
         )
         .is_err()
-            && GetWindowRect(hwnd, &mut rc).is_err() {
-                return BOOL(1);
-            }
+            && GetWindowRect(hwnd, &mut rc).is_err()
+        {
+            return BOOL(1);
+        }
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
         if w < 180 || h < 120 {
             return BOOL(1);
         }
-        if rc.right <= ctx.primary.left + 40 || rc.left >= ctx.primary.right - 40 {
+        if rc.right <= ctx.target_mon.left + 40
+            || rc.left >= ctx.target_mon.right - 40
+            || rc.bottom <= ctx.target_mon.top + 40
+            || rc.top >= ctx.target_mon.bottom - 40
+        {
             return BOOL(1);
         }
 
@@ -1497,7 +1920,7 @@ pub fn should_dock_auto_hide(
     let mut ctx = DodgeCtx {
         own_pid,
         dock_zone_top,
-        primary: get_primary_monitor_rect(),
+        target_mon,
         overlapped: false,
     };
     unsafe {
@@ -3310,6 +3733,101 @@ pub fn snap_foreground_window(own_pid: u32, mode: u8) -> Option<RECT> {
     snap_window_hwnd(fg, own_pid, mode, None)
 }
 
+/// Computes the proportional destination rectangle when teleporting a floating window from
+/// `src_wa` onto `dst_wa`, clamped cleanly inside `dst_wa`.
+pub fn compute_adjacent_monitor_floating_rect(
+    src_wa: RECT,
+    dst_wa: RECT,
+    win_rc: RECT,
+) -> RECT {
+    let sw = (src_wa.right - src_wa.left).max(1) as f32;
+    let sh = (src_wa.bottom - src_wa.top).max(1) as f32;
+    let dw = (dst_wa.right - dst_wa.left).max(320) as f32;
+    let dh = (dst_wa.bottom - dst_wa.top).max(240) as f32;
+
+    let rx = ((win_rc.left - src_wa.left) as f32 / sw).clamp(0.0, 0.85);
+    let ry = ((win_rc.top - src_wa.top) as f32 / sh).clamp(0.0, 0.85);
+    let ww = (win_rc.right - win_rc.left).min((dw as i32) - 16).max(320);
+    let wh = (win_rc.bottom - win_rc.top).min((dh as i32) - 16).max(240);
+
+    let x = (dst_wa.left + (rx * dw).round() as i32)
+        .clamp(dst_wa.left, (dst_wa.right - ww).max(dst_wa.left));
+    let y = (dst_wa.top + (ry * dh).round() as i32)
+        .clamp(dst_wa.top, (dst_wa.bottom - wh).max(dst_wa.top));
+    RECT {
+        left: x,
+        top: y,
+        right: x + ww,
+        bottom: y + wh,
+    }
+}
+
+/// Instantly teleports the active foreground window to the next (`delta > 0`) or previous
+/// (`delta < 0`) monitor, preserving maximized state or proportional floating geometry.
+/// Returns `(destination_rect, target_monitor_1_based_index)` on success.
+pub fn move_foreground_window_to_adjacent_monitor(
+    own_pid: u32,
+    delta: i32,
+) -> Option<(RECT, usize)> {
+    let mons = get_all_monitor_infos();
+    if mons.len() < 2 {
+        return None;
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if !is_snappable_window(fg, own_pid) {
+        return None;
+    }
+    unsafe {
+        let hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        let cur_idx = mons
+            .iter()
+            .position(|(m, _, _)| *m == mi.rcMonitor)
+            .unwrap_or(0);
+        let step = if delta >= 0 { 1isize } else { -1isize };
+        let next_idx = (cur_idx as isize + step).rem_euclid(mons.len() as isize) as usize;
+        let (_, dst_wa, _) = mons[next_idx];
+
+        let was_zoomed = IsZoomed(fg).as_bool();
+        if was_zoomed {
+            let _ = ShowWindow(fg, SW_RESTORE);
+            let _ = SetWindowPos(
+                fg,
+                HWND_TOP,
+                dst_wa.left + 48,
+                dst_wa.top + 48,
+                (dst_wa.right - dst_wa.left - 96).max(400),
+                (dst_wa.bottom - dst_wa.top - 96).max(300),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(fg, SW_MAXIMIZE);
+            return Some((dst_wa, next_idx + 1));
+        }
+
+        let mut raw_rc = RECT::default();
+        if GetWindowRect(fg, &mut raw_rc).is_err() {
+            return None;
+        }
+        let dst = compute_adjacent_monitor_floating_rect(mi.rcWork, dst_wa, raw_rc);
+        let _ = SetWindowPos(
+            fg,
+            HWND_TOP,
+            dst.left,
+            dst.top,
+            dst.right - dst.left,
+            dst.bottom - dst.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+        Some((dst, next_idx + 1))
+    }
+}
+
 /// Maps `powercfg /getactivescheme` output (or GUID fragment) to a typed `PowerPlan`.
 pub fn parse_power_plan_guid(raw: &str) -> crate::shared::PowerPlan {
     let low = raw.to_lowercase();
@@ -3820,5 +4338,37 @@ mod tests {
         let ok_raw = RECT { left: 1912, top: -8, right: 3848, bottom: 1088 };
         let ok_vis = RECT { left: 1920, top: 0, right: 3840, bottom: 1080 };
         assert_eq!(compute_maximized_sync_pos(ok_raw, ok_vis, target_m2), None);
+    }
+
+    #[test]
+    fn compute_snapped_expand_pos_fixes_win10_aero_snapped_bottom_gap() {
+        let orig_wa = RECT { left: 0, top: 0, right: 1920, bottom: 1040 };
+        let target_wa = RECT { left: 0, top: 30, right: 1920, bottom: 1080 };
+        // Left-half Aero-snapped Electron/Antigravity window stuck at bottom=1040
+        let raw = RECT { left: -7, top: 30, right: 967, bottom: 1047 };
+        let vis = RECT { left: 0, top: 30, right: 960, bottom: 1040 };
+        assert_eq!(
+            compute_snapped_expand_pos(raw, vis, orig_wa, target_wa),
+            Some((-7, 30, 974, 1057))
+        );
+        // Normal small floating window must NOT be touched!
+        let flt_raw = RECT { left: 100, top: 100, right: 900, bottom: 700 };
+        let flt_vis = RECT { left: 107, top: 100, right: 893, bottom: 693 };
+        assert_eq!(
+            compute_snapped_expand_pos(flt_raw, flt_vis, orig_wa, target_wa),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_adjacent_monitor_floating_rect_maps_cleanly_between_monitors() {
+        let wa1 = RECT { left: 0, top: 30, right: 1920, bottom: 1080 };
+        let wa2 = RECT { left: 1920, top: 30, right: 3840, bottom: 1080 };
+        let win = RECT { left: 200, top: 120, right: 1000, bottom: 720 };
+        let dst = compute_adjacent_monitor_floating_rect(wa1, wa2, win);
+        assert!(dst.left >= wa2.left && dst.right <= wa2.right);
+        assert!(dst.top >= wa2.top && dst.bottom <= wa2.bottom);
+        assert_eq!(dst.right - dst.left, 800);
+        assert_eq!(dst.bottom - dst.top, 600);
     }
 }

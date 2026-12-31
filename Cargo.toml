@@ -1,8 +1,8 @@
 [package]
 name = "aether-interface"
-version = "5.2.1"
+version = "6.0.0"
 edition = "2021"
-description = "Aether Interface Pro v5.2.1 (V7 Quantum Engine) — Native 240Hz Windows 10/11 macOS 26 Tahoe Liquid Glass Desktop Shell with Multi-Monitor Windows 10 Work Area Reclamation, Universal Real-Time Screen Refraction, 100% Warm RAM Surfaces & Caches, 4-Mode Universal Icon Styling, Zero-Alloc Brush Pool, Native AppBar Menu Bar, Ultra-Reliable Alt+Tab, Dynamic Island & 13 Widgets"
+description = "Aether Interface Pro v6.0.0 (V8 Quantum Multi-Monitor Studio) — Native 240Hz Windows 10/11 macOS 26 Tahoe Liquid Glass Desktop Shell with True Zero-Gap Windows 10 Aero Snap & Work Area Engine, All-Monitor Tahoe Menu Bar with Live Media/Weather/Telemetry Chips, Multi-Monitor Fluid Dock, Instant Window Monitor Teleport, 100% Warm RAM Surfaces, Dynamic Island & 13 Widgets"
 
 [profile.release]
 opt-level = 3
