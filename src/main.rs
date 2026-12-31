@@ -151,7 +151,6 @@ const WM_NET_UPDATED: u32 = WM_APP + 11;
 const WM_CLI_CMD: u32 = WM_APP + 12;
 const WM_UPDATE_STATE: u32 = WM_APP + 13;
 const WM_WORK_DONE: u32 = WM_APP + 14;
-const WM_RECLAIM_WORKAREA: u32 = WM_APP + 15;
 static WORK_RESULTS: std::sync::OnceLock<Mutex<Vec<WorkResult>>> = std::sync::OnceLock::new();
 enum WorkResult {
     Screenshot(Result<String, String>),
@@ -182,17 +181,6 @@ pub fn queue_recycle_file(path: String) -> bool {
         true
     } else {
         false
-    }
-}
-
-pub fn notify_appbar_pos_changed() {
-    let name = wide(HOST_CLASS);
-    if let Ok(hwnd) = unsafe { FindWindowW(PCWSTR(name.as_ptr()), PCWSTR::null()) } {
-        if !hwnd.0.is_null() {
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_RECLAIM_WORKAREA, WPARAM(0), LPARAM(0));
-            }
-        }
     }
 }
 
@@ -1270,7 +1258,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.desktop_icons.reanchor_all();
                     app.dock.sync_layout(&app.cfg);
                     app.island.reposition(&app.cfg);
-                    app.menu_bar.sync_config(&app.cfg);
+                    app.menu_bar.reregister_appbars(&app.cfg);
                     app.tray_capsule.sync_config(&app.cfg);
                     if app.cfg.hide_taskbar {
                         install_taskbar_hide_hook(true);
@@ -1631,23 +1619,6 @@ unsafe extern "system" fn host_wnd_proc(
                         app.tray.handle_callback(&mut app.gfx, lparam, &app.cfg, app.keep_awake, &mut actions);
                         app.pending_actions.extend(actions);
                         process_actions_inner(app);
-                    }
-                }
-            });
-            LRESULT(0)
-        }
-        WM_RECLAIM_WORKAREA => {
-            APP.with(|cell| {
-                if let Ok(mut opt) = cell.try_borrow_mut() {
-                    if let Some(app) = opt.as_deref_mut() {
-                        if !app.is_true_fullscreen && app.cfg.hide_taskbar && app.cfg.reclaim_work_area {
-                            enforce_work_area_if_needed(
-                                true,
-                                app.menu_bar.reserved_top_px(&app.cfg),
-                                app.cfg.show_menu_bar && app.cfg.menu_bar_all_monitors,
-                                app.own_pid,
-                            );
-                        }
                     }
                 }
             });

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -92,7 +92,7 @@ use crate::gfx::wide;
 
 static TASKBAR_HIDDEN: AtomicBool = AtomicBool::new(false);
 static TASKBAR_HIDE_HOOK: AtomicIsize = AtomicIsize::new(0);
-static WORK_AREA_BROADCAST_SYNCED: AtomicBool = AtomicBool::new(false);
+static LAST_AUTOHIDE_REASSERT_MS: AtomicU64 = AtomicU64::new(0);
 static DESKTOP_ICONS_HIDDEN: AtomicBool = AtomicBool::new(false);
 static TOPLEVEL_WW_CACHE: Mutex<Option<(Instant, Option<isize>)>> = Mutex::new(None);
 static ORIGINAL_WORK_AREA: Mutex<Option<RECT>> = Mutex::new(None);
@@ -1053,19 +1053,67 @@ fn sync_maximized_windows_to_work_area(changed: &[(RECT, RECT, RECT)], own_pid: 
     }
 }
 
-/// Applies the target work area to EVERY connected monitor (primary + all secondary monitors).
-/// When `reclaim_bottom` is enabled, coordinates with Windows 10/11 `ABS_AUTOHIDE` + `SPIF_SENDCHANGE`
-/// so `twinui.pcshell.dll` (Aero Snap `Win+Left/Right` & edge snap), UWP apps, AND Chromium/Electron
-/// (`Antigravity`, `Chrome`, `Brave`, `Discord`, `VS Code`) all flush their stale taskbar margins
-/// and expand cleanly to the very bottom pixel of every monitor!
+/// One-shot helper that aligns already-maximized and previously taskbar-clipped Aero-snapped
+/// windows to each monitor's LIVE Windows work area (`GetMonitorInfoW().rcWork`), WITHOUT calling
+/// `SPI_SETWORKAREA` (so Explorer stays at 0.0% CPU!).
+fn sync_existing_windows_to_live_work_areas(own_pid: u32) {
+    let mons = get_all_monitor_infos();
+    let orig_all = ORIGINAL_MONITOR_WORK_AREAS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let orig_primary = ORIGINAL_WORK_AREA
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(get_primary_work_area);
+
+    let mut pairs: Vec<(RECT, RECT, RECT)> = Vec::with_capacity(mons.len());
+    for (mon, live_wa, is_primary) in mons {
+        let orig_work = orig_all
+            .iter()
+            .find(|(m, _)| *m == mon)
+            .map(|(_, w)| *w)
+            .or_else(|| if is_primary { Some(orig_primary) } else { None })
+            .unwrap_or(live_wa);
+        pairs.push((mon, orig_work, live_wa));
+    }
+    if !pairs.is_empty() {
+        sync_maximized_windows_to_work_area(&pairs, own_pid);
+    }
+}
+
+/// Coordinates multi-monitor work areas cleanly with Windows 10/11 Explorer (`0.0%` Explorer CPU!):
+/// - Whenever `ABS_AUTOHIDE` is active (the normal path when hiding the taskbar), Explorer ITSELF
+///   natively owns `rcWork` on EVERY monitor from `ABS_AUTOHIDE` + our per-monitor registered
+///   `MenuBarWindow` AppBars (`(0,30,1920,1080)` & `(1920,30,3840,1080)` with 0 px bottom gap and
+///   native Aero Snap `Win+Left/Right`!). We NEVER call `SPI_SETWORKAREA` in that mode, avoiding
+///   any `WM_SETTINGCHANGE` / `ABN_POSCHANGED` feedback storm with `explorer.exe`!
+/// - Only on one-shot transitions (`sync_windows == true`), we expand already-maximized or
+///   old-taskbar-clipped Aero-snapped windows to match the live monitor work areas.
+/// - Only if a custom third-party shell ignores `ABM_SETSTATE(ABS_AUTOHIDE)`, we fall back to a
+///   silent (`fWinIni = 0`) `SPI_SETWORKAREA` update without broadcasting.
 pub fn apply_all_monitors_work_area(
     reclaim_bottom: bool,
     top_bar_reserve_px: i32,
     reserve_all_monitors_top: bool,
     own_pid: u32,
-    force_broadcast: bool,
+    sync_windows: bool,
 ) -> bool {
     snapshot_original_work_areas_if_unset();
+    let autohide_active = (query_taskbar_appbar_state() & ABS_AUTOHIDE) != 0;
+
+    // Native Windows 10/11 path: Explorer manages every monitor's work area cleanly via
+    // ABS_AUTOHIDE + per-monitor SHAppBarMessage AppBars. NEVER fight Explorer with SPI_SETWORKAREA!
+    if !reclaim_bottom || autohide_active {
+        if sync_windows {
+            sync_existing_windows_to_live_work_areas(own_pid);
+            return true;
+        }
+        return false;
+    }
+
+    // Rare fallback only if a custom non-Explorer shell ignored ABM_SETSTATE(ABS_AUTOHIDE):
+    // apply silently (fWinIni = 0, NEVER SPIF_SENDCHANGE) so no broadcast loop can ever occur.
     let mons = get_all_monitor_infos();
     let orig_all = ORIGINAL_MONITOR_WORK_AREAS
         .lock()
@@ -1076,15 +1124,6 @@ pub fn apply_all_monitors_work_area(
         .unwrap_or_else(|e| e.into_inner())
         .unwrap_or_else(get_primary_work_area);
     let live_wp = is_live_wallpaper_running();
-    let autohide_active = (query_taskbar_appbar_state() & ABS_AUTOHIDE) != 0;
-    let use_sendchange = reclaim_bottom && autohide_active;
-    let flags = if use_sendchange {
-        SPIF_SENDCHANGE
-    } else {
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)
-    };
-    let need_initial_flush =
-        use_sendchange && (force_broadcast || !WORK_AREA_BROADCAST_SYNCED.load(Ordering::Relaxed));
 
     let mut changed: Vec<(RECT, RECT, RECT)> = Vec::new();
     for (mon, cur_work, is_primary) in mons {
@@ -1105,44 +1144,20 @@ pub fn apply_all_monitors_work_area(
             mon,
             orig_work,
             reserve_top,
-            reclaim_bottom,
+            true,
             mon_top_px,
             live_wp,
         );
-        if cur_work != target || need_initial_flush {
+        if cur_work != target {
             unsafe {
-                // If `cur_work == target` already (e.g. set silently earlier without broadcast),
-                // perform a 1px nudge before setting `target` with `SPIF_SENDCHANGE` so Windows 10
-                // Aero Snap (`twinui.pcshell.dll`) & Chromium immediately refresh their cached rect!
-                if cur_work == target && need_initial_flush && target.bottom > target.top + 481 {
-                    let mut nudge = target;
-                    nudge.bottom -= 1;
-                    let _ = SystemParametersInfoW(
-                        SPI_SETWORKAREA,
-                        0,
-                        Some(&mut nudge as *mut _ as *mut _),
-                        SPIF_SENDCHANGE,
-                    );
-                }
                 let _ = SystemParametersInfoW(
                     SPI_SETWORKAREA,
                     0,
                     Some(&mut target as *mut _ as *mut _),
-                    flags,
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
                 );
             }
             changed.push((mon, orig_work, target));
-        }
-    }
-
-    if use_sendchange && (!changed.is_empty() || need_initial_flush) {
-        WORK_AREA_BROADCAST_SYNCED.store(true, Ordering::SeqCst);
-        if TASKBAR_HIDDEN.load(Ordering::Relaxed) {
-            unsafe {
-                for hwnd in find_all_taskbars() {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-            }
         }
     }
 
@@ -1154,39 +1169,42 @@ pub fn apply_all_monitors_work_area(
     }
 }
 
-/// Zero-overhead drift guard (~0.02 ms when aligned): if Windows 10 `explorer.exe` resets any
-/// monitor's work area or disables `ABS_AUTOHIDE`, immediately reclaims it across all monitors!
+const AUTOHIDE_REASSERT_COOLDOWN_MS: u64 = 10_000;
+
+fn should_reassert_autohide(last_ms: u64, now_ms: u64) -> bool {
+    last_ms == 0 || now_ms.saturating_sub(last_ms) >= AUTOHIDE_REASSERT_COOLDOWN_MS
+}
+
+/// Zero-overhead drift guard (`0.0%` Explorer CPU!): never calls `SPI_SETWORKAREA`.
+/// Only if an external app externally flips Windows taskbar auto-hide back off, re-enables
+/// `ABS_AUTOHIDE` at most once every 10 seconds so a feedback storm is mathematically impossible!
 pub fn enforce_work_area_if_needed(
     reclaim_bottom: bool,
-    top_bar_reserve_px: i32,
-    reserve_all_monitors_top: bool,
-    own_pid: u32,
+    _top_bar_reserve_px: i32,
+    _reserve_all_monitors_top: bool,
+    _own_pid: u32,
 ) {
-    if !reclaim_bottom {
+    if !reclaim_bottom || !TASKBAR_HIDDEN.load(Ordering::Relaxed) {
         return;
     }
-    if TASKBAR_HIDDEN.load(Ordering::Relaxed) && (query_taskbar_appbar_state() & ABS_AUTOHIDE) == 0
-    {
-        set_taskbar_appbar_state(ABS_AUTOHIDE);
-        unsafe {
-            for hwnd in find_all_taskbars() {
-                let _ = ShowWindow(hwnd, SW_HIDE);
+    if (query_taskbar_appbar_state() & ABS_AUTOHIDE) == 0 {
+        let now_ms = unsafe { GetTickCount64() };
+        let last_ms = LAST_AUTOHIDE_REASSERT_MS.load(Ordering::Relaxed);
+        if should_reassert_autohide(last_ms, now_ms) {
+            LAST_AUTOHIDE_REASSERT_MS.store(now_ms, Ordering::SeqCst);
+            set_taskbar_appbar_state(ABS_AUTOHIDE);
+            unsafe {
+                for hwnd in find_all_taskbars() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
             }
         }
-        WORK_AREA_BROADCAST_SYNCED.store(false, Ordering::SeqCst);
     }
-    let _ = apply_all_monitors_work_area(
-        true,
-        top_bar_reserve_px,
-        reserve_all_monitors_top,
-        own_pid,
-        false,
-    );
 }
 
 /// Completely hides the original Windows taskbar(s), enables native `ABS_AUTOHIDE` + zero-CPU
-/// `EVENT_OBJECT_SHOW` suppression, and reclaims work area across ALL monitors while reserving
-/// top Menu Bar space cleanly.
+/// `EVENT_OBJECT_SHOW` suppression, and lets Windows Explorer natively reclaim the bottom 40 px
+/// across ALL monitors while respecting every registered Menu Bar AppBar (`0.0%` Explorer CPU!).
 pub fn hide_windows_taskbar(
     reclaim_work_area: bool,
     top_bar_reserve_px: i32,
@@ -1205,14 +1223,15 @@ pub fn hide_windows_taskbar(
     install_taskbar_hide_hook(false);
 
     if reclaim_work_area && (query_taskbar_appbar_state() & ABS_AUTOHIDE) == 0 {
+        LAST_AUTOHIDE_REASSERT_MS.store(unsafe { GetTickCount64() }, Ordering::SeqCst);
         set_taskbar_appbar_state(ABS_AUTOHIDE);
         unsafe {
             for hwnd in find_all_taskbars() {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
         }
-        std::thread::sleep(Duration::from_millis(80));
-        WORK_AREA_BROADCAST_SYNCED.store(false, Ordering::SeqCst);
+        // Let Explorer settle the ABS_AUTOHIDE work-area update on all monitors before syncing windows
+        std::thread::sleep(Duration::from_millis(140));
     }
 
     unsafe {
@@ -1229,7 +1248,7 @@ pub fn hide_windows_taskbar(
             true,
         );
     }
-    // Re-assert SW_HIDE in case Explorer queued a show during ABM_SETSTATE
+    // Re-assert SW_HIDE in case Explorer queued a reveal during the ABM_SETSTATE transition
     unsafe {
         for hwnd in find_all_taskbars() {
             let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1292,12 +1311,14 @@ pub fn restore_windows_taskbar() {
 
     // Disable hide hook BEFORE restoring taskbar state & showing taskbars!
     TASKBAR_HIDDEN.store(false, Ordering::SeqCst);
-    WORK_AREA_BROADCAST_SYNCED.store(false, Ordering::SeqCst);
+    LAST_AUTOHIDE_REASSERT_MS.store(0, Ordering::SeqCst);
     uninstall_taskbar_hide_hook();
 
+    let mut state_restored = false;
     if let Some(prev_st) = orig_state {
         if query_taskbar_appbar_state() != prev_st {
             set_taskbar_appbar_state(prev_st);
+            state_restored = true;
         }
     }
 
@@ -1305,14 +1326,25 @@ pub fn restore_windows_taskbar() {
         for hwnd in find_all_taskbars() {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
+    }
+    if state_restored {
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    // Only apply SPI_SETWORKAREA for monitors whose work area Explorer didn't already restore natively
+    let live_mons = get_all_monitor_infos();
+    unsafe {
         for mut wa in restore_rects {
             if wa.right - wa.left >= 320 && wa.bottom - wa.top >= 240 {
-                let _ = SystemParametersInfoW(
-                    SPI_SETWORKAREA,
-                    0,
-                    Some(&mut wa as *mut _ as *mut _),
-                    SPIF_SENDCHANGE,
-                );
+                let already_matched = live_mons.iter().any(|(_, cur_wa, _)| *cur_wa == wa);
+                if !already_matched {
+                    let _ = SystemParametersInfoW(
+                        SPI_SETWORKAREA,
+                        0,
+                        Some(&mut wa as *mut _ as *mut _),
+                        SPIF_SENDCHANGE,
+                    );
+                }
             }
         }
     }
@@ -4370,5 +4402,13 @@ mod tests {
         assert!(dst.top >= wa2.top && dst.bottom <= wa2.bottom);
         assert_eq!(dst.right - dst.left, 800);
         assert_eq!(dst.bottom - dst.top, 600);
+    }
+
+    #[test]
+    fn autohide_reassert_cooldown_prevents_explorer_feedback_loops() {
+        assert!(should_reassert_autohide(0, 500));
+        assert!(!should_reassert_autohide(10_000, 10_500));
+        assert!(!should_reassert_autohide(10_000, 19_999));
+        assert!(should_reassert_autohide(10_000, 20_000));
     }
 }

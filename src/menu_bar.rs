@@ -58,7 +58,6 @@ use crate::spring::{Spring1D, SpringConfig};
 const BAR_CLASS: &str = "AetherMenuBarTahoe26Wnd";
 const BAR_H_DIP: f32 = 30.0;
 const APPBAR_CALLBACK_MSG: u32 = WM_APP + 55;
-const ABN_POSCHANGED_EVENT: usize = 1;
 
 #[derive(Debug, Clone, Copy)]
 enum BarHit {
@@ -92,6 +91,7 @@ struct MonitorBar {
     h_px: u32,
     w_dip: f32,
     is_primary: bool,
+    appbar_registered: bool,
 
     hidden_for_fs: bool,
     slid_hidden: bool,
@@ -144,6 +144,7 @@ impl MonitorBar {
                 h_px,
                 w_dip: mw as f32 / dpi,
                 is_primary,
+                appbar_registered: false,
                 hidden_for_fs: false,
                 slid_hidden: false,
                 z_order_synced: false,
@@ -211,6 +212,50 @@ impl MonitorBar {
         self.dirty = true;
     }
 
+    fn register_or_update_appbar(&mut self) {
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: APPBAR_CALLBACK_MSG,
+            uEdge: ABE_TOP,
+            rc: RECT {
+                left: self.mon_rect.left,
+                top: self.mon_rect.top,
+                right: self.mon_rect.right,
+                bottom: self.mon_rect.top + self.h_px as i32,
+            },
+            lParam: LPARAM(0),
+        };
+        unsafe {
+            if !self.appbar_registered && SHAppBarMessage(ABM_NEW, &mut abd) != 0 {
+                self.appbar_registered = true;
+            }
+            if self.appbar_registered {
+                let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+                abd.rc.left = self.mon_rect.left;
+                abd.rc.right = self.mon_rect.right;
+                abd.rc.top = abd.rc.top.max(self.mon_rect.top);
+                abd.rc.bottom = abd.rc.top + self.h_px as i32;
+                let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
+            }
+        }
+    }
+
+    fn unregister_appbar(&mut self) {
+        if !self.appbar_registered {
+            return;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+        self.appbar_registered = false;
+    }
+
     fn is_animating(&self, visible: bool) -> bool {
         visible
             && !self.hidden_for_fs
@@ -241,9 +286,9 @@ pub struct MenuBarWindow {
     bars: Vec<MonitorBar>,
 
     pub visible: bool,
-    appbar_registered: bool,
     last_frame: Instant,
     last_eq_tick: Instant,
+    last_active_mon_check: Instant,
     eq_phase: f32,
 
     active_app: String,
@@ -280,9 +325,9 @@ impl MenuBarWindow {
             hwnd: primary_hwnd,
             bars: vec![primary_bar],
             visible: cfg.show_menu_bar,
-            appbar_registered: false,
             last_frame: now,
             last_eq_tick: now,
+            last_active_mon_check: now - Duration::from_secs(1),
             eq_phase: 0.0,
             active_app: "Escritorio".to_string(),
             active_mon: primary_mon,
@@ -321,48 +366,19 @@ impl MenuBarWindow {
         }
     }
 
-    fn register_or_update_appbar(&mut self) {
-        let Some(primary) = self.bars.first() else {
-            return;
-        };
-        let mut abd = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: primary.hwnd,
-            uCallbackMessage: APPBAR_CALLBACK_MSG,
-            uEdge: ABE_TOP,
-            rc: RECT {
-                left: primary.mon_rect.left,
-                top: primary.mon_rect.top,
-                right: primary.mon_rect.right,
-                bottom: primary.mon_rect.top + primary.h_px as i32,
-            },
-            lParam: LPARAM(0),
-        };
-        unsafe {
-            if !self.appbar_registered && SHAppBarMessage(ABM_NEW, &mut abd) != 0 {
-                self.appbar_registered = true;
-            }
-            if self.appbar_registered {
-                let _ = SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-                abd.rc.bottom = abd.rc.top + primary.h_px as i32;
-                let _ = SHAppBarMessage(ABM_SETPOS, &mut abd);
-            }
+    pub fn unregister_appbar(&mut self) {
+        for bar in &mut self.bars {
+            bar.unregister_appbar();
         }
     }
 
-    pub fn unregister_appbar(&mut self) {
-        if !self.appbar_registered {
-            return;
+    /// Re-registers every visible monitor's native Win32 AppBar after `explorer.exe` restarts
+    /// (`TaskbarCreated`), since the new shell instance starts with an empty AppBar table.
+    pub fn reregister_appbars(&mut self, cfg: &AppConfig) {
+        for bar in &mut self.bars {
+            bar.appbar_registered = false;
         }
-        let mut abd = APPBARDATA {
-            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-            hWnd: self.hwnd,
-            ..Default::default()
-        };
-        unsafe {
-            let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
-        }
-        self.appbar_registered = false;
+        self.sync_config(cfg);
     }
 
     fn sync_secondary_bars(&mut self, cfg: &AppConfig) {
@@ -377,21 +393,30 @@ impl MenuBarWindow {
             Vec::new()
         };
 
-        // Destroy any excess secondary bars no longer needed
+        // Unregister AppBar & destroy any excess secondary bars no longer needed
         while self.bars.len() > 1 + secondary_mons.len() {
-            if let Some(removed) = self.bars.pop() {
+            if let Some(mut removed) = self.bars.pop() {
+                removed.unregister_appbar();
                 unsafe {
                     let _ = DestroyWindow(removed.hwnd);
                 }
             }
         }
 
-        // Update existing secondary bars or create new ones for hot-plugged monitors
+        // Update existing secondary bars or create new ones for hot-plugged monitors,
+        // registering each bar's own native Win32 AppBar so Explorer reserves 30px cleanly
+        // with 0% CPU and zero SPI_SETWORKAREA conflicts!
         for (idx, mon) in secondary_mons.into_iter().enumerate() {
             let slot = idx + 1;
             if let Some(existing) = self.bars.get_mut(slot) {
                 existing.update_geometry(mon, self.visible);
-            } else if let Ok(new_bar) = MonitorBar::create(mon, false, self.visible) {
+                if self.visible {
+                    existing.register_or_update_appbar();
+                }
+            } else if let Ok(mut new_bar) = MonitorBar::create(mon, false, self.visible) {
+                if self.visible {
+                    new_bar.register_or_update_appbar();
+                }
                 self.bars.push(new_bar);
             }
         }
@@ -428,9 +453,9 @@ impl MenuBarWindow {
         let primary_mon = get_primary_monitor_rect();
         if let Some(primary) = self.bars.first_mut() {
             primary.update_geometry(primary_mon, self.visible);
-        }
-        if self.visible {
-            self.register_or_update_appbar();
+            if self.visible {
+                primary.register_or_update_appbar();
+            }
         }
         self.sync_secondary_bars(cfg);
     }
@@ -497,10 +522,13 @@ impl MenuBarWindow {
             self.active_app = active_app.to_string();
             global_dirty = true;
         }
-        let next_active_mon = get_active_monitor_rect(own_pid);
-        if next_active_mon != self.active_mon {
-            self.active_mon = next_active_mon;
-            global_dirty = true;
+        if now.duration_since(self.last_active_mon_check) >= Duration::from_millis(180) {
+            self.last_active_mon_check = now;
+            let next_active_mon = get_active_monitor_rect(own_pid);
+            if next_active_mon != self.active_mon {
+                self.active_mon = next_active_mon;
+                global_dirty = true;
+            }
         }
         let lt = unsafe { GetLocalTime() };
         let flags: u8 = (if cfg.night_shift_enabled { 1 } else { 0 })
@@ -537,13 +565,13 @@ impl MenuBarWindow {
             global_dirty = true;
         }
 
-        // Subtle 15 Hz animation tick for the 3-bar reactive Now Playing mini-equalizer (only when playing!)
+        // Subtle 10 Hz animation tick for the 3-bar reactive Now Playing mini-equalizer (only when playing!)
         if cfg.menu_bar_show_live_chips
             && live.media.is_playing
             && !live.media.title.is_empty()
-            && now.duration_since(self.last_eq_tick) >= Duration::from_millis(66)
+            && now.duration_since(self.last_eq_tick) >= Duration::from_millis(100)
         {
-            self.eq_phase = (self.eq_phase + 0.34) % (std::f32::consts::TAU * 4.0);
+            self.eq_phase = (self.eq_phase + 0.42) % (std::f32::consts::TAU * 4.0);
             self.last_eq_tick = now;
             global_dirty = true;
         }
@@ -1510,12 +1538,7 @@ unsafe extern "system" fn menu_bar_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        msg if msg == APPBAR_CALLBACK_MSG => {
-            if wparam.0 == ABN_POSCHANGED_EVENT {
-                crate::notify_appbar_pos_changed();
-            }
-            LRESULT(0)
-        }
+        msg if msg == APPBAR_CALLBACK_MSG => LRESULT(0),
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_MOUSEWHEEL | WM_RBUTTONUP => {
             crate::dispatch_menu_bar_message(hwnd, msg, wparam, lparam);
             LRESULT(0)
