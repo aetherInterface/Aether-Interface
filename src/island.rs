@@ -424,7 +424,7 @@ impl IslandWindow {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.visible && !self.hidden_for_fs && self.dirty
+        self.visible && !self.hidden_for_fs && !self.slid_hidden && self.dirty
     }
 
     pub fn mark_dirty(&mut self) {
@@ -742,8 +742,8 @@ impl IslandWindow {
             self.dirty = true;
         }
 
-        // Smooth equalizer animation: 60 FPS when expanded (22-bar spectrum), 30 FPS when collapsed (4 mini bars -> 50% less idle CPU!)
-        if live.media.is_playing {
+        // Smooth equalizer animation: 60 FPS when expanded (22-bar spectrum), 30 FPS when collapsed & visible (0% CPU when slid_hidden!)
+        if live.media.is_playing && !self.slid_hidden {
             self.eq_phase += dt * 7.8;
             let target_peak = live.audio_peak.max(0.30);
             self.eq_smooth_peak += (target_peak - self.eq_smooth_peak) * (1.0 - (-12.0 * dt).exp());
@@ -756,7 +756,7 @@ impl IslandWindow {
                 self.last_eq_draw = now;
                 self.dirty = true;
             }
-        } else if self.eq_smooth_peak > 0.015 {
+        } else if !self.slid_hidden && self.eq_smooth_peak > 0.015 {
             self.eq_smooth_peak *= 0.80;
             if self.eq_smooth_peak <= 0.015 {
                 self.eq_smooth_peak = 0.0;

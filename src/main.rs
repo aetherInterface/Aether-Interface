@@ -2163,7 +2163,7 @@ fn main() {
                         .and_then(|mut o| o.as_deref_mut().map(tick_frame))
                         .unwrap_or(false)
                 });
-                if still_anim || benchmark_mode {
+                if still_anim || is_any_dirty() || benchmark_mode {
                     let _ = DwmFlush();
                 }
             } else {
