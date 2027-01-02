@@ -2,6 +2,7 @@
 
 mod alt_tab;
 mod color_picker;
+mod compositor;
 mod config;
 mod diagnostics;
 mod context_menu;
@@ -39,6 +40,7 @@ mod quick_look;
 mod settings;
 mod shared;
 mod shell;
+mod shell_worker;
 mod siri;
 mod snap_preview;
 mod snap_zones;
@@ -121,16 +123,16 @@ use crate::shell::{
     apply_all_monitors_work_area, capture_primary_screen_png_and_clipboard,
     cleanup_legacy_aether_cache, collect_open_windows, copy_text_to_clipboard, empty_recycle_bin,
     enforce_desktop_icons_hidden_if_enabled, enforce_taskbar_hidden_if_enabled,
-    enforce_work_area_if_needed, focus_window_hwnd, foreground_top_bar_info,
-    get_cursor_monitor_rect, get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs,
-    install_taskbar_hide_hook, is_foreground_true_fullscreen, launch_path, launch_snipping_tool,
-    move_foreground_window_to_adjacent_monitor, open_recycle_bin, query_active_power_plan,
-    restore_all_windows_ui, restore_windows_taskbar, resume_wallpaper_engine_if_running,
-    set_desktop_icons_visible, set_keep_awake, set_start_with_windows, set_windows_dark_mode,
-    set_windows_power_plan, should_dock_auto_hide_on_monitor, snap_foreground_window,
-    snap_window_hwnd, snapshot_original_work_areas_if_unset, system_prefers_reduced_motion,
-    unclip_cursor_if_stuck,
+    enforce_work_area_if_needed, focus_window_hwnd, get_cursor_monitor_rect,
+    get_primary_monitor_rect, hide_windows_taskbar, idle_time_secs, install_taskbar_hide_hook,
+    launch_path, launch_snipping_tool, move_foreground_window_to_adjacent_monitor,
+    open_recycle_bin, query_active_power_plan, restore_all_windows_ui, restore_windows_taskbar,
+    resume_wallpaper_engine_if_running, set_desktop_icons_visible, set_keep_awake,
+    set_start_with_windows, set_windows_dark_mode, set_windows_power_plan,
+    snap_foreground_window, snap_window_hwnd, snapshot_original_work_areas_if_unset,
+    system_prefers_reduced_motion, unclip_cursor_if_stuck,
 };
+use crate::shell_worker::{ShellSnapshot, ShellWorker, ShellWorkerConfig};
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
     SiriIntent, SiriService,
@@ -251,6 +253,11 @@ struct AppState {
     siri: SiriService,
     tray: TrayIcon,
     _hooks: Option<ShellHooks>,
+    shell_worker: ShellWorker,
+    shell_snap: ShellSnapshot,
+    last_fast_gen: u64,
+    last_dock_gen: u64,
+    last_trash_gen: u64,
     media_svc: MediaAudioService,
     timer: SharedTimer,
     net: Arc<Mutex<SharedNetState>>,
@@ -262,7 +269,6 @@ struct AppState {
     started_at: Instant,
     prewarm_done: bool,
     deep_warm_done: bool,
-    last_fast_win_check: Instant,
     last_housekeeping: Instant,
     last_primary_mon: windows::Win32::Foundation::RECT,
     last_net_refresh: Instant,
@@ -791,9 +797,13 @@ fn tick_frame(app: &mut AppState) -> bool {
         }
     }
 
-    if now.duration_since(app.last_fast_win_check) >= Duration::from_millis(220) {
-        app.last_fast_win_check = now;
-        let next_fs = is_foreground_true_fullscreen(app.own_pid);
+    // Non-blocking snapshot pull from background ShellWorker (zero Win32 EnumWindows / OpenProcess on UI thread!)
+    if let Some(snap) = app.shell_worker.try_snapshot() {
+        app.shell_snap = snap;
+    }
+    if app.shell_snap.fast_gen != app.last_fast_gen {
+        app.last_fast_gen = app.shell_snap.fast_gen;
+        let next_fs = app.shell_snap.is_primary_fullscreen;
         if app.prev_true_fullscreen != next_fs {
             // V5 Adaptive Priority: boost UI scheduling on desktop, yield to Normal automatically in fullscreen games!
             unsafe {
@@ -824,32 +834,42 @@ fn tick_frame(app: &mut AppState) -> bool {
             app.cfg.macos_alt_tab,
             app.is_true_fullscreen,
         );
-        // Skip expensive EnumWindows window-dodge sweep while in true fullscreen (Dock is already SW_HIDE!)
-        app.should_dodge_dock = if app.is_true_fullscreen {
-            true
-        } else {
-            let zone_top = app.dock.dock_zone_top_px(&app.cfg);
-            should_dock_auto_hide_on_monitor(
-                app.own_pid,
-                app.dock.active_monitor_rect(),
-                zone_top,
-                app.cfg.dock_dodge_windows,
-                app.cfg.dock_auto_hide_fullscreen,
-            )
-        };
-        if app.is_true_fullscreen {
-            app.overlap_top_bar = true;
-        } else {
-            let (aname, ov_top) = foreground_top_bar_info(app.own_pid, app.menu_bar.bar_height_px());
-            app.active_app_name = aname;
-            app.overlap_top_bar = ov_top;
-        }
+        app.should_dodge_dock = app.shell_snap.should_dodge_dock;
+        app.active_app_name = app.shell_snap.active_app_name.clone();
+        app.overlap_top_bar = app.shell_snap.overlap_top_bar;
+    }
+    if app.shell_snap.trash_gen != app.last_trash_gen {
+        app.last_trash_gen = app.shell_snap.trash_gen;
+        app.dock.set_trash_items(app.shell_snap.trash_items);
+    }
+    if !overlay_animating
+        && !app.is_true_fullscreen
+        && app.shell_snap.dock_gen != app.last_dock_gen
+    {
+        app.last_dock_gen = app.shell_snap.dock_gen;
+        let entries = app.shell_snap.dock_entries.clone();
+        app.dock.apply_dock_entries(&app.gfx, &app.cfg, entries);
     }
 
     // Defer non-urgent housekeeping while an interactive overlay animation is in flight -> 0 frame hitches!
     if !overlay_animating && now.duration_since(app.last_housekeeping) >= Duration::from_millis(900) {
         app.last_housekeeping = now;
-        // Never touch Explorer taskbar or refresh Dock while a DX11/Vulkan game is true fullscreen!
+        // Keep background ShellWorker synced with current Dock monitor, secondary monitors, and config
+        app.shell_worker.update_config(
+            ShellWorkerConfig {
+                own_pid: app.own_pid,
+                dock_monitor: app.dock.active_monitor_rect(),
+                dock_zone_top_px: app.dock.dock_zone_top_px(&app.cfg),
+                dock_dodge_windows: app.cfg.dock_dodge_windows,
+                dock_auto_hide_fullscreen: app.cfg.dock_auto_hide_fullscreen,
+                bar_height_px: app.menu_bar.bar_height_px(),
+                secondary_monitors: app.menu_bar.secondary_monitor_rects(),
+                poll_trash: app.cfg.dock_show_trash || app.cfg.macos_desktop_icons,
+                app_cfg: app.cfg.clone(),
+            },
+            false,
+        );
+        // Never touch Explorer taskbar while a DX11/Vulkan game is true fullscreen!
         if !app.is_true_fullscreen {
             let cur_primary = get_primary_monitor_rect();
             if cur_primary != app.last_primary_mon {
@@ -885,7 +905,14 @@ fn tick_frame(app: &mut AppState) -> bool {
             enforce_desktop_icons_hidden_if_enabled(
                 app.cfg.hide_desktop_icons || app.cfg.macos_desktop_icons,
             );
-            app.dock.refresh_apps(&app.gfx, &app.cfg);
+        }
+        // Recover GPU composition device seamlessly if a driver update / sleep reset occurred
+        if app.gfx.recover_gpu_if_lost() {
+            app.dock.mark_dirty();
+            app.menu_bar.mark_dirty();
+            app.island.mark_dirty();
+            app.widgets.mark_all_dirty();
+            app.settings.dirty = true;
         }
         // Keep Reduce Motion synced with Windows "Show animations in Windows" accessibility toggle
         motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
@@ -1011,11 +1038,12 @@ fn tick_frame(app: &mut AppState) -> bool {
         &live_snap,
         &net_snap,
         &app.active_app_name,
+        app.shell_snap.active_monitor,
         app.mission_control.visible || app.launchpad.visible,
         app.is_true_fullscreen,
+        &app.shell_snap.fullscreen_monitors,
         &app.wallpaper_glass,
         app.island.hwnd,
-        app.own_pid,
     );
 
     app.widgets.tick_and_render(
@@ -1026,10 +1054,12 @@ fn tick_frame(app: &mut AppState) -> bool {
         &app.timer,
         &app.wallpaper_glass,
     );
-    if let Some(ql_path) = app
-        .desktop_icons
-        .tick_and_render(&mut app.gfx, &mut app.cfg, app.is_true_fullscreen)
-    {
+    if let Some(ql_path) = app.desktop_icons.tick_and_render(
+        &mut app.gfx,
+        &mut app.cfg,
+        app.is_true_fullscreen,
+        app.shell_snap.trash_items,
+    ) {
         app.quick_look.toggle_path(&ql_path);
     }
     let upd_status = app
@@ -1494,6 +1524,7 @@ unsafe extern "system" fn host_wnd_proc(
                         }
                         app.desktop_icons.sync_with_config(&app.gfx, &mut app.cfg);
                         app.dock.sync_layout(&app.cfg);
+                        app.shell_worker.request_trash_refresh();
                     }
                 }
             });
@@ -1974,7 +2005,7 @@ fn main() {
     let own_pid = unsafe { GetCurrentProcessId() };
     snapshot_original_work_areas_if_unset();
 
-    let gfx = GfxContext::new().expect("Direct2D init failed");
+    let gfx = GfxContext::new_with_gpu(cfg.gpu_compositor).expect("Direct2D/Compositor init failed");
     let dock = DockWindow::new(&gfx, &cfg).expect("DockWindow init failed");
     let dock_preview = DockHoverPreview::new().expect("DockHoverPreview init failed");
     let menu_bar = MenuBarWindow::new(&cfg).expect("MenuBarWindow init failed");
@@ -2097,6 +2128,20 @@ fn main() {
         );
     }
 
+    let primary_mon = get_primary_monitor_rect();
+    let shell_worker = ShellWorker::start(ShellWorkerConfig {
+        own_pid,
+        dock_monitor: dock.active_monitor_rect(),
+        dock_zone_top_px: dock.dock_zone_top_px(&cfg),
+        dock_dodge_windows: cfg.dock_dodge_windows,
+        dock_auto_hide_fullscreen: cfg.dock_auto_hide_fullscreen,
+        bar_height_px: menu_bar.bar_height_px(),
+        secondary_monitors: menu_bar.secondary_monitor_rects(),
+        poll_trash: cfg.dock_show_trash || cfg.macos_desktop_icons,
+        app_cfg: cfg.clone(),
+    });
+    let shell_snap = ShellSnapshot::initial(primary_mon);
+
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
     }
@@ -2133,6 +2178,11 @@ fn main() {
         siri,
         tray,
         _hooks: hooks,
+        shell_worker,
+        shell_snap,
+        last_fast_gen: 0,
+        last_dock_gen: 0,
+        last_trash_gen: 0,
         media_svc,
         timer: SharedTimer::default(),
         net,
@@ -2143,9 +2193,8 @@ fn main() {
         started_at: now,
         prewarm_done: false,
         deep_warm_done: false,
-        last_fast_win_check: now - Duration::from_secs(1),
         last_housekeeping: now - Duration::from_secs(1),
-        last_primary_mon: get_primary_monitor_rect(),
+        last_primary_mon: primary_mon,
         last_net_refresh: now,
         hot_corner_state: None,
         should_dodge_dock: false,
@@ -2249,6 +2298,7 @@ fn main() {
     APP.with(|cell| {
         if let Some(mut app) = cell.borrow_mut().take() {
             app.menu_bar.unregister_appbar();
+            app.shell_worker.stop();
             app.siri.stop_worker();
             app.media_svc.send(AudioCommand::Shutdown);
         }

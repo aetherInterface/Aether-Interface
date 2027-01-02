@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
     MSG, SWP_SHOWWINDOW, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::gfx::{
@@ -171,7 +171,7 @@ pub fn show_glass_context_menu(
         };
         let cls = wide(GLASS_MENU_CLASS);
         match CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
             PCWSTR(cls.as_ptr()),
             PCWSTR::null(),
             WS_POPUP,
@@ -467,30 +467,47 @@ fn render_glass_menu(
     hover_idx: Option<usize>,
     alpha: f32,
 ) {
-    surface.begin_draw();
-    let d2d = surface.d2d.clone();
     let card = D2D_RECT_F {
         left: SHADOW_PAD,
         top: SHADOW_PAD,
         right: SHADOW_PAD + menu_w,
         bottom: SHADOW_PAD + menu_h,
     };
-    let bd = backdrop_bmp.map(|bmp| {
-        let sz = unsafe { bmp.GetSize() };
-        (bmp, map_window_backdrop_src(card, win_w_dip, win_h_dip, sz.width, sz.height))
-    });
-    draw_liquid_glass_capsule(
-        gfx,
-        &d2d,
-        bd,
-        card,
-        15.0,
-        0.34,
-        false,
-        accent_rgb,
-        None,
-        false,
-    );
+    let live_bg = surface.has_live_backdrop();
+    if live_bg {
+        surface.set_live_backdrop(card, 15.0, true);
+    }
+    let d2d = surface.begin_draw();
+    if live_bg {
+        crate::liquid_glass::draw_live_gpu_glass_capsule(
+            gfx,
+            &d2d,
+            card,
+            15.0,
+            0.34,
+            false,
+            accent_rgb,
+            None,
+            false,
+        );
+    } else {
+        let bd = backdrop_bmp.map(|bmp| {
+            let sz = unsafe { bmp.GetSize() };
+            (bmp, map_window_backdrop_src(card, win_w_dip, win_h_dip, sz.width, sz.height))
+        });
+        draw_liquid_glass_capsule(
+            gfx,
+            &d2d,
+            bd,
+            card,
+            15.0,
+            0.34,
+            false,
+            accent_rgb,
+            None,
+            false,
+        );
+    }
 
     let [ar, ag, ab] = accent_rgb;
     let mut y = SHADOW_PAD + MENU_PAD_V;

@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
     SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE,
     WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, DockMaterial};
@@ -155,7 +155,9 @@ impl TrayCapsuleWindow {
 
             let mon = get_primary_monitor_rect();
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                crate::compositor::window_ex_style(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                ),
                 PCWSTR(cap_cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -170,7 +172,7 @@ impl TrayCapsuleWindow {
             )?;
 
             let pop_hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                 PCWSTR(pop_cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -512,8 +514,7 @@ impl TrayCapsuleWindow {
 
         let d2d = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            s.begin_draw()
         };
 
         let pill = D2D_RECT_F {
@@ -797,8 +798,7 @@ impl TrayCapsuleWindow {
 
         let d2d = {
             let s = self.pop_surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            s.begin_draw()
         };
 
         let card = D2D_RECT_F {

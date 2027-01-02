@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW, SetWindowPos,
     ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOWNOACTIVATE, WM_DROPFILES, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -31,7 +31,8 @@ use crate::gfx::{
 };
 use crate::icons_vec::draw_sf_launchpad_grid;
 use crate::liquid_glass::{
-    draw_liquid_glass_capsule, map_monitor_backdrop_src, WallpaperGlassCache,
+    draw_liquid_glass_capsule, draw_live_gpu_glass_capsule, map_monitor_backdrop_src,
+    WallpaperGlassCache,
 };
 use crate::shared::AppAction;
 use crate::shell::{
@@ -118,7 +119,6 @@ pub struct DockWindow {
     shelf_glow_alpha: Spring1D,
     shelf_glow_init: bool,
     trash_items: u64,
-    last_trash_poll: Instant,
     mouse_local: Option<(f32, f32)>,
     drag_idx: Option<usize>,
     drag_start_x: f32,
@@ -172,10 +172,9 @@ impl DockWindow {
             let y = mon.bottom - init_h;
 
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE,
+                crate::compositor::window_ex_style(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                ),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -251,8 +250,7 @@ impl DockWindow {
                 shelf_glow_x: Spring1D::new(340.0),
                 shelf_glow_alpha: Spring1D::new(0.0),
                 shelf_glow_init: false,
-                trash_items: query_recycle_bin_items(),
-                last_trash_poll: Instant::now(),
+                trash_items: 0,
                 mouse_local: None,
                 drag_idx: None,
                 drag_start_x: 0.0,
@@ -306,8 +304,14 @@ impl DockWindow {
     }
 
     pub fn sync_layout(&mut self, cfg: &AppConfig) {
-        self.trash_items = query_recycle_bin_items();
         self.preview_layout(cfg);
+    }
+
+    pub fn set_trash_items(&mut self, count: u64) {
+        if self.trash_items != count {
+            self.trash_items = count;
+            self.dirty = true;
+        }
     }
 
     pub fn preview_layout(&mut self, cfg: &AppConfig) {
@@ -356,8 +360,15 @@ impl DockWindow {
         ))
     }
 
-    /// Synchronizes pinned + running apps while preserving current animation states smoothly.
+    /// Synchronizes pinned + running apps immediately (for explicit user actions like pin/unpin).
     pub fn refresh_apps(&mut self, gfx: &GfxContext, cfg: &AppConfig) {
+        let entries = collect_dock_apps(cfg);
+        self.apply_dock_entries(gfx, cfg, entries);
+    }
+
+    /// Applies pre-collected `AppEntry` list from the background `ShellWorker` with zero UI-thread
+    /// Win32 process/window enumeration.
+    pub fn apply_dock_entries(&mut self, gfx: &GfxContext, cfg: &AppConfig, entries: Vec<AppEntry>) {
         let cur_accent = cfg.accent_rgb();
         let tint_changed = self.cached_icon_style != cfg.icon_style
             || self.cached_tint != cfg.icon_tint
@@ -374,7 +385,6 @@ impl DockWindow {
             self.cached_accent = cur_accent;
         }
 
-        let entries = collect_dock_apps(cfg);
         let missing_icons = entries.iter().any(|e| !self.icon_cache.contains_key(&e.id));
         // Skip redrawing ONLY if the exact same apps, states AND cached icon bitmaps are all present!
         let changed = missing_icons
@@ -666,16 +676,6 @@ impl DockWindow {
         }
         if hide_sp.is_moving(SpringConfig::HIDE_SLIDE) {
             still_moving = true;
-        }
-
-        // Periodically refresh Recycle Bin full/empty status (every 4s, ~0% CPU)
-        if cfg.dock_show_trash && now.duration_since(self.last_trash_poll) >= Duration::from_secs(4) {
-            self.last_trash_poll = now;
-            let count = query_recycle_bin_items();
-            if count != self.trash_items {
-                self.trash_items = count;
-                self.dirty = true;
-            }
         }
 
         // Compute target magnification scales using macOS-like Gaussian curve
@@ -1051,17 +1051,17 @@ impl DockWindow {
             bottom: pill_bottom,
         };
 
-        self.surface.begin_draw();
-        let d2d = self.surface.d2d.clone();
+        let d2d = self.surface.begin_draw();
 
         if self.hide_progress < 0.99 {
-            // 1. Real-Time Blurred & Refracted macOS 26 Tahoe / Yadokari Liquid Glass Dock Pill!
+            // 1. Real-Time GPU Live HostBackdropBrush OR Wallpaper Liquid Glass Dock Pill!
             let radius = (pill_h * 0.36).clamp(18.0, 26.0);
             let accent = cfg.accent_rgb();
             let [wr, wg, wb] = accent;
             let is_light_dock = cfg.is_light_mode();
 
             if cfg.dock_material == DockMaterial::Obsidian {
+                self.surface.set_live_backdrop(self.pill_rect, radius, false);
                 draw_soft_shadow(&d2d, self.pill_rect, radius, 12.0, 5.0, 0.54);
                 let pill_rr = D2D1_ROUNDED_RECT { rect: self.pill_rect, radiusX: radius, radiusY: radius };
                 if let Some(bg) = linear_gradient_brush(
@@ -1074,6 +1074,19 @@ impl DockWindow {
                     unsafe { d2d.FillRoundedRectangle(&pill_rr, &bg); }
                 }
                 draw_liquid_glass_rim(&d2d, self.pill_rect, radius, 0.30, 0.12, 0.20, 1.1);
+            } else if self.surface.has_live_backdrop() {
+                self.surface.set_live_backdrop(self.pill_rect, radius, true);
+                draw_live_gpu_glass_capsule(
+                    gfx,
+                    &d2d,
+                    self.pill_rect,
+                    radius,
+                    cfg.glass_opacity,
+                    is_light_dock,
+                    accent,
+                    None,
+                    false,
+                );
             } else {
                 let bd_opt = self.backdrop_bmp.as_ref().map(|bmp| {
                     let src = map_monitor_backdrop_src(

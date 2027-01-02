@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, RegisterClassExW, SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
     SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -137,7 +137,7 @@ impl MissionControlWindow {
             let h_px = (mon.bottom - mon.top).max(480);
             // Keep hidden window tiny (1x1 off-screen) so live wallpaper engines never mistake it for fullscreen!
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -502,10 +502,14 @@ impl MissionControlWindow {
             self.backdrop_pixels = None;
         }
 
-        let d2d = {
+        let full = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w_dip, bottom: self.h_dip };
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(full, 0.0, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
         for &wi in &self.filtered_idx {
@@ -526,10 +530,19 @@ impl MissionControlWindow {
 
         let lang = cfg.language;
         let [ar, ag, ab] = cfg.accent_rgb();
-        let full = D2D_RECT_F { left: 0.0, top: 0.0, right: self.w_dip, bottom: self.h_dip };
 
-        // V7 Real-Time Optical Blurred Desktop Stage + Deep Obsidian Glass Veil!
-        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+        // V7 Real-Time GPU HostBackdropBrush Desktop Stage + Deep Obsidian Glass Veil!
+        if live_bg {
+            if let Some(bg) = linear_gradient_brush(
+                &d2d,
+                D2D_POINT_2F { x: 0.0, y: 0.0 },
+                D2D_POINT_2F { x: 0.0, y: self.h_dip },
+                rgba(10, 13, 24, 0.50),
+                rgba(5, 7, 14, 0.62),
+            ) {
+                unsafe { d2d.FillRectangle(&full, &bg); }
+            }
+        } else if let Some(bmp) = self.backdrop_bmp.as_ref() {
             unsafe {
                 d2d.DrawBitmap(
                     bmp,

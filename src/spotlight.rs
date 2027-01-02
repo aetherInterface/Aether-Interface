@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW,
     SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_LBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
 
@@ -185,7 +185,7 @@ impl SpotlightWindow {
 
             let mon = get_primary_monitor_rect();
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -1419,10 +1419,13 @@ impl SpotlightWindow {
             bottom: SHADOW_PAD + card_h,
         };
 
-        let d2d = {
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(card, 26.0, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
         let accent = cfg.accent_rgb();
@@ -1431,26 +1434,40 @@ impl SpotlightWindow {
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
         let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.56) };
 
-        // 1. Real-Time Blurred & Refracted Yadokari Liquid Glass Spotlight Container!
-        let win_w_dip = BAR_W_DIP + SHADOW_PAD * 2.0;
-        let win_h_dip = BAR_H_DIP + SHADOW_PAD * 2.0;
-        let bd_opt = self
-            .backdrop_bmp
-            .as_ref()
-            .zip(self.backdrop_pixels.as_ref().map(|(w, h, _)| (*w as f32, *h as f32)))
-            .map(|(bmp, (bw, bh))| (bmp, map_window_backdrop_src(card, win_w_dip, win_h_dip, bw, bh)));
-        draw_liquid_glass_capsule(
-            gfx,
-            &d2d,
-            bd_opt,
-            card,
-            26.0,
-            (cfg.glass_opacity + 0.10).min(0.88),
-            light,
-            accent,
-            None,
-            false,
-        );
+        // 1. Real-Time GPU HostBackdropBrush Live Frosted Glass Spotlight Container!
+        if live_bg {
+            crate::liquid_glass::draw_live_gpu_glass_capsule(
+                gfx,
+                &d2d,
+                card,
+                26.0,
+                (cfg.glass_opacity + 0.12).min(0.86),
+                light,
+                accent,
+                None,
+                false,
+            );
+        } else {
+            let win_w_dip = BAR_W_DIP + SHADOW_PAD * 2.0;
+            let win_h_dip = BAR_H_DIP + SHADOW_PAD * 2.0;
+            let bd_opt = self
+                .backdrop_bmp
+                .as_ref()
+                .zip(self.backdrop_pixels.as_ref().map(|(w, h, _)| (*w as f32, *h as f32)))
+                .map(|(bmp, (bw, bh))| (bmp, map_window_backdrop_src(card, win_w_dip, win_h_dip, bw, bh)));
+            draw_liquid_glass_capsule(
+                gfx,
+                &d2d,
+                bd_opt,
+                card,
+                26.0,
+                (cfg.glass_opacity + 0.10).min(0.88),
+                light,
+                accent,
+                None,
+                false,
+            );
+        }
 
         // 2. Search Input Bar with SF Magnifying Glass + Inline Ghost Autocomplete (`dark — Open`) + Right Preview Icon!
         let m_cx = card.left + 32.0;

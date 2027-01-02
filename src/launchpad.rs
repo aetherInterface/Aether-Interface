@@ -13,7 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WM_MOUSEWHEEL, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
 };
 
@@ -138,7 +138,7 @@ impl LaunchpadWindow {
 
             let mon = get_primary_monitor_rect();
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -621,15 +621,30 @@ impl LaunchpadWindow {
             self.backdrop_pixels = None;
         }
 
-        let d2d = {
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(card, 28.0, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
-        // 1. Apple macOS 26 Tahoe Launchpad Real-Time Refracted Liquid Glass Frame!
+        // 1. Apple macOS 26 Tahoe Launchpad Real-Time Live GPU Frosted Glass Frame!
         let light = cfg.is_light_mode();
-        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+        if live_bg {
+            crate::liquid_glass::draw_live_gpu_glass_capsule(
+                gfx,
+                &d2d,
+                card,
+                28.0,
+                (cfg.glass_opacity + 0.12).min(0.84),
+                light,
+                [ar, ag, ab],
+                None,
+                false,
+            );
+        } else if let Some(bmp) = self.backdrop_bmp.as_ref() {
             let sz = unsafe { bmp.GetSize() };
             let src = crate::liquid_glass::map_window_backdrop_src(
                 card,

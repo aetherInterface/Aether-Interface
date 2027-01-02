@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HWND_NOTOPMOST, IDC_ARROW, MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOWPOS, WM_CHAR, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, Language, ReminderItem, WidgetKind, WidgetSize, WidgetStyle};
@@ -243,7 +243,7 @@ impl WidgetManager {
             let hinst = GetModuleHandleW(None)?;
             let cls = wide(WIDGET_CLASS);
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                crate::compositor::window_ex_style(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -569,8 +569,7 @@ impl WidgetManager {
                 bottom: sw.h_dip - SHADOW_PAD,
             };
 
-            sw.surface.begin_draw();
-            let d2d = sw.surface.d2d.clone();
+            let d2d = sw.surface.begin_draw();
 
             if use_wp_refraction && !matches!(sw.kind, WidgetKind::Weather | WidgetKind::Photos) {
                 if let Some(bmp) = sw.backdrop_bmp.as_ref() {

@@ -17,7 +17,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -65,11 +65,9 @@ impl PerfHudWindow {
             RegisterClassExW(&wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED
-                    | WS_EX_TOPMOST
-                    | WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TRANSPARENT,
+                crate::compositor::window_ex_style(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                ),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -180,17 +178,19 @@ impl PerfHudWindow {
         let budget_ms = 1000.0 / hz.max(1.0);
         let [ar, ag, ab] = cfg.accent_rgb();
 
-        let d2d = {
-            let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
-        };
-
         let card = D2D_RECT_F {
             left: PAD,
             top: PAD,
             right: PAD + CARD_W,
             bottom: PAD + CARD_H,
+        };
+        let (d2d, live_bg, is_gpu) = {
+            let s = self.surface.as_ref().unwrap();
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(card, 16.0, true);
+            }
+            (s.begin_draw(), live_bg, s.is_gpu())
         };
         let rr = D2D1_ROUNDED_RECT {
             rect: card,
@@ -199,12 +199,13 @@ impl PerfHudWindow {
         };
         draw_soft_shadow(&d2d, card, 16.0, 9.0, 4.0, 0.36);
 
+        let (bg_top_a, bg_bot_a) = if live_bg { (0.58, 0.72) } else { (0.90, 0.94) };
         if let Some(bg) = linear_gradient_brush(
             &d2d,
             D2D_POINT_2F { x: card.left, y: card.top },
             D2D_POINT_2F { x: card.left, y: card.bottom },
-            rgba(18, 22, 34, 0.90),
-            rgba(10, 12, 20, 0.94),
+            rgba(18, 22, 34, bg_top_a),
+            rgba(10, 12, 20, bg_bot_a),
         ) {
             unsafe {
                 d2d.FillRoundedRectangle(&rr, &bg);
@@ -212,11 +213,18 @@ impl PerfHudWindow {
         }
         draw_liquid_glass_rim(&d2d, card, 16.0, 0.32, 0.10, 0.16, 1.0);
 
-        // Header row: AETHER V7 PERF + Refresh badge
+        // Header row: AETHER V7 GPU/DIB + Refresh badge
+        let mode_lbl = if live_bg {
+            "AETHER V7 · WINRT GPU"
+        } else if is_gpu {
+            "AETHER V7 · GPU"
+        } else {
+            "AETHER V7 · DIB"
+        };
         draw_text_left(
             gfx,
             &d2d,
-            "AETHER V7 PERF",
+            mode_lbl,
             D2D_RECT_F {
                 left: card.left + 12.0,
                 top: card.top + 8.0,

@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, IsIconic, IsWindow, LoadCursorW,
     PostMessageW, RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
     IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -138,7 +138,9 @@ impl AltTabSwitcher {
             RegisterClassExW(&twc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                crate::compositor::window_ex_style(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                ),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -672,10 +674,20 @@ impl AltTabSwitcher {
             self.backdrop_pixels = None;
         }
 
+        let (tw, th, _, _) = self.tile_dims();
+        let (pw, ph) = self.panel_dims();
+        let card = D2D_RECT_F {
+            left: SHADOW_PAD,
+            top: SHADOW_PAD,
+            right: SHADOW_PAD + pw,
+            bottom: SHADOW_PAD + ph,
+        };
         let d2d = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            if s.has_live_backdrop() {
+                s.set_live_backdrop(card, 24.0, true);
+            }
+            s.begin_draw()
         };
 
         for w in &self.windows {
@@ -693,14 +705,6 @@ impl AltTabSwitcher {
             }
         }
 
-        let (tw, th, _, _) = self.tile_dims();
-        let (pw, ph) = self.panel_dims();
-        let card = D2D_RECT_F {
-            left: SHADOW_PAD,
-            top: SHADOW_PAD,
-            right: SHADOW_PAD + pw,
-            bottom: SHADOW_PAD + ph,
-        };
         let accent = cfg.accent_rgb();
         let [ar, ag, ab] = accent;
         let lang = cfg.language;

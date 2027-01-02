@@ -415,6 +415,7 @@ pub struct AppConfig {
     pub auto_check_updates: bool,
     pub update_feed_url: String,
     pub reduce_motion: bool,
+    pub gpu_compositor: bool,
 
     // Dock
     pub show_dock: bool,
@@ -520,6 +521,7 @@ impl Default for AppConfig {
             auto_check_updates: true,
             update_feed_url: crate::updater::DEFAULT_UPDATE_FEED_URL.to_string(),
             reduce_motion: false,
+            gpu_compositor: true,
 
             show_dock: true,
             dock_icon_size: 48.0,

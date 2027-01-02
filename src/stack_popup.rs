@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, IconTint};
@@ -127,7 +127,7 @@ impl DownloadsStackPopup {
             RegisterClassExW(&wc);
 
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -367,15 +367,30 @@ impl DownloadsStackPopup {
             right: PAD + POP_W_DIP,
             bottom: PAD + POP_H_DIP,
         };
-        let d2d = {
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(card, 20.0, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
         let light = cfg.is_light_mode();
         let [ar, ag, ab] = cfg.accent_rgb();
-        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+        if live_bg {
+            crate::liquid_glass::draw_live_gpu_glass_capsule(
+                gfx,
+                &d2d,
+                card,
+                20.0,
+                (cfg.glass_opacity + 0.14).min(0.84),
+                light,
+                [ar, ag, ab],
+                None,
+                false,
+            );
+        } else if let Some(bmp) = self.backdrop_bmp.as_ref() {
             let sz = unsafe { bmp.GetSize() };
             let src = map_window_backdrop_src(
                 card,

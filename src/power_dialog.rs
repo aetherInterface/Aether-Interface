@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, LoadCursorW, RegisterClassExW, SetForegroundWindow,
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig};
@@ -79,7 +79,7 @@ impl PowerDialogWindow {
 
             let mon = get_primary_monitor_rect();
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -279,10 +279,19 @@ impl PowerDialogWindow {
             self.backdrop_pixels = None;
         }
 
-        let d2d = {
+        let card = D2D_RECT_F {
+            left: SHADOW_PAD,
+            top: SHADOW_PAD,
+            right: SHADOW_PAD + PANEL_W,
+            bottom: SHADOW_PAD + PANEL_H,
+        };
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(card, 28.0, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
         let lang = cfg.language;
@@ -291,13 +300,19 @@ impl PowerDialogWindow {
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
         let fg_sub = if light { rgba(18, 20, 30, 0.56) } else { rgba(255, 255, 255, 0.56) };
 
-        let card = D2D_RECT_F {
-            left: SHADOW_PAD,
-            top: SHADOW_PAD,
-            right: SHADOW_PAD + PANEL_W,
-            bottom: SHADOW_PAD + PANEL_H,
-        };
-        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+        if live_bg {
+            crate::liquid_glass::draw_live_gpu_glass_capsule(
+                gfx,
+                &d2d,
+                card,
+                28.0,
+                (cfg.glass_opacity + 0.14).min(0.86),
+                light,
+                accent,
+                None,
+                false,
+            );
+        } else if let Some(bmp) = self.backdrop_bmp.as_ref() {
             let sz = unsafe { bmp.GetSize() };
             let src = crate::liquid_glass::map_window_backdrop_src(
                 card,

@@ -9,7 +9,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL, VK_NU
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, RegisterClassExW, SetWindowPos, ShowWindow, CS_HREDRAW,
     CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -87,7 +87,9 @@ impl OsdHudWindow {
 
             let mon = get_primary_monitor_rect();
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                crate::compositor::window_ex_style(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+                ),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -277,10 +279,19 @@ impl OsdHudWindow {
             }
             self.backdrop_pixels = None;
         }
-        let d2d = {
+        let pill = D2D_RECT_F {
+            left: SHADOW_PAD,
+            top: SHADOW_PAD,
+            right: SHADOW_PAD + OSD_W,
+            bottom: SHADOW_PAD + OSD_H,
+        };
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(pill, OSD_H * 0.5, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
         let lang = cfg.language;
@@ -288,12 +299,6 @@ impl OsdHudWindow {
         let light = cfg.is_light_mode();
         let fg = if light { rgba(18, 20, 30, 0.96) } else { rgba(255, 255, 255, 0.96) };
 
-        let pill = D2D_RECT_F {
-            left: SHADOW_PAD,
-            top: SHADOW_PAD,
-            right: SHADOW_PAD + OSD_W,
-            bottom: SHADOW_PAD + OSD_H,
-        };
         let pill_accent = match &kind {
             OsdKind::CapsLock(true) | OsdKind::NumLock(true) => accent,
             OsdKind::Brightness(_) => [255, 204, 64],
@@ -305,7 +310,19 @@ impl OsdHudWindow {
             OsdKind::PowerPlan(p) => p.accent_rgb(),
             _ => [132, 144, 168],
         };
-        if let Some(bmp) = self.backdrop_bmp.as_ref() {
+        if live_bg {
+            crate::liquid_glass::draw_live_gpu_glass_capsule(
+                gfx,
+                &d2d,
+                pill,
+                OSD_H * 0.5,
+                (cfg.glass_opacity + 0.14).min(0.86),
+                light,
+                pill_accent,
+                None,
+                false,
+            );
+        } else if let Some(bmp) = self.backdrop_bmp.as_ref() {
             let sz = unsafe { bmp.GetSize() };
             let src = map_window_backdrop_src(
                 pill,

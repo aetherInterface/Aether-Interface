@@ -829,6 +829,133 @@ pub fn draw_liquid_glass_capsule(
     draw_liquid_glass_rim(d2d, rect, radius, rt, rm, rb, 1.05);
 }
 
+/// Renders the foreground optical tint veil, upper caustic dome sheen, and prismatic bezel
+/// directly over a live `Windows.UI.Composition` `HostBackdropBrush` GPU Gaussian-blur visual.
+/// Keeps the interior crystal-translucent so real live windows & video behind the glass refract
+/// smoothly at 240 FPS inside `dwm.exe`!
+#[allow(clippy::too_many_arguments)]
+pub fn draw_live_gpu_glass_capsule(
+    gfx: &GfxContext,
+    d2d: &ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    radius: f32,
+    glass_opacity: f32,
+    light_mode: bool,
+    accent: [u8; 3],
+    active_tint: Option<D2D1_COLOR_F>,
+    hovered: bool,
+) {
+    let op = glass_opacity.clamp(0.0, 1.0);
+    let [ar, ag, ab] = accent;
+    let hov_boost = if hovered { 0.06 } else { 0.0 };
+
+    // 1. Subtle exterior ambient shadow (kept outside the live backdrop clip)
+    draw_soft_shadow(
+        d2d,
+        rect,
+        radius,
+        if hovered { 10.0 } else { 8.0 },
+        if hovered { 5.0 } else { 3.5 },
+        if light_mode { 0.16 } else { 0.34 },
+    );
+
+    // 2. Translucent tint veil + upper specular refraction sheen over live GPU HostBackdropBrush
+    let (top_col, bot_col) = if let Some(tcol) = active_tint {
+        let a_top = (tcol.a * (0.62 + op * 0.26) + hov_boost).min(0.92);
+        let a_bot = (tcol.a * (0.50 + op * 0.26) + hov_boost * 0.6).min(0.90);
+        (
+            D2D1_COLOR_F { a: a_top, ..tcol },
+            D2D1_COLOR_F {
+                r: (tcol.r * 0.82).min(1.0),
+                g: (tcol.g * 0.82).min(1.0),
+                b: (tcol.b * 0.86).min(1.0),
+                a: a_bot,
+            },
+        )
+    } else if light_mode {
+        let base_a = 0.34 + op * 0.46;
+        (
+            rgba(255, 255, 255, (base_a + 0.08 + hov_boost).min(0.92)),
+            rgba(232, 240, 252, (base_a + hov_boost * 0.5).min(0.88)),
+        )
+    } else {
+        let base_a = 0.26 + op * 0.50;
+        let tr = (24.0 + ar as f32 * 0.09).min(255.0) as u8;
+        let tg = (28.0 + ag as f32 * 0.09).min(255.0) as u8;
+        let tb = (40.0 + ab as f32 * 0.12).min(255.0) as u8;
+        (
+            rgba(tr, tg, tb, (base_a + hov_boost).min(0.88)),
+            rgba(12, 14, 24, (base_a + 0.10 + hov_boost * 0.5).min(0.92)),
+        )
+    };
+
+    let h = rect.bottom - rect.top;
+    with_rounded_clip(gfx, d2d, rect, radius, || {
+        if let Some(bg) = linear_gradient_brush(
+            d2d,
+            D2D_POINT_2F { x: rect.left, y: rect.top },
+            D2D_POINT_2F { x: rect.left, y: rect.bottom },
+            top_col,
+            bot_col,
+        ) {
+            unsafe {
+                d2d.FillRectangle(&rect, &bg);
+            }
+        }
+        if h >= 18.0 {
+            let sheen_r = D2D_RECT_F {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.top + (h * 0.40).max(10.0),
+            };
+            let sheen_alpha = if light_mode {
+                0.28 + hov_boost
+            } else {
+                0.11 + (1.0 - op) * 0.07 + hov_boost
+            };
+            if let Some(sh) = linear_gradient_brush(
+                d2d,
+                D2D_POINT_2F { x: sheen_r.left, y: sheen_r.top },
+                D2D_POINT_2F { x: sheen_r.left, y: sheen_r.bottom },
+                rgba(255, 255, 255, sheen_alpha.min(0.46)),
+                rgba(255, 255, 255, 0.0),
+            ) {
+                unsafe {
+                    d2d.FillRectangle(&sheen_r, &sh);
+                }
+            }
+        }
+    });
+
+    if let Some(dark_bd) = solid_brush(
+        d2d,
+        rgba(0, 0, 0, if light_mode { 0.14 } else { 0.36 }),
+    ) {
+        let drr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: rect.left - 0.4,
+                top: rect.top - 0.4,
+                right: rect.right + 0.4,
+                bottom: rect.bottom + 0.4,
+            },
+            radiusX: radius + 0.4,
+            radiusY: radius + 0.4,
+        };
+        unsafe {
+            d2d.DrawRoundedRectangle(&drr, &dark_bd, 0.9, None);
+        }
+    }
+    let (rt, rm, rb) = if light_mode {
+        (0.95, 0.56, 0.78)
+    } else if hovered {
+        (0.68, 0.24, 0.42)
+    } else {
+        (0.54, 0.18, 0.34)
+    };
+    draw_liquid_glass_rim(d2d, rect, radius, rt, rm, rb, 1.05);
+}
+
 /// Convenience helper for circular Liquid Glass orbs (Yadokari Control Center buttons!).
 #[allow(clippy::too_many_arguments)]
 pub fn draw_liquid_glass_orb(

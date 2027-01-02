@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, LoadCursorW, RegisterClassExW,
     SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW,
     SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -141,7 +141,7 @@ impl LockScreenWindow {
 
             // Keep hidden Lock Screen tiny (1x1 off-screen) until locked so live wallpaper engines never see a fullscreen HWND!
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -251,7 +251,7 @@ impl LockScreenWindow {
                     let mw = (mon.right - mon.left).max(320);
                     let mh = (mon.bottom - mon.top).max(240);
                     if let Ok(shwnd) = CreateWindowExW(
-                        WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                        crate::compositor::window_ex_style(WS_EX_TOPMOST | WS_EX_TOOLWINDOW),
                         PCWSTR(cls.as_ptr()),
                         PCWSTR::null(),
                         WS_POPUP,
@@ -541,8 +541,7 @@ impl LockScreenWindow {
         self.hits.clear();
         let d2d = {
             let Some(s) = self.surface.as_ref() else { return };
-            s.begin_draw();
-            s.d2d.clone()
+            s.begin_draw()
         };
 
         let w = self.w_dip;
@@ -1078,8 +1077,7 @@ impl LockScreenWindow {
         let lang = cfg.language;
         let accent = cfg.accent_rgb();
         for sec in &self.secondary {
-            sec.surface.begin_draw();
-            let d2d = sec.surface.d2d.clone();
+            let d2d = sec.surface.begin_draw();
             let w = sec.w_dip;
             let h = sec.h_dip;
             draw_lock_backdrop(gfx, &d2d, sec.wallpaper_bmp.as_ref(), cfg, w, h);

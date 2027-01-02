@@ -1,8 +1,8 @@
 [package]
 name = "aether-interface"
-version = "7.0.0-beta.1"
+version = "7.0.0-beta.2"
 edition = "2021"
-description = "Aether Interface Pro v7.0.0-beta.1 — Unified VSync Motion Engine, Real-Time Perf HUD, Reduce Motion Accessibility & Multi-Monitor Liquid Glass Desktop Shell"
+description = "Aether Interface Pro v7.0.0-beta.2 — Windows.UI.Composition WinRT GPU Compositor, Live HostBackdropBrush Glass, Background Shell Worker & 240 Hz VSync Motion Engine"
 
 [profile.release]
 opt-level = 3
@@ -14,18 +14,30 @@ panic = "unwind"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+windows-core = "0.58"
 windows = { version = "0.58", features = [
+    "implement",
     "Foundation",
     "Foundation_Collections",
     "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "Graphics_Effects",
     "Media_Control",
     "Storage_Streams",
+    "System",
+    "UI",
+    "UI_Composition",
+    "UI_Composition_Desktop",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
@@ -50,6 +62,8 @@ windows = { version = "0.58", features = [
     "Win32_System_Time",
     "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Composition",
+    "Win32_System_WinRT_Graphics_Direct2D",
     "Win32_UI_Controls",
     "Win32_UI_Controls_Dialogs",
     "Win32_UI_HiDpi",

@@ -33,7 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WM_APP,
     WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONUP,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::config::{tr, AppConfig, Language};
@@ -50,8 +50,7 @@ use crate::liquid_glass::{map_monitor_backdrop_src, WallpaperGlassCache};
 use crate::media_audio::{AudioCommand, LiveSystemState, MediaAudioService};
 use crate::shared::{AppAction, PowerPlan, SharedNetState};
 use crate::shell::{
-    get_active_monitor_rect, get_all_monitor_infos, get_dpi_scale, get_primary_monitor_rect,
-    is_monitor_true_fullscreen, launch_path, set_click_through,
+    get_all_monitor_infos, get_dpi_scale, get_primary_monitor_rect, launch_path, set_click_through,
 };
 use crate::spring::{Spring1D, SpringConfig};
 
@@ -98,7 +97,6 @@ struct MonitorBar {
     z_order_synced: bool,
     hide_progress: f32,
     reveal_until: Option<Instant>,
-    last_fs_check: Instant,
 
     mouse_local: Option<(f32, f32)>,
     last_hover_idx: Option<usize>,
@@ -117,7 +115,9 @@ impl MonitorBar {
             let cls = wide(BAR_CLASS);
             let mw = (mon.right - mon.left).max(640);
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                crate::compositor::window_ex_style(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                ),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -150,7 +150,6 @@ impl MonitorBar {
                 z_order_synced: false,
                 hide_progress: 0.0,
                 reveal_until: None,
-                last_fs_check: Instant::now() - Duration::from_secs(1),
                 mouse_local: None,
                 last_hover_idx: None,
                 hover_pill_x: Spring1D::new(10.0),
@@ -282,13 +281,11 @@ struct BarRenderCtx<'a> {
 }
 
 pub struct MenuBarWindow {
-    pub hwnd: HWND,
     bars: Vec<MonitorBar>,
 
     pub visible: bool,
     last_frame: Instant,
     last_eq_tick: Instant,
-    last_active_mon_check: Instant,
     eq_phase: f32,
 
     active_app: String,
@@ -318,16 +315,13 @@ impl MenuBarWindow {
 
         let primary_mon = get_primary_monitor_rect();
         let primary_bar = MonitorBar::create(primary_mon, true, cfg.show_menu_bar)?;
-        let primary_hwnd = primary_bar.hwnd;
         let now = Instant::now();
 
         let mut this = Self {
-            hwnd: primary_hwnd,
             bars: vec![primary_bar],
             visible: cfg.show_menu_bar,
             last_frame: now,
             last_eq_tick: now,
-            last_active_mon_check: now - Duration::from_secs(1),
             eq_phase: 0.0,
             active_app: "Escritorio".to_string(),
             active_mon: primary_mon,
@@ -358,6 +352,14 @@ impl MenuBarWindow {
 
     pub fn bar_height_px(&self) -> i32 {
         self.bars.first().map(|b| b.h_px as i32).unwrap_or(30)
+    }
+
+    pub fn secondary_monitor_rects(&self) -> Vec<RECT> {
+        self.bars
+            .iter()
+            .filter(|b| !b.is_primary)
+            .map(|b| b.mon_rect)
+            .collect()
     }
 
     pub fn mark_dirty(&mut self) {
@@ -499,11 +501,12 @@ impl MenuBarWindow {
         live: &LiveSystemState,
         net: &SharedNetState,
         active_app: &str,
+        active_mon: RECT,
         overlap_top: bool,
         is_true_fullscreen: bool,
+        fullscreen_monitors: &[RECT],
         wallpaper_glass: &WallpaperGlassCache,
         island_hwnd: HWND,
-        own_pid: u32,
     ) {
         if !self.visible {
             return;
@@ -519,13 +522,9 @@ impl MenuBarWindow {
             self.active_app = active_app.to_string();
             global_dirty = true;
         }
-        if now.duration_since(self.last_active_mon_check) >= Duration::from_millis(180) {
-            self.last_active_mon_check = now;
-            let next_active_mon = get_active_monitor_rect(own_pid);
-            if next_active_mon != self.active_mon {
-                self.active_mon = next_active_mon;
-                global_dirty = true;
-            }
+        if active_mon != self.active_mon {
+            self.active_mon = active_mon;
+            global_dirty = true;
         }
         let lt = unsafe { GetLocalTime() };
         let flags: u8 = (if cfg.night_shift_enabled { 1 } else { 0 })
@@ -584,14 +583,11 @@ impl MenuBarWindow {
                 bar.dirty = true;
             }
 
-            // Per-monitor fullscreen check: primary uses main.rs flag, secondary monitors check independently!
+            // Per-monitor fullscreen check fed lock-free from background ShellWorker!
             let bar_fs = if bar.is_primary {
                 is_true_fullscreen
-            } else if now.duration_since(bar.last_fs_check) >= Duration::from_millis(240) {
-                bar.last_fs_check = now;
-                is_monitor_true_fullscreen(bar.mon_rect, own_pid)
             } else {
-                bar.hidden_for_fs
+                fullscreen_monitors.contains(&bar.mon_rect)
             };
 
             if bar_fs != bar.hidden_for_fs {
@@ -1023,11 +1019,21 @@ fn render_single_bar(
         }
     }
 
+    let full = D2D_RECT_F {
+        left: 0.0,
+        top: 0.0,
+        right: bar.w_dip,
+        bottom: BAR_H_DIP,
+    };
+
     bar.hits.clear();
-    let d2d = {
+    let (d2d, live_bg) = {
         let s = bar.surface.as_ref().unwrap();
-        s.begin_draw();
-        s.d2d.clone()
+        let live_bg = s.has_live_backdrop();
+        if live_bg {
+            s.set_live_backdrop(full, 0.0, true);
+        }
+        (s.begin_draw(), live_bg)
     };
 
     let cfg = ctx.cfg;
@@ -1049,32 +1055,27 @@ fn render_single_bar(
         rgba(255, 255, 255, 0.80 * focus_a)
     };
 
-    let full = D2D_RECT_F {
-        left: 0.0,
-        top: 0.0,
-        right: bar.w_dip,
-        bottom: BAR_H_DIP,
-    };
-
-    // 1. Real blurred wallpaper Liquid Glass edge-to-edge backdrop!
-    if let Some(bmp) = bar.backdrop_bmp.as_ref() {
-        let src = map_monitor_backdrop_src(
-            full,
-            bar.mon_rect.left,
-            bar.mon_rect.top,
-            bar.dpi_scale,
-            bar.mon_rect,
-            bar.backdrop_dims.0,
-            bar.backdrop_dims.1,
-        );
-        unsafe {
-            d2d.DrawBitmap(
-                bmp,
-                Some(&full),
-                1.0,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                Some(&src),
+    // 1. Real-time live HostBackdropBrush GPU blur (when active) OR wallpaper Liquid Glass fallback!
+    if !live_bg {
+        if let Some(bmp) = bar.backdrop_bmp.as_ref() {
+            let src = map_monitor_backdrop_src(
+                full,
+                bar.mon_rect.left,
+                bar.mon_rect.top,
+                bar.dpi_scale,
+                bar.mon_rect,
+                bar.backdrop_dims.0,
+                bar.backdrop_dims.1,
             );
+            unsafe {
+                d2d.DrawBitmap(
+                    bmp,
+                    Some(&full),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    Some(&src),
+                );
+            }
         }
     }
 

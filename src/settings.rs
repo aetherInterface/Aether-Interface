@@ -11,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetCursorPos, LoadCursorW, RegisterClassExW,
     SetForegroundWindow, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_NOTOPMOST,
     HWND_TOP, HWND_TOPMOST, IDC_ARROW, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
-    WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WNDCLASSEXW,
     WS_POPUP,
 };
 
@@ -259,7 +259,7 @@ impl SettingsWindow {
 
             let mon = get_primary_monitor_rect();
             let hwnd = CreateWindowExW(
-                WS_EX_LAYERED,
+                crate::compositor::window_ex_style(Default::default()),
                 PCWSTR(cls.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -558,21 +558,25 @@ impl SettingsWindow {
         };
         let lang = cfg.language;
 
-        let d2d = {
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw();
-            s.d2d.clone()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(card, 24.0, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
-        // 1. Main Apple Sequoia Studio Obsidian-Glass Frame
+        // 1. Main Apple Sequoia Studio Obsidian-Glass Frame (translucent over live HostBackdropBrush when GPU active!)
         draw_soft_shadow(&d2d, card, 24.0, 14.0, 7.0, 0.64);
         let rr = D2D1_ROUNDED_RECT { rect: card, radiusX: 24.0, radiusY: 24.0 };
+        let (a_top, a_bot) = if live_bg { (0.80, 0.88) } else { (0.985, 0.995) };
         if let Some(bg) = linear_gradient_brush(
             &d2d,
             D2D_POINT_2F { x: card.left, y: card.top },
             D2D_POINT_2F { x: card.right, y: card.bottom },
-            rgba(16, 18, 26, 0.985),
-            rgba(9, 10, 15, 0.995),
+            rgba(16, 18, 26, a_top),
+            rgba(9, 10, 15, a_bot),
         ) {
             unsafe { d2d.FillRoundedRectangle(&rr, &bg); }
         }

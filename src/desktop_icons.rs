@@ -121,7 +121,6 @@ pub struct DesktopIconManager {
     selected_ids: HashSet<String>,
     group_drag_origins: HashMap<String, (i32, i32)>,
     last_scan: Instant,
-    last_trash_scan: Instant,
     last_dir_sig: (usize, u64),
     last_trash_has_items: bool,
     last_icon_style: IconStyle,
@@ -155,7 +154,6 @@ impl DesktopIconManager {
             selected_ids: HashSet::new(),
             group_drag_origins: HashMap::new(),
             last_scan: Instant::now() - Duration::from_secs(10),
-            last_trash_scan: Instant::now() - Duration::from_secs(20),
             last_dir_sig: (0, 0),
             last_trash_has_items: false,
             last_icon_style: IconStyle::Default,
@@ -311,7 +309,6 @@ impl DesktopIconManager {
 
         self.ensure_class();
         self.last_scan = Instant::now();
-        self.last_trash_scan = Instant::now();
         self.last_dir_sig = compute_desktop_dir_signature();
 
         let trash_has_items = query_recycle_bin_items() > 0;
@@ -525,6 +522,7 @@ impl DesktopIconManager {
         gfx: &mut GfxContext,
         cfg: &mut AppConfig,
         is_true_fullscreen: bool,
+        trash_items: u64,
     ) -> Option<String> {
         if cfg.hide_desktop_icons || !cfg.macos_desktop_icons || is_true_fullscreen {
             if self.marquee_active {
@@ -534,17 +532,14 @@ impl DesktopIconManager {
         }
         let now = Instant::now();
         let any_dragging = self.icons.values().any(|ic| ic.dragging);
+        let trash_changed = (trash_items > 0) != self.last_trash_has_items;
         // Fast metadata-only signature check (0.04ms!) so we NEVER resolve 15+ COM .lnk files every 3s unless Desktop actually changed!
-        if !any_dragging && !self.marquee_active && now.duration_since(self.last_scan) >= Duration::from_secs(3) {
+        if !any_dragging
+            && !self.marquee_active
+            && (trash_changed || now.duration_since(self.last_scan) >= Duration::from_secs(3))
+        {
             self.last_scan = now;
             let sig = compute_desktop_dir_signature();
-            let trash_due = now.duration_since(self.last_trash_scan) >= Duration::from_secs(10);
-            let trash_changed = if trash_due {
-                self.last_trash_scan = now;
-                (query_recycle_bin_items() > 0) != self.last_trash_has_items
-            } else {
-                false
-            };
             if sig != self.last_dir_sig || trash_changed || self.icons.is_empty() {
                 self.sync_with_config(gfx, cfg);
             }
@@ -1061,7 +1056,7 @@ fn create_icon_window(
         let scale = cfg.desktop_icon_scale.clamp(0.80, 1.25);
         let (win_w_dip, win_h_dip) = desktop_icon_box_dip(scale);
         let hwnd = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            crate::compositor::window_ex_style(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE),
             PCWSTR(cls.as_ptr()),
             PCWSTR::null(),
             WS_POPUP,
@@ -1184,8 +1179,7 @@ fn render_single_icon(
     selected: bool,
     accent: [u8; 3],
 ) {
-    ic.surface.begin_draw();
-    let d2d = ic.surface.d2d.clone();
+    let d2d = ic.surface.begin_draw();
     let [ar, ag, ab] = accent;
 
     let win_w_dip = ic.w_px as f32 / ic.dpi_scale.max(0.5);

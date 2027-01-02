@@ -387,8 +387,7 @@ impl FinderWindow {
         if surface.resize_if_needed(wp, hp, dpi).is_err() {
             return;
         }
-        let d = surface.d2d.clone();
-        surface.begin_draw();
+        let d = surface.begin_draw();
         self.dirty = false;
         self.hits.clear();
         self.crumbs.clear();
