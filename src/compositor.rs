@@ -714,6 +714,42 @@ impl WinRtGpuSurface {
             start_scalar("Scale.Y", from_scale, 1.0, 0.84, 440_000);
         }
     }
+
+    /// Launches a native `dwm.exe` GPU-composited uniform scale spring (`Scale.X` / `Scale.Y`
+    /// around the visual's center) without touching `Opacity` or `Offset`, so overlays can combine
+    /// locked 240 Hz GPU bloom/tuck springs cleanly with existing alpha & position transitions!
+    pub fn start_compositor_scale_spring(&self, from_scale: f32, to_scale: f32) {
+        let cx = self.width_px as f32 * 0.5;
+        let cy = self.height_px as f32 * 0.5;
+        let _ = self.root.SetCenterPoint(Vector3::new(cx, cy, 0.0));
+        let s_to = to_scale.clamp(0.5, 1.5);
+        if crate::motion::reduce_motion() || (from_scale - s_to).abs() <= 0.002 {
+            let _ = self.root.SetScale(Vector3::new(s_to, s_to, 1.0));
+            return;
+        }
+        let s_from = from_scale.clamp(0.5, 1.5);
+        let _ = self.root.SetScale(Vector3::new(s_from, s_from, 1.0));
+        // Energetic Apple bloom when opening (damping 0.84), calm critically-damped tuck when closing (0.94)
+        let (damping, period_ticks) = if s_to > s_from {
+            (0.84f32, 420_000i64)
+        } else {
+            (0.94f32, 340_000i64)
+        };
+        for prop in ["Scale.X", "Scale.Y"] {
+            if let Ok(anim) = self.compositor.CreateSpringScalarAnimation() {
+                if let (Ok(ir), Ok(fr)) = (
+                    PropertyValue::CreateSingle(s_from).and_then(|v| v.cast::<IReference<f32>>()),
+                    PropertyValue::CreateSingle(s_to).and_then(|v| v.cast::<IReference<f32>>()),
+                ) {
+                    let _ = anim.SetInitialValue(&ir);
+                    let _ = anim.SetFinalValue(&fr);
+                    let _ = anim.SetDampingRatio(damping);
+                    let _ = anim.SetPeriod(TimeSpan { Duration: period_ticks });
+                    let _ = self.root.StartAnimation(&HSTRING::from(prop), &anim);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for WinRtGpuSurface {

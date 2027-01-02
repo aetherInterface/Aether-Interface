@@ -454,19 +454,25 @@ impl DockHoverPreview {
         self.w_px = w_px;
         self.h_px = h_px;
 
-        // Capture live screen backdrop cleanly BEFORE showing the floating window cards!
-        self.backdrop_pixels = capture_screen_region_blurred(
-            RECT {
-                left: win_x,
-                top: win_y,
-                right: win_x + w_px as i32,
-                bottom: win_y + h_px as i32,
-            },
-            cfg.glass_blur,
-        );
+        // Skip CPU BitBlt screen capture when live GPU HostBackdropBrush is active (0.0 ms open!)
+        let live_bg = self.surface.as_ref().is_some_and(|s| s.has_live_backdrop());
+        self.backdrop_pixels = if live_bg {
+            None
+        } else {
+            capture_screen_region_blurred(
+                RECT {
+                    left: win_x,
+                    top: win_y,
+                    right: win_x + w_px as i32,
+                    bottom: win_y + h_px as i32,
+                },
+                cfg.glass_blur,
+            )
+        };
 
         if let Some(s) = self.surface.as_mut() {
             let _ = s.resize_if_needed(w_px, h_px, dpi);
+            s.start_compositor_scale_spring(0.95, 1.0);
         }
         unsafe {
             let _ = SetWindowPos(
@@ -648,8 +654,23 @@ impl DockHoverPreview {
                 self.backdrop_bmp = d2d_bitmap_from_pbgra(gfx, &s.d2d, *bw, *bh, px);
             }
         }
+        let strip_r = if !self.items.is_empty() {
+            let first = self.base_card_rect(0);
+            let last = self.base_card_rect(self.items.len() - 1);
+            D2D_RECT_F {
+                left: first.left,
+                top: first.top,
+                right: last.right,
+                bottom: last.bottom,
+            }
+        } else {
+            D2D_RECT_F::default()
+        };
         let d2d = {
             let s = self.surface.as_ref().unwrap();
+            if s.has_live_backdrop() {
+                s.set_live_backdrop(strip_r, 14.0, !self.items.is_empty());
+            }
             s.begin_draw()
         };
 

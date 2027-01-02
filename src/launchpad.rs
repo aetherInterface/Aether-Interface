@@ -102,6 +102,7 @@ pub struct LaunchpadWindow {
     tile_scales: [f32; PER_PAGE],
     tile_vels: [f32; PER_PAGE],
     tiles_animating: bool,
+    grid_reveal_at: Instant,
     warm_cursor: usize,
     last_anim: Instant,
 
@@ -178,6 +179,7 @@ impl LaunchpadWindow {
                 tile_scales: [0.0; PER_PAGE],
                 tile_vels: [0.0; PER_PAGE],
                 tiles_animating: false,
+                grid_reveal_at: Instant::now() - std::time::Duration::from_secs(5),
                 warm_cursor: 0,
                 last_anim: Instant::now(),
                 all_apps: Vec::new(),
@@ -363,15 +365,23 @@ impl LaunchpadWindow {
         self.anchor_y = y;
         if !was_closing {
             self.backdrop_bmp = None;
-            self.backdrop_pixels = crate::liquid_glass::capture_screen_region_blurred(
-                windows::Win32::Foundation::RECT {
-                    left: x,
-                    top: y,
-                    right: x + self.w_px as i32,
-                    bottom: y + self.h_px as i32,
-                },
-                cfg.glass_blur,
-            );
+            let live_bg = self.surface.as_ref().is_some_and(|s| s.has_live_backdrop());
+            self.backdrop_pixels = if live_bg {
+                None
+            } else {
+                crate::liquid_glass::capture_screen_region_blurred(
+                    windows::Win32::Foundation::RECT {
+                        left: x,
+                        top: y,
+                        right: x + self.w_px as i32,
+                        bottom: y + self.h_px as i32,
+                    },
+                    cfg.glass_blur,
+                )
+            };
+            if let Some(s) = self.surface.as_ref() {
+                s.start_compositor_scale_spring(0.95, 1.0);
+            }
             self.slide_spring.snap(18.0);
             self.alpha_spring.snap(0.06);
         }
@@ -381,7 +391,8 @@ impl LaunchpadWindow {
         self.page_slide.snap(0.0);
         self.tile_scales = [0.0; PER_PAGE];
         self.tile_vels = [0.0; PER_PAGE];
-        self.tiles_animating = false;
+        self.grid_reveal_at = Instant::now();
+        self.tiles_animating = !crate::motion::reduce_motion();
         self.visible = true;
         self.closing = false;
         self.last_anim = Instant::now();
@@ -409,7 +420,8 @@ impl LaunchpadWindow {
         }
         self.mouse_local = None;
         self.last_hover_idx = None;
-        if self.surface.is_some() {
+        if let Some(s) = self.surface.as_ref() {
+            s.start_compositor_scale_spring(1.0, 0.96);
             self.closing = true;
             self.alpha_spring.set_target(0.0);
             self.slide_spring.set_target(16.0);
@@ -788,15 +800,23 @@ impl LaunchpadWindow {
             );
         } else {
             let slide_dx = self.page_slide.pos;
+            let reveal_elapsed = self.grid_reveal_at.elapsed().as_secs_f32();
             let mut any_tile_moving = false;
             for (slot, &app_idx) in self.filtered[start..end].iter().enumerate() {
                 let col = slot % GRID_COLS;
                 let row = slot / GRID_COLS;
+                // Diagonal 240 Hz staggered entrance wave (col + row), zero delay when Reduce Motion is ON!
+                let wave_p = crate::motion::staggered_progress(reveal_elapsed, col + row, 0.014, 0.14, 0.22);
+                if wave_p < 0.999 {
+                    any_tile_moving = true;
+                }
+                let wave_dy = (1.0 - wave_p) * 11.0;
+                let wave_scale = 0.86 + 0.14 * wave_p;
                 let cell = D2D_RECT_F {
                     left: grid_l + col as f32 * cell_w + 4.0 + slide_dx,
-                    top: grid_t + row as f32 * cell_h + 2.0,
+                    top: grid_t + row as f32 * cell_h + 2.0 + wave_dy,
                     right: grid_l + (col + 1) as f32 * cell_w - 4.0 + slide_dx,
-                    bottom: grid_t + (row + 1) as f32 * cell_h - 4.0,
+                    bottom: grid_t + (row + 1) as f32 * cell_h - 4.0 + wave_dy,
                 };
                 let hov = self.is_hovered(cell) || self.kb_slot == Some(slot);
                 let tgt_sc = if hov { 1.0f32 } else { 0.0f32 };
@@ -837,7 +857,7 @@ impl LaunchpadWindow {
                     );
                 }
 
-                let ico_sz = 58.0 + sc * 5.2;
+                let ico_sz = (58.0 + sc * 5.2) * wave_scale;
                 let lift = sc * 3.8;
                 let icx = (cell.left + cell.right) * 0.5;
                 let ico_r = D2D_RECT_F {
@@ -847,7 +867,7 @@ impl LaunchpadWindow {
                     bottom: cell.top + 10.0 - lift + ico_sz,
                 };
                 // Crisp single-pass contact shadow (eliminates 96+ redundant shadow passes per frame!)
-                if let Some(sh) = solid_brush(&d2d, rgba(0, 0, 0, 0.30)) {
+                if let Some(sh) = solid_brush(&d2d, rgba(0, 0, 0, 0.30 * wave_p)) {
                     let sr = D2D_RECT_F {
                         left: ico_r.left - 1.5,
                         top: ico_r.top + 3.5,
@@ -864,9 +884,9 @@ impl LaunchpadWindow {
 
                 let app = &self.all_apps[app_idx];
                 if let Some(bmp) = self.icon_cache.get(&app.icon_path) {
-                    draw_fast_bitmap(&d2d, bmp, ico_r, 1.0);
+                    draw_fast_bitmap(&d2d, bmp, ico_r, wave_p);
                 } else {
-                    draw_fallback_app_icon(gfx, &d2d, ico_r, ico_sz * 0.23, &app.name, rgba(ar, ag, ab, 0.92));
+                    draw_fallback_app_icon(gfx, &d2d, ico_r, ico_sz * 0.23, &app.name, rgba(ar, ag, ab, 0.92 * wave_p));
                 }
                 if cfg.launchpad_favorites.iter().any(|f| f.eq_ignore_ascii_case(&app.name)) {
                     let badge_r = D2D_RECT_F {
@@ -875,7 +895,7 @@ impl LaunchpadWindow {
                         right: ico_r.right + 3.0,
                         bottom: ico_r.top + 15.0,
                     };
-                    if let Some(fb) = solid_brush(&d2d, rgba(20, 22, 32, 0.90)) {
+                    if let Some(fb) = solid_brush(&d2d, rgba(20, 22, 32, 0.90 * wave_p)) {
                         unsafe {
                             d2d.FillEllipse(
                                 &D2D1_ELLIPSE {
@@ -887,7 +907,7 @@ impl LaunchpadWindow {
                             );
                         }
                     }
-                    draw_text_center(gfx, &d2d, "★", badge_r, 10.0, weight_bold(), rgba(255, 206, 64, 0.98));
+                    draw_text_center(gfx, &d2d, "★", badge_r, 10.0, weight_bold(), rgba(255, 206, 64, 0.98 * wave_p));
                 }
 
                 let short_name: String = if app.name.chars().count() > 16 {
@@ -899,7 +919,7 @@ impl LaunchpadWindow {
                     gfx, &d2d, &short_name,
                     D2D_RECT_F { left: cell.left + 4.0, top: ico_r.bottom + 5.0, right: cell.right - 4.0, bottom: cell.bottom - 3.0 },
                     11.2, if hov { weight_semibold() } else { weight_medium() },
-                    rgba(255, 255, 255, if hov { 0.98 } else { 0.82 }),
+                    rgba(255, 255, 255, (if hov { 0.98 } else { 0.82 }) * wave_p),
                 );
                 self.hits.push(HitItem { rect: cell, action: HitAction::LaunchApp(app_idx) });
             }

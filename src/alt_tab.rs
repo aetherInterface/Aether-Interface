@@ -551,17 +551,25 @@ impl AltTabSwitcher {
                 let _ = s.resize_if_needed(w_px, h_px, dpi);
             }
         }
-        // Capture live screen directly behind Alt+Tab BEFORE showing the window!
+        // Skip CPU BitBlt screen capture when live GPU HostBackdropBrush is active (0.0 ms open!)
         self.backdrop_bmp = None;
-        self.backdrop_pixels = crate::liquid_glass::capture_screen_region_blurred(
-            RECT {
-                left: x,
-                top: y,
-                right: x + w_px as i32,
-                bottom: y + h_px as i32,
-            },
-            0.64,
-        );
+        let live_bg = self.surface.as_ref().is_some_and(|s| s.has_live_backdrop());
+        self.backdrop_pixels = if live_bg {
+            None
+        } else {
+            crate::liquid_glass::capture_screen_region_blurred(
+                RECT {
+                    left: x,
+                    top: y,
+                    right: x + w_px as i32,
+                    bottom: y + h_px as i32,
+                },
+                0.64,
+            )
+        };
+        if let Some(s) = self.surface.as_ref() {
+            s.start_compositor_scale_spring(0.96, 1.0);
+        }
         unsafe {
             let flags = if show_immediately {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW

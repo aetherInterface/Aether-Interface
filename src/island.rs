@@ -961,11 +961,12 @@ impl IslandWindow {
         };
         self.pill_rect = rect;
 
-        let radius = if draw_h <= 48.0 {
-            draw_h * 0.5
-        } else {
-            (draw_h * 0.24).clamp(24.0, 28.0)
-        };
+        // Continuous C1-smooth squircle morph from compact pill (`h * 0.5`) to expanded iOS 26 card (`28 DIP`)
+        let morph_t = ((draw_h - 34.0) / 86.0).clamp(0.0, 1.0);
+        let morph_s = morph_t * morph_t * (3.0 - 2.0 * morph_t);
+        let pill_r = draw_h * 0.5;
+        let expanded_r = 28.0f32.min(draw_h * 0.5);
+        let radius = pill_r + (expanded_r - pill_r) * morph_s;
 
         let d2d = self.surface.begin_draw();
 

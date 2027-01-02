@@ -229,15 +229,23 @@ impl DownloadsStackPopup {
 
         if !was_closing {
             self.backdrop_bmp = None;
-            self.backdrop_pixels = capture_screen_region_blurred(
-                windows::Win32::Foundation::RECT {
-                    left: x,
-                    top: y,
-                    right: x + self.w_px as i32,
-                    bottom: y + self.h_px as i32,
-                },
-                0.64,
-            );
+            let live_bg = self.surface.as_ref().is_some_and(|s| s.has_live_backdrop());
+            self.backdrop_pixels = if live_bg {
+                None
+            } else {
+                capture_screen_region_blurred(
+                    windows::Win32::Foundation::RECT {
+                        left: x,
+                        top: y,
+                        right: x + self.w_px as i32,
+                        bottom: y + self.h_px as i32,
+                    },
+                    0.64,
+                )
+            };
+            if let Some(s) = self.surface.as_ref() {
+                s.start_compositor_scale_spring(0.94, 1.0);
+            }
             self.alpha_spring.snap(0.06);
             self.slide_spring.snap(16.0);
         }

@@ -1,13 +1,23 @@
-## Aether Interface Pro v7.0.0-beta.1 (Pre-release · Fases 0 y 1)
+## Aether Interface Pro v7.0.0 — Motor GPU `Windows.UI.Composition`, Cristal en Vivo `HostBackdropBrush` y Coreografía a 240 Hz
 
-Primera versión de prueba de la serie **v7** (marcada como **Pre-release**: no se entrega automáticamente a los usuarios estables de `v6.0.2`).
+Gran actualización mayor **`v7.0.0`** verificada en vivo en Windows 10 multimonitor a **240 Hz**: reescribe el motor de composición sobre **GPU real (`Windows.UI.Composition` WinRT + Direct3D 11 + Direct2D 1.1)**, añade desenfoque óptico real en tiempo real de las ventanas situadas detrás de cada superficie (`HostBackdropBrush`), traslada la enumeración del sistema a un hilo de fondo sin bloqueos y unifica tanto la física de movimiento como el sistema visual de toda la interfaz — manteniendo intactos el **0,00 % de CPU en `explorer.exe`** y los **`0 px` de hueco inferior en todos los monitores** de la v6.0.2.
 
-### Fase 0 — Base de telemetría y canal beta
-- **Perf HUD en vivo (`Ctrl + Alt + Shift + F` / `--perf-hud` / Ajustes → Actualizaciones):** cápsula flotante Liquid Glass sin consumo cuando está cerrada (`0 MB`), con tasa de refresco real de DWM (`Hz`), percentiles `p50 / p95 / p99` de intervalo de fotograma, coste `UI p99`, porcentaje de fotogramas perdidos, gráfica en tiempo real frente al presupuesto de fotograma y consumo de RAM/CPU.
-- **Métricas reproducibles (`--perf-report`, `--perf-reset`, `--benchmark`):** exportación directa del informe de rendimiento y diagnóstico ampliado.
-- **Pipeline Pre-release seguro:** las etiquetas `v7.0.0-beta.N` generan un `.msi` con versión numérica ascendente (`6.99.N` → `7.0.0`) y se publican como *Pre-release* en GitHub.
+### Motor GPU `Windows.UI.Composition` y Cristal en Vivo (Opción A)
+- **Composición por GPU (`src/compositor.rs` + `src/gfx.rs`):** sustituye la ruta CPU/DIB por `DesktopWindowTarget` + `CompositionDrawingSurface` en Direct3D 11 / Direct2D 1.1 con respaldo automático a modo clásico DIB (`gpu_compositor` configurable en Ajustes → Actualizaciones).
+- **Desenfoque real en tiempo real (`HostBackdropBrush`):** cadena GPU `CLSID_D2D1GaussianBlur` + `CLSID_D2D1Saturation` activa en Dock, Barra de Menú (todos los monitores), Centro de Control, Spotlight, Launchpad, Mission Control, Ajustes, Alt+Tab, Quick Look, Descargas, OSD, Perf HUD, vistas previas del Dock y menús contextuales.
+- **Apertura instantánea sin capturas CPU:** los 12 overlays omiten la captura `BitBlt` en CPU cuando el cristal GPU en vivo está activo, eliminando tirones al abrir paneles.
+- **5,1× más rápido por fotograma:** benchmark verificado a 240 Hz en `0.132 ms/frame` de media, `frame_p50 = 4.15 ms`, `work_p99 = 0.33–0.36 ms`, `0.00–0.14 %` de fotogramas perdidos y `0 Hz` reales en reposo.
 
-### Fase 1 — Motor de movimiento unificado (`motion.rs` + `spring.rs`)
-- **Reloj único alineado al VSync real (`DwmGetCompositionTimingInfo`):** elimina el salto de `33 ms` en el primer fotograma tras reposo que provocaba microtirones al iniciar animaciones a 144/240 Hz.
-- **Física de resorte unificada estilo Apple:** soporte `SpringConfig::from_apple(response, damping_ratio)`, `Spring2D` (ya activo en el resaltado de Alt + Tab), `SpringColor`, escalonado (*stagger*) y migración de los 18 `dt.clamp`, 9 suavizados `exp()` y 3 resortes manuales de Dock, Isla Dinámica, Barra de Menú, Centro de Control, Alt+Tab, Bloqueo y Ajustes.
-- **Accesibilidad *Reducir movimiento*:** respeta automáticamente la opción de Windows *"Mostrar animaciones en Windows"* (`SPI_GETCLIENTAREAANIMATION`) e incluye interruptor propio en Ajustes.
+### Cero microtirones: Hilo Shell en Segundo Plano (`src/shell_worker.rs`)
+- Toda la enumeración periódica Win32 (`EnumWindows`, `OpenProcess`, accesos del Dock, fullscreen por monitor secundario, monitor activo y estado de la Papelera) se ejecuta en `aether-shell-worker` y publica instantáneas sin bloqueo al hilo de 240 Hz.
+
+### Coreografía a 240 Hz y Motor de Movimiento Unificado (`src/motion.rs` + `src/spring.rs`)
+- **Reloj único alineado al VSync real de DWM (`DwmGetCompositionTimingInfo`):** elimina el salto de 33 ms al despertar del reposo.
+- **Muelles nativos de escala en `dwm.exe` (`SpringScalarNaturalMotionAnimation`):** todos los paneles abren y cierran con escala suave ejecutada directamente en el compositor de Windows.
+- **Cascadas suaves a 240 Hz:** entrada escalonada diagonal en Launchpad, despliegue fluido de resultados en Spotlight y morph continuo del radio de esquina en la Isla Dinámica.
+- **Accesibilidad *Reducir movimiento*:** respeta automáticamente la preferencia del sistema Windows (`SPI_GETCLIENTAREAANIMATION`) más interruptor propio en Ajustes.
+
+### Sistema de Diseño Unificado (`src/design.rs`) y Pulido Visual
+- **Iconos de escritorio sin cortes:** ajuste limpio a un máximo de 2 líneas con puntos suspensivos (`…`) y cápsula de selección adaptada a 1 o 2 líneas.
+- **Widgets refinados:** brillo óptico superior continuo sin cortes artificiales, encaje magnético exacto en rejilla de `16 px` y tira semanal de 7 días en el estado vacío del Calendario.
+- **Barra de Menú, Spotlight y Ajustes:** tipografía unificada en una sola línea base en la Menu Bar, pie con separador y márgenes amplios en Spotlight, insignia viva `V7 WINRT GPU · 240 HZ` e interruptor de motor GPU + **Perf HUD en vivo (`Ctrl + Alt + Shift + F`)**.

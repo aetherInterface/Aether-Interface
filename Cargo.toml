@@ -1,8 +1,8 @@
 [package]
 name = "aether-interface"
-version = "7.0.0-beta.2"
+version = "7.0.0"
 edition = "2021"
-description = "Aether Interface Pro v7.0.0-beta.2 — Windows.UI.Composition WinRT GPU Compositor, Live HostBackdropBrush Glass, Background Shell Worker & 240 Hz VSync Motion Engine"
+description = "Aether Interface Pro v7.0.0 — Windows.UI.Composition GPU Compositor, Live HostBackdropBrush Glass, Background ShellWorker, Unified Design System & Locked 240 Hz Choreography"
 
 [profile.release]
 opt-level = 3

@@ -1247,19 +1247,27 @@ fn render_single_icon(
         draw_fallback_app_icon(gfx, &d2d, icon_r, icon_rad, &ic.info.label, rgba(ar, ag, ab, 0.95));
     }
 
-    // Crisp macOS Sequoia desktop label (full 36 DIPs reserved for 2-line wrap — NEVER clips at any scale!)
+    // Crisp macOS Sequoia desktop label: strictly clamped to 2 balanced lines with authentic ellipsis (`…`)
+    // so long names like "HidHide Configuration Client" NEVER clip mid-line at any scale!
     let lbl_r = D2D_RECT_F {
         left: 2.0,
         top: base_icon_t + base_icon_sz + ICON_LABEL_GAP_DIP,
         right: win_w_dip - 2.0,
-        bottom: win_h_dip - 2.0,
+        bottom: win_h_dip - 1.5,
     };
+    let max_lbl_w = (lbl_r.right - lbl_r.left - 4.0).max(40.0);
+    let (formatted_label, line_count) = crate::design::fit_two_line_label(
+        &ic.info.label,
+        max_lbl_w,
+        |s| gfx.measure_text(s, 10.8, weight_semibold()).0,
+    );
     if selected && !ic.blocked_by_widget {
+        let pill_h = if line_count <= 1 { 17.5 } else { 32.5 };
         let pill = D2D_RECT_F {
             left: 3.0,
             top: lbl_r.top - 1.0,
             right: win_w_dip - 3.0,
-            bottom: (lbl_r.top + 33.0).min(win_h_dip - 1.5),
+            bottom: (lbl_r.top + pill_h).min(win_h_dip - 1.0),
         };
         if let Some(pb) = solid_brush(&d2d, rgba(ar, ag, ab, 0.92)) {
             unsafe {
@@ -1281,7 +1289,7 @@ fn render_single_icon(
             draw_text_aligned(
                 gfx,
                 &d2d,
-                &ic.info.label,
+                &formatted_label,
                 sh_r,
                 10.8,
                 weight_semibold(),
@@ -1296,7 +1304,7 @@ fn render_single_icon(
     draw_text_aligned(
         gfx,
         &d2d,
-        &ic.info.label,
+        &formatted_label,
         lbl_r,
         10.8,
         weight_semibold(),

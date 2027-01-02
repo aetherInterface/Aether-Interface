@@ -338,6 +338,7 @@ pub enum AppAction {
     ImportConfig,
     CopyDiagnostics,
     ToggleReduceMotion,
+    ToggleGpuCompositor,
     TogglePerfHud,
     CheckForUpdates { silent: bool },
     DownloadAndInstallUpdate,

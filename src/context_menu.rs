@@ -237,17 +237,21 @@ pub fn show_glass_context_menu(
         clicked_inside: false,
     };
 
-    // Capture live screen directly behind the menu BEFORE ShowWindow for authentic blurred Liquid Glass refraction!
-    let backdrop_bmp = capture_screen_region_blurred(
-        windows::Win32::Foundation::RECT {
-            left: win_x,
-            top: win_y,
-            right: win_x + w_px,
-            bottom: win_y + h_px,
-        },
-        0.64,
-    )
-    .and_then(|(bw, bh, px)| d2d_bitmap_from_pbgra(gfx, &surface.d2d, bw, bh, &px));
+    // Skip CPU screen capture when live GPU HostBackdropBrush is active (0.0 ms open!)
+    let backdrop_bmp = if surface.has_live_backdrop() {
+        None
+    } else {
+        capture_screen_region_blurred(
+            windows::Win32::Foundation::RECT {
+                left: win_x,
+                top: win_y,
+                right: win_x + w_px,
+                bottom: win_y + h_px,
+            },
+            0.64,
+        )
+        .and_then(|(bw, bh, px)| d2d_bitmap_from_pbgra(gfx, &surface.d2d, bw, bh, &px))
+    };
 
     MENU_DPI.with(|c| c.set(dpi));
     MENU_MODAL.with(|c| c.set(&mut state as *mut MenuModalState));
@@ -268,6 +272,7 @@ pub fn show_glass_context_menu(
     );
     let fade_start = Instant::now();
     let mut fade_done = false;
+    surface.start_compositor_scale_spring(0.95, 1.0);
 
     unsafe {
         let _ = SetWindowPos(hwnd, HWND_TOPMOST, win_x, win_y, w_px, h_px, SWP_SHOWWINDOW);

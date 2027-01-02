@@ -923,9 +923,17 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     })
                     .unwrap_or((0.0, 0.0, "GPU N/A".to_string()));
                 let (slots, loaded) = app.dock.icon_counts();
+                let engine_str = if app.gfx.has_gpu_compositor() && app.gfx.has_live_blur() {
+                    "WinRT GPU (HostBackdropBrush)"
+                } else if app.gfx.has_gpu_compositor() {
+                    "WinRT GPU"
+                } else {
+                    "Legacy DIB"
+                };
                 let diag = format!(
-                    "Aether Interface Pro v{} | Direct2D {:.0}Hz | RAM: {:.2} MB | CPU: {:.2}% | {} | Display: {}x{} | Dock: {}/{} icons | Desktop Icons: {} | Active Widgets: {} | Taskbar Hidden: {} | Caffeine: {} | {}",
+                    "Aether Interface Pro v{} | {} {:.0}Hz | RAM: {:.2} MB | CPU: {:.2}% | {} | Display: {}x{} | Dock: {}/{} icons | Desktop Icons: {} | Active Widgets: {} | Taskbar Hidden: {} | Caffeine: {} | {}",
                     CURRENT_VERSION,
+                    engine_str,
                     motion::refresh_hz(),
                     ram_mb,
                     cpu_pct,
@@ -956,6 +964,19 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                         tr(app.cfg.language, "Reducir movimiento activado", "Reduce Motion ON").into()
                     } else {
                         tr(app.cfg.language, "Animaciones completas activadas", "Full animations ON").into()
+                    },
+                    app.cfg.accent_rgb(),
+                );
+            }
+            AppAction::ToggleGpuCompositor => {
+                app.cfg.gpu_compositor = !app.cfg.gpu_compositor;
+                app.cfg.save();
+                app.settings.dirty = true;
+                app.island.show_toast(
+                    if app.cfg.gpu_compositor {
+                        tr(app.cfg.language, "Motor GPU WinRT activado (reinicia para aplicar)", "WinRT GPU enabled (restart to apply)").into()
+                    } else {
+                        tr(app.cfg.language, "Modo clásico DIB seleccionado (reinicia para aplicar)", "Legacy DIB selected (restart to apply)").into()
                     },
                     app.cfg.accent_rgb(),
                 );

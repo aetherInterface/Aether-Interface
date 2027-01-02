@@ -381,7 +381,18 @@ pub(super) fn render_ios_calendar(
             draw_text_right(gfx, d2d, &mon_short, D2D_RECT_F { left: card.right - 52.0, top: card.top + 14.0, right: card.right - pad, bottom: card.top + 30.0 }, 10.5, weight_semibold(), muted);
             draw_text_left(gfx, d2d, &format!("{}", lt.wDay), D2D_RECT_F { left: card.left + pad, top: card.top + 28.0, right: card.right - pad, bottom: card.top + 82.0 }, 42.0, weight_semibold(), primary);
             if pending.is_empty() {
-                draw_text_left(gfx, d2d, tr(cfg.language, "Sin eventos hoy", "No events today"), D2D_RECT_F { left: card.left + pad, top: card.top + 96.0, right: card.right - pad, bottom: card.top + 118.0 }, 12.0, weight_normal(), muted);
+                draw_mini_week_strip(
+                    gfx,
+                    d2d,
+                    D2D_RECT_F { left: card.left + 12.0, top: card.top + 88.0, right: card.right - 12.0, bottom: card.top + 132.0 },
+                    lt.wYear as i32,
+                    lt.wMonth as i32,
+                    lt.wDay as i32,
+                    cfg.language,
+                    primary,
+                    muted,
+                );
+                draw_text_left(gfx, d2d, tr(cfg.language, "Sin eventos hoy", "No events today"), D2D_RECT_F { left: card.left + pad, top: card.bottom - 30.0, right: card.right - pad, bottom: card.bottom - 12.0 }, 11.2, weight_medium(), muted);
             } else {
                 for (i, text) in pending.iter().take(2).enumerate() {
                     let py = card.top + 92.0 + i as f32 * 34.0;
@@ -401,7 +412,40 @@ pub(super) fn render_ios_calendar(
             }
             draw_text_left(gfx, d2d, tr(cfg.language, "PRÓXIMAMENTE", "UP NEXT"), D2D_RECT_F { left: split_x + 14.0, top: card.top + 15.0, right: card.right - pad, bottom: card.top + 31.0 }, 10.2, weight_bold(), muted);
             if pending.is_empty() {
-                draw_text_left(gfx, d2d, tr(cfg.language, "Todo despejado para hoy", "All clear for today"), D2D_RECT_F { left: split_x + 14.0, top: card.top + 48.0, right: card.right - pad, bottom: card.top + 72.0 }, 12.5, weight_normal(), muted);
+                draw_mini_week_strip(
+                    gfx,
+                    d2d,
+                    D2D_RECT_F { left: split_x + 12.0, top: card.top + 42.0, right: card.right - 12.0, bottom: card.top + 96.0 },
+                    lt.wYear as i32,
+                    lt.wMonth as i32,
+                    lt.wDay as i32,
+                    cfg.language,
+                    primary,
+                    muted,
+                );
+                let clear_pill = D2D_RECT_F {
+                    left: split_x + 14.0,
+                    top: card.bottom - 48.0,
+                    right: card.right - pad,
+                    bottom: card.bottom - 18.0,
+                };
+                if let Some(pb) = solid_brush(d2d, pill_bg) {
+                    unsafe {
+                        d2d.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT { rect: clear_pill, radiusX: 9.0, radiusY: 9.0 },
+                            &pb,
+                        );
+                    }
+                }
+                draw_text_center(
+                    gfx,
+                    d2d,
+                    tr(cfg.language, "Todo despejado para hoy", "All clear for today"),
+                    clear_pill,
+                    11.6,
+                    weight_medium(),
+                    muted,
+                );
             } else {
                 for (i, text) in pending.iter().take(4).enumerate() {
                     let py = card.top + 36.0 + i as f32 * 31.0;
@@ -555,6 +599,98 @@ pub(super) fn render_ios_calendar(
                 }
             }
         }
+    }
+}
+
+/// Computes the 7 day numbers (`Monday..=Sunday`) for the week containing `(year, month, day)`,
+/// cleanly handling month and year rollovers, paired with `is_today`.
+pub(super) fn current_week_days(year: i32, month: i32, day: i32) -> [(i32, bool); 7] {
+    let dow = weekday_monday_zero(year, month, day).clamp(0, 6);
+    let mut out = [(1, false); 7];
+    let cur_len = days_in_month(year, month).max(28);
+    let (prev_y, prev_m) = if month <= 1 { (year - 1, 12) } else { (year, month - 1) };
+    let prev_len = days_in_month(prev_y, prev_m).max(28);
+
+    for (i, slot) in out.iter_mut().enumerate() {
+        let delta = i as i32 - dow;
+        let raw = day + delta;
+        let num = if raw < 1 {
+            prev_len + raw
+        } else if raw > cur_len {
+            raw - cur_len
+        } else {
+            raw
+        };
+        *slot = (num, delta == 0);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_mini_week_strip(
+    gfx: &mut GfxContext,
+    d2d: &windows::Win32::Graphics::Direct2D::ID2D1RenderTarget,
+    rect: D2D_RECT_F,
+    year: i32,
+    month: i32,
+    day: i32,
+    lang: Language,
+    primary: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+    muted: windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F,
+) {
+    let headers = match lang {
+        Language::Es => ["L", "M", "X", "J", "V", "S", "D"],
+        Language::En => ["M", "T", "W", "T", "F", "S", "S"],
+    };
+    let days = current_week_days(year, month, day);
+    let col_w = ((rect.right - rect.left) / 7.0).max(16.0);
+    let hdr_h = 16.0;
+    let num_top = rect.top + hdr_h + 2.0;
+    let num_h = (rect.bottom - num_top).max(22.0);
+    let compact = col_w < 23.0;
+    let rad = if compact { 8.5 } else { 10.0 };
+
+    for i in 0..7 {
+        let x = rect.left + i as f32 * col_w;
+        let (num, is_today) = days[i];
+        draw_text_center(
+            gfx,
+            d2d,
+            headers[i],
+            D2D_RECT_F { left: x, top: rect.top, right: x + col_w, bottom: rect.top + hdr_h },
+            if compact { 9.2 } else { 9.8 },
+            weight_bold(),
+            if is_today { rgba(255, 69, 58, 0.96) } else { muted },
+        );
+        if is_today {
+            if let Some(tb) = solid_brush(d2d, rgba(255, 69, 58, 0.98)) {
+                unsafe {
+                    d2d.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: x + col_w * 0.5, y: num_top + num_h * 0.5 },
+                            radiusX: rad,
+                            radiusY: rad,
+                        },
+                        &tb,
+                    );
+                }
+            }
+        }
+        draw_text_center(
+            gfx,
+            d2d,
+            &format!("{num}"),
+            D2D_RECT_F { left: x, top: num_top, right: x + col_w, bottom: num_top + num_h },
+            if compact { 10.4 } else { 11.4 },
+            if is_today { weight_bold() } else { weight_medium() },
+            if is_today {
+                rgba(255, 255, 255, 0.99)
+            } else if i >= 5 {
+                muted
+            } else {
+                primary
+            },
+        );
     }
 }
 

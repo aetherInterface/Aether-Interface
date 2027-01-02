@@ -1168,10 +1168,10 @@ fn render_single_bar(
     } else {
         ctx.active_app.to_string()
     };
-    let (app_tw, _) = gfx.measure_text(&app_txt, 12.6, weight_bold());
+    let (app_tw, _) = gfx.measure_text(&app_txt, crate::design::FONT_BAR, weight_bold());
     let app_w = (app_tw + 14.0).clamp(52.0, 152.0);
-    let app_r = D2D_RECT_F { left: x, top: 3.0, right: x + app_w, bottom: BAR_H_DIP - 3.0 };
-    draw_text_center(gfx, &d2d, &app_txt, app_r, 12.6, weight_bold(), fg);
+    let app_r = D2D_RECT_F { left: x, top: 2.5, right: x + app_w, bottom: BAR_H_DIP - 2.5 };
+    draw_text_center(gfx, &d2d, &app_txt, app_r, crate::design::FONT_BAR, weight_bold(), fg);
     bar.hits.push((app_r, BarHit::AetherMenu));
     x = app_r.right + 4.0;
 
@@ -1189,13 +1189,13 @@ fn render_single_bar(
         (bar.w_dip * 0.5 - 80.0).max(360.0)
     };
     for (lbl, hit) in menus {
-        let (mw, _) = gfx.measure_text(lbl, 12.4, weight_medium());
+        let (mw, _) = gfx.measure_text(lbl, crate::design::FONT_BAR, weight_medium());
         let item_w = mw + 16.0;
         if x + item_w > left_limit {
             break;
         }
-        let mr = D2D_RECT_F { left: x, top: 3.0, right: x + item_w, bottom: BAR_H_DIP - 3.0 };
-        draw_text_center(gfx, &d2d, lbl, mr, 12.4, weight_medium(), fg_sub);
+        let mr = D2D_RECT_F { left: x, top: 2.5, right: x + item_w, bottom: BAR_H_DIP - 2.5 };
+        draw_text_center(gfx, &d2d, lbl, mr, crate::design::FONT_BAR, weight_medium(), fg_sub);
         bar.hits.push((mr, hit));
         x = mr.right + 1.0;
     }
@@ -1210,10 +1210,10 @@ fn render_single_bar(
 
     // 1. Formatted macOS Date & Clock
     let date_time = format_menubar_datetime(ctx.lt, lang);
-    let (dt_w, _) = gfx.measure_text(&date_time, 12.3, weight_semibold());
+    let (dt_w, _) = gfx.measure_text(&date_time, crate::design::FONT_BAR, weight_semibold());
     let clk_w = (dt_w + 16.0).max(108.0);
-    let clk_r = D2D_RECT_F { left: rx - clk_w, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
-    draw_text_center(gfx, &d2d, &date_time, clk_r, 12.3, weight_semibold(), fg);
+    let clk_r = D2D_RECT_F { left: rx - clk_w, top: 2.5, right: rx, bottom: BAR_H_DIP - 2.5 };
+    draw_text_center(gfx, &d2d, &date_time, clk_r, crate::design::FONT_BAR, weight_semibold(), fg);
     bar.hits.push((clk_r, BarHit::ClockDate));
     rx = clk_r.left - 4.0;
 
@@ -1221,10 +1221,10 @@ fn render_single_bar(
     if cfg.menu_bar_show_live_chips && !ctx.net.weather.city.is_empty() {
         let temp_i = cfg.display_temp(ctx.net.weather.temp_c).round() as i32;
         let wx_txt = format!("{}°", temp_i);
-        let (wx_tw, _) = gfx.measure_text(&wx_txt, 11.8, weight_semibold());
+        let (wx_tw, _) = gfx.measure_text(&wx_txt, crate::design::FONT_BAR_CHIP, weight_semibold());
         let wx_w = wx_tw + 26.0;
         if rx - wx_w > right_limit {
-            let wx_r = D2D_RECT_F { left: rx - wx_w, top: 3.0, right: rx, bottom: BAR_H_DIP - 3.0 };
+            let wx_r = D2D_RECT_F { left: rx - wx_w, top: 2.5, right: rx, bottom: BAR_H_DIP - 2.5 };
             let ic_col = if ctx.net.weather.is_day {
                 rgba(255, 204, 64, 0.96 * focus_a)
             } else {
@@ -1239,8 +1239,8 @@ fn render_single_bar(
                 gfx,
                 &d2d,
                 &wx_txt,
-                D2D_RECT_F { left: wx_r.left + 21.5, top: 3.0, right: wx_r.right - 3.0, bottom: BAR_H_DIP - 3.0 },
-                11.8,
+                D2D_RECT_F { left: wx_r.left + 21.5, top: 2.5, right: wx_r.right - 3.0, bottom: BAR_H_DIP - 2.5 },
+                crate::design::FONT_BAR_CHIP,
                 weight_semibold(),
                 fg,
             );

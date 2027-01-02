@@ -144,6 +144,8 @@ pub struct SpotlightWindow {
     sel_pill_spring: Spring1D,
     sel_pill_init: bool,
     sel_pill_moving: bool,
+    rows_reveal_at: Instant,
+    rows_animating: bool,
     last_anim: Instant,
     open_cursor_pt: POINT,
     mouse_hover_unlocked: bool,
@@ -226,6 +228,8 @@ impl SpotlightWindow {
                 sel_pill_spring: Spring1D::new(0.0),
                 sel_pill_init: false,
                 sel_pill_moving: false,
+                rows_reveal_at: Instant::now() - std::time::Duration::from_secs(5),
+                rows_animating: false,
                 last_anim: Instant::now(),
                 open_cursor_pt: POINT::default(),
                 mouse_hover_unlocked: false,
@@ -302,6 +306,7 @@ impl SpotlightWindow {
             || self.alpha_spring.is_moving(SpringConfig::SCALAR_FAST)
             || self.slide_spring.is_moving(cfg)
             || self.sel_pill_moving
+            || self.rows_animating
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -368,15 +373,23 @@ impl SpotlightWindow {
         // Capture live screen directly behind Spotlight BEFORE ShowWindow -> zero flicker, crystal-clear Liquid Glass!
         let was_closing = self.visible && self.closing;
         if !was_closing {
-            self.backdrop_pixels = capture_screen_region_blurred(
-                windows::Win32::Foundation::RECT {
-                    left: x,
-                    top: y,
-                    right: x + self.w_px as i32,
-                    bottom: y + self.h_px as i32,
-                },
-                cfg.glass_blur,
-            );
+            let live_bg = self.surface.as_ref().is_some_and(|s| s.has_live_backdrop());
+            self.backdrop_pixels = if live_bg {
+                None
+            } else {
+                capture_screen_region_blurred(
+                    windows::Win32::Foundation::RECT {
+                        left: x,
+                        top: y,
+                        right: x + self.w_px as i32,
+                        bottom: y + self.h_px as i32,
+                    },
+                    cfg.glass_blur,
+                )
+            };
+            if let Some(s) = self.surface.as_ref() {
+                s.start_compositor_scale_spring(0.955, 1.0);
+            }
             self.alpha_spring.snap(0.06);
             self.slide_spring.snap(-16.0);
         }
@@ -387,6 +400,8 @@ impl SpotlightWindow {
         self.closing = false;
         self.sel_pill_init = false;
         self.sel_pill_moving = false;
+        self.rows_reveal_at = Instant::now();
+        self.rows_animating = !crate::motion::reduce_motion();
         self.last_anim = Instant::now();
         self.mouse_hover_unlocked = false;
         unsafe { let _ = GetCursorPos(&mut self.open_cursor_pt); }
@@ -413,7 +428,8 @@ impl SpotlightWindow {
         }
         self.user_files.clear();
         self.file_search.request(None);
-        if self.surface.is_some() {
+        if let Some(s) = self.surface.as_ref() {
+            s.start_compositor_scale_spring(1.0, 0.965);
             self.closing = true;
             self.alpha_spring.set_target(0.0);
             self.slide_spring.set_target(-14.0);
@@ -1347,6 +1363,9 @@ impl SpotlightWindow {
                 self.dirty = true;
             }
         }
+        if self.rows_animating {
+            self.dirty = true;
+        }
         let cur_y = self.anchor_y + (self.slide_spring.pos * self.dpi_scale).round() as i32;
         let alpha_u8 = (self.alpha_spring.pos.clamp(0.05, 1.0) * 255.0).round() as u8;
         if !self.dirty {
@@ -1358,6 +1377,7 @@ impl SpotlightWindow {
             return;
         }
         self.dirty = false;
+        self.rows_animating = false;
         self.row_rects.clear();
         self.chip_rects.clear();
         self.pin_btn_rect = None;
@@ -1636,15 +1656,29 @@ impl SpotlightWindow {
             draw_liquid_glass_rim(&d2d, glide_row, 14.0, 0.52, 0.16, 0.28, 1.0);
         }
         let mut y = list_top + 7.0;
+        let row_elapsed = self.rows_reveal_at.elapsed().as_secs_f32();
+        let mut any_row_anim = false;
         for (i, res) in self.results.iter().enumerate() {
+            let rp = crate::motion::staggered_progress(row_elapsed, i, 0.012, 0.09, 0.19);
+            if rp < 0.999 {
+                any_row_anim = true;
+            }
+            let rdy = (1.0 - rp) * 7.0;
             let row = D2D_RECT_F {
+                left: card.left + 10.0,
+                top: y + rdy,
+                right: list_right,
+                bottom: y + rdy + row_h - 4.0,
+            };
+            self.row_rects.push(D2D_RECT_F {
                 left: card.left + 10.0,
                 top: y,
                 right: list_right,
                 bottom: y + row_h - 4.0,
-            };
-            self.row_rects.push(row);
+            });
             let sel = i == self.selected;
+            let row_fg = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: fg.a * rp, ..fg };
+            let row_fg_sub = windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F { a: fg_sub.a * rp, ..fg_sub };
 
             // Left Icon (32x32 real app icon or colored action badge)
             let icon_r = D2D_RECT_F {
@@ -1658,7 +1692,7 @@ impl SpotlightWindow {
                 | SpotlightKind::Window { icon, .. }
                 | SpotlightKind::File { path: icon } => {
                     if let Some(bmp) = self.icon_cache.get(icon) {
-                        draw_fast_bitmap(&d2d, bmp, icon_r, 1.0);
+                        draw_fast_bitmap(&d2d, bmp, icon_r, rp);
                     } else {
                         draw_fallback_app_icon(
                             gfx,
@@ -1666,33 +1700,33 @@ impl SpotlightWindow {
                             icon_r,
                             8.0,
                             &res.title,
-                            rgba(res.accent[0], res.accent[1], res.accent[2], 0.94),
+                            rgba(res.accent[0], res.accent[1], res.accent[2], 0.94 * rp),
                         );
                     }
                 }
                 SpotlightKind::ColorSwatch(_, [r, g, b]) => {
-                    if let Some(cb) = solid_brush(&d2d, rgba(*r, *g, *b, 1.0)) {
+                    if let Some(cb) = solid_brush(&d2d, rgba(*r, *g, *b, rp)) {
                         unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &cb); }
                     }
-                    if let Some(bd) = solid_brush(&d2d, rgba(255, 255, 255, 0.65)) {
+                    if let Some(bd) = solid_brush(&d2d, rgba(255, 255, 255, 0.65 * rp)) {
                         unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &bd, 1.2, None); }
                     }
                 }
                 SpotlightKind::Emoji { glyph, .. } => {
-                    if let Some(ib) = solid_brush(&d2d, rgba(255, 255, 255, 0.08)) {
+                    if let Some(ib) = solid_brush(&d2d, rgba(255, 255, 255, 0.08 * rp)) {
                         unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &ib); }
                     }
-                    draw_text_center(gfx, &d2d, glyph, icon_r, 18.0, weight_normal(), fg);
+                    draw_text_center(gfx, &d2d, glyph, icon_r, 18.0, weight_normal(), row_fg);
                 }
                 _ => {
                     let [r, g, b] = res.accent;
-                    if let Some(ib) = solid_brush(&d2d, rgba(r, g, b, 0.24)) {
+                    if let Some(ib) = solid_brush(&d2d, rgba(r, g, b, 0.24 * rp)) {
                         unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &ib); }
                     }
-                    if let Some(ibd) = solid_brush(&d2d, rgba(r, g, b, 0.55)) {
+                    if let Some(ibd) = solid_brush(&d2d, rgba(r, g, b, 0.55 * rp)) {
                         unsafe { d2d.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: icon_r, radiusX: 9.0, radiusY: 9.0 }, &ibd, 1.0, None); }
                     }
-                    draw_text_center(gfx, &d2d, &res.badge, icon_r, 9.2, weight_bold(), rgba(r, g, b, 1.0));
+                    draw_text_center(gfx, &d2d, &res.badge, icon_r, 9.2, weight_bold(), rgba(r, g, b, rp));
                 }
             }
 
@@ -1703,7 +1737,7 @@ impl SpotlightWindow {
                 D2D_RECT_F { left: icon_r.right + 12.0, top: row.top + 5.0, right: row.right - 64.0, bottom: row.top + 27.0 },
                 13.6,
                 weight_semibold(),
-                fg,
+                row_fg,
             );
             draw_text_left(
                 gfx,
@@ -1712,7 +1746,7 @@ impl SpotlightWindow {
                 D2D_RECT_F { left: icon_r.right + 12.0, top: row.top + 25.0, right: row.right - 64.0, bottom: row.bottom - 3.0 },
                 10.8,
                 weight_normal(),
-                if sel { fg } else { fg_sub },
+                if sel { row_fg } else { row_fg_sub },
             );
 
             draw_text_right(
@@ -1722,11 +1756,12 @@ impl SpotlightWindow {
                 D2D_RECT_F { left: row.right - 62.0, top: row.top, right: row.right - 10.0, bottom: row.bottom },
                 if sel { 12.5 } else { 10.0 },
                 weight_semibold(),
-                if sel { rgba(142, 202, 255, 0.98) } else { fg_sub },
+                if sel { rgba(142, 202, 255, 0.98 * rp) } else { row_fg_sub },
             );
 
             y += row_h;
         }
+        self.rows_animating = any_row_anim;
 
         // 3b. Right-Side Live macOS 26 Quick-Look Preview Pane!
         if let Some(sel_res) = self.results.get(self.selected) {
@@ -1958,14 +1993,48 @@ impl SpotlightWindow {
             }
         }
 
-        // 4. Footer Hint Strip
+        // 4. Footer Hint Strip with crisp divider and generous horizontal breathing room
+        if let Some(fdiv) = solid_brush(&d2d, crate::design::SurfaceTokens::for_theme(light).divider) {
+            unsafe {
+                d2d.DrawLine(
+                    D2D_POINT_2F { x: card.left + 20.0, y: card.bottom - footer_h },
+                    D2D_POINT_2F { x: card.right - 20.0, y: card.bottom - footer_h },
+                    &fdiv,
+                    0.8,
+                    None,
+                );
+            }
+        }
         draw_text_left(
             gfx,
             &d2d,
-            tr(cfg.language, "archivos nombre · recientes · Mayús+Enter vista previa · Ctrl+V pegar", "files name · recent files · Shift+Enter preview · Ctrl+V paste"),
-            D2D_RECT_F { left: card.left + 16.0, top: card.bottom - footer_h, right: card.right - 16.0, bottom: card.bottom - 2.0 },
-            9.9,
+            tr(
+                cfg.language,
+                "archivos <nombre>  ·  recientes  ·  Mayús+↵ vista previa  ·  Ctrl+V pegar",
+                "files <name>  ·  recent  ·  Shift+↵ preview  ·  Ctrl+V paste",
+            ),
+            D2D_RECT_F {
+                left: card.left + 20.0,
+                top: card.bottom - footer_h + 1.0,
+                right: card.right - 108.0,
+                bottom: card.bottom - 3.0,
+            },
+            10.2,
             weight_medium(),
+            fg_sub,
+        );
+        draw_text_right(
+            gfx,
+            &d2d,
+            tr(cfg.language, "Esc cerrar", "Esc close"),
+            D2D_RECT_F {
+                left: card.right - 104.0,
+                top: card.bottom - footer_h + 1.0,
+                right: card.right - 20.0,
+                bottom: card.bottom - 3.0,
+            },
+            10.0,
+            weight_semibold(),
             fg_sub,
         );
 

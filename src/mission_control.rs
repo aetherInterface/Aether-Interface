@@ -236,9 +236,17 @@ impl MissionControlWindow {
         }
 
         if !was_closing {
-            // Capture live desktop & open apps BEFORE revealing Mission Control for real optical frosted backdrop!
+            // Skip CPU screen capture when live GPU HostBackdropBrush is active (0.0 ms open!)
             self.backdrop_bmp = None;
-            self.backdrop_pixels = capture_screen_region_blurred(mon, 0.72);
+            let live_bg = self.surface.as_ref().is_some_and(|s| s.has_live_backdrop());
+            self.backdrop_pixels = if live_bg {
+                None
+            } else {
+                capture_screen_region_blurred(mon, 0.72)
+            };
+            if let Some(s) = self.surface.as_ref() {
+                s.start_compositor_scale_spring(0.975, 1.0);
+            }
             self.alpha_spring.snap(0.08);
         }
         self.alpha_spring.set_target(1.0);

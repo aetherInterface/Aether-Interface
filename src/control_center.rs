@@ -38,7 +38,7 @@ use crate::icons_vec::{
 };
 use crate::liquid_glass::{
     capture_screen_region_blurred, draw_liquid_glass_capsule, draw_liquid_glass_orb,
-    map_window_backdrop_src,
+    draw_live_gpu_glass_capsule, map_window_backdrop_src,
 };
 use crate::media_audio::{
     short_audio_device_label, AudioCommand, LiveSystemState, MediaAudioService,
@@ -587,14 +587,22 @@ impl ControlCenterWindow {
         self.backdrop_win_h_dip = cap_h_dip;
         if !was_closing {
             self.backdrop_bmp = None;
-            let cap_h_px = (cap_h_dip * self.dpi_scale).round() as i32;
-            let cap_rc = RECT {
-                left: self.anchor_x,
-                top: self.anchor_y,
-                right: self.anchor_x + self.w_px as i32,
-                bottom: self.anchor_y + cap_h_px,
-            };
-            self.backdrop_pixels = capture_screen_region_blurred(cap_rc, cfg.glass_blur);
+            let live_bg = self.surface.as_ref().is_some_and(|s| s.has_live_backdrop());
+            if live_bg {
+                self.backdrop_pixels = None;
+            } else {
+                let cap_h_px = (cap_h_dip * self.dpi_scale).round() as i32;
+                let cap_rc = RECT {
+                    left: self.anchor_x,
+                    top: self.anchor_y,
+                    right: self.anchor_x + self.w_px as i32,
+                    bottom: self.anchor_y + cap_h_px,
+                };
+                self.backdrop_pixels = capture_screen_region_blurred(cap_rc, cfg.glass_blur);
+            }
+            if let Some(s) = self.surface.as_ref() {
+                s.start_compositor_scale_spring(0.95, 1.0);
+            }
         }
 
         self.visible = true;
@@ -832,9 +840,22 @@ impl ControlCenterWindow {
             }
         }
 
-        let d2d = {
+        let ox = SHADOW_PAD;
+        let oy = SHADOW_PAD;
+        let tray_r = D2D_RECT_F {
+            left: ox - 10.0,
+            top: oy - 10.0,
+            right: ox + PANEL_W + 10.0,
+            bottom: oy + self.panel_h + 10.0,
+        };
+
+        let (d2d, live_bg) = {
             let s = self.surface.as_ref().unwrap();
-            s.begin_draw()
+            let live_bg = s.has_live_backdrop();
+            if live_bg {
+                s.set_live_backdrop(tray_r, 30.0, true);
+            }
+            (s.begin_draw(), live_bg)
         };
 
         let lang = cfg.language;
@@ -846,6 +867,20 @@ impl ControlCenterWindow {
         let fg_sub = if light { rgba(18, 22, 34, 0.56) } else { rgba(255, 255, 255, 0.58) };
         let _ = keep_awake;
 
+        if live_bg {
+            draw_live_gpu_glass_capsule(
+                gfx,
+                &d2d,
+                tray_r,
+                30.0,
+                (glass_op + 0.16).clamp(0.46, 0.80),
+                light,
+                accent,
+                None,
+                false,
+            );
+        }
+
         let win_w_dip = PANEL_W + SHADOW_PAD * 2.0;
         let cap_h_dip = self.backdrop_win_h_dip;
         let bmp_dims = self.backdrop_pixels.as_ref().map(|(w, h, _)| (*w as f32, *h as f32));
@@ -855,8 +890,6 @@ impl ControlCenterWindow {
             Some((bmp, map_window_backdrop_src(r, win_w_dip, cap_h_dip, bw, bh)))
         };
 
-        let ox = SHADOW_PAD;
-        let oy = SHADOW_PAD;
         let gap = 10.0;
 
         // ── ROW 1: Left Stacked Detached Bluetooth + Wi-Fi Pills & Right 2×2 Now Playing Glass Squircle ──

@@ -181,6 +181,7 @@ enum ControlAction {
 
     ToggleAutoUpdates,
     ToggleReduceMotion,
+    ToggleGpuCompositor,
     TogglePerfHud,
     CheckUpdates,
     InstallUpdate,
@@ -401,6 +402,9 @@ impl SettingsWindow {
                 self.y_px = mon.top + ((mon.bottom - mon.top) - self.h_px as i32) / 2;
                 self.alpha_spring.snap(0.06);
                 self.slide_spring.snap(16.0);
+                if let Some(s) = self.surface.as_ref() {
+                    s.start_compositor_scale_spring(0.96, 1.0);
+                }
             }
             self.alpha_spring.set_target(1.0);
             self.slide_spring.set_target(0.0);
@@ -431,7 +435,8 @@ impl SettingsWindow {
         self.focused_field = None;
         self.mouse_local = None;
         self.last_hovered_idx = None;
-        if self.surface.is_some() {
+        if let Some(s) = self.surface.as_ref() {
+            s.start_compositor_scale_spring(1.0, 0.97);
             self.closing = true;
             self.alpha_spring.set_target(0.0);
             self.slide_spring.set_target(14.0);
@@ -853,13 +858,16 @@ impl SettingsWindow {
                 );
             }
         }
+        let engine_hdr = if perf_hov {
+            tr(lang, "COPIAR DIAGNÓSTICO", "COPY DIAGNOSTICS").to_string()
+        } else if gfx.has_gpu_compositor() {
+            format!("V7 WINRT GPU · {:.0} HZ", crate::motion::refresh_hz())
+        } else {
+            format!("V7 DIB · {:.0} HZ", crate::motion::refresh_hz())
+        };
         draw_text_left(
             gfx, &d2d,
-            if perf_hov {
-                tr(lang, "COPIAR DIAGNÓSTICO", "COPY DIAGNOSTICS")
-            } else {
-                tr(lang, "V6.0 QUANTUM · 240 HZ", "V6.0 QUANTUM · 240 HZ")
-            },
+            &engine_hdr,
             D2D_RECT_F { left: perf.left + 22.0, top: perf.top + 7.5, right: perf.right - 10.0, bottom: perf.top + 22.0 },
             9.2, weight_bold(),
             if perf_hov { rgba(ar, ag, ab, 0.98) } else { rgba(255, 255, 255, 0.52) },
@@ -1533,6 +1541,9 @@ impl SettingsWindow {
                         }
                         ControlAction::ToggleReduceMotion => {
                             actions.push(AppAction::ToggleReduceMotion);
+                        }
+                        ControlAction::ToggleGpuCompositor => {
+                            actions.push(AppAction::ToggleGpuCompositor);
                         }
                         ControlAction::TogglePerfHud => {
                             actions.push(AppAction::TogglePerfHud);

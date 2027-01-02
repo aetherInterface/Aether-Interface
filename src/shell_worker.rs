@@ -17,9 +17,9 @@ use crate::shell::{
     should_dock_auto_hide_on_monitor, AppEntry,
 };
 
-const FAST_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const DOCK_POLL_INTERVAL: Duration = Duration::from_millis(900);
-const TRASH_POLL_INTERVAL: Duration = Duration::from_secs(4);
+const FAST_POLL_INTERVAL: Duration = Duration::from_millis(300);
+const DOCK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+const TRASH_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct ShellWorkerConfig {

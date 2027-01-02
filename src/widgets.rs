@@ -1525,12 +1525,11 @@ impl WidgetManager {
         let mut sx = x.clamp(vbounds.left, (vbounds.right - w).max(vbounds.left));
         let mut sy = y.clamp(mon.top, (mon.bottom - h).max(mon.top));
 
-        // 12px magnetic grid aligned relative to the active monitor's origin (works cleanly with negative/secondary coords!)
-        sx = mon.left + ((sx - mon.left).div_euclid(12) * 12);
-        sy = mon.top + ((sy - mon.top).div_euclid(12) * 12);
+        // 4px micro-grid aligned relative to the active monitor's origin (preserves exact 16px card gaps!)
+        sx = mon.left + ((sx - mon.left).div_euclid(4) * 4);
+        sy = mon.top + ((sy - mon.top).div_euclid(4) * 4);
 
         const SNAP: i32 = 14;
-        const GAP: i32 = 12;
         let mut snapped = false;
         // Snap gently to 24px Apple desktop outer margins on ANY monitor!
         if (sx - (mon.left + 24)).abs() <= SNAP {
@@ -1540,8 +1539,8 @@ impl WidgetManager {
             sx = mon.right - 24 - w;
             snapped = true;
         }
-        if (sy - (mon.top + 24)).abs() <= SNAP {
-            sy = mon.top + 24;
+        if (sy - (mon.top + 36)).abs() <= SNAP {
+            sy = mon.top + 36;
             snapped = true;
         } else if ((sy + h) - (mon.bottom - 24)).abs() <= SNAP {
             sy = mon.bottom - 24 - h;
@@ -1557,6 +1556,7 @@ impl WidgetManager {
             let ox = other.x_px;
             let oy = other.y_px;
             let pad2 = (SHADOW_PAD * 2.0 * other.dpi_scale).round() as i32;
+            let gap = (crate::design::WIDGET_CARD_GAP_DIP * other.dpi_scale).round() as i32;
 
             if (sx - ox).abs() <= SNAP {
                 sx = ox;
@@ -1564,11 +1564,11 @@ impl WidgetManager {
             } else if ((sx + w) - (ox + ow)).abs() <= SNAP {
                 sx = ox + ow - w;
                 snapped = true;
-            } else if (sx - (ox + ow - pad2 + GAP)).abs() <= SNAP {
-                sx = ox + ow - pad2 + GAP;
+            } else if (sx - (ox + ow - pad2 + gap)).abs() <= SNAP {
+                sx = ox + ow - pad2 + gap;
                 snapped = true;
-            } else if ((sx + w - pad2 + GAP) - ox).abs() <= SNAP {
-                sx = ox - w + pad2 - GAP;
+            } else if ((sx + w - pad2 + gap) - ox).abs() <= SNAP {
+                sx = ox - w + pad2 - gap;
                 snapped = true;
             }
 
@@ -1578,11 +1578,11 @@ impl WidgetManager {
             } else if ((sy + h) - (oy + oh)).abs() <= SNAP {
                 sy = oy + oh - h;
                 snapped = true;
-            } else if (sy - (oy + oh - pad2 + GAP)).abs() <= SNAP {
-                sy = oy + oh - pad2 + GAP;
+            } else if (sy - (oy + oh - pad2 + gap)).abs() <= SNAP {
+                sy = oy + oh - pad2 + gap;
                 snapped = true;
-            } else if ((sy + h - pad2 + GAP) - oy).abs() <= SNAP {
-                sy = oy - h + pad2 - GAP;
+            } else if ((sy + h - pad2 + gap) - oy).abs() <= SNAP {
+                sy = oy - h + pad2 - gap;
                 snapped = true;
             }
         }
@@ -1812,6 +1812,9 @@ mod tests {
         assert_eq!(weekday_monday_zero(2026, 12, 20), 6);
         // 2026-01-01 is Thursday => 3
         assert_eq!(weekday_monday_zero(2026, 1, 1), 3);
+        // 2027-01-02 (Saturday) week spans Dec 28..31 and Jan 1..3
+        let wk = render::current_week_days(2027, 1, 2);
+        assert_eq!(wk, [(28, false), (29, false), (30, false), (31, false), (1, false), (2, true), (3, false)]);
     }
 
     #[test]

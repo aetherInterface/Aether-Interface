@@ -8,6 +8,7 @@ mod diagnostics;
 mod context_menu;
 mod control_center;
 mod dates;
+mod design;
 mod desktop_icons;
 mod dock;
 mod dock_preview;

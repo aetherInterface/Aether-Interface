@@ -484,6 +484,14 @@ impl DCompSurface {
         }
     }
 
+    /// Fires a hardware `dwm.exe` 240 Hz scale spring (`from_scale -> to_scale`) centered on this
+    /// surface. Safe no-op on Legacy DIB surfaces and snaps cleanly when Reduce Motion is enabled.
+    pub fn start_compositor_scale_spring(&self, from_scale: f32, to_scale: f32) {
+        if let SurfaceBackend::WinRtGpu(gpu) = &self.backend {
+            gpu.start_compositor_scale_spring(from_scale, to_scale);
+        }
+    }
+
     pub fn resize_if_needed(
         &mut self,
         width_px: u32,
@@ -1282,29 +1290,29 @@ pub fn draw_glass_card(
                 rgba(36, 44, 68, 0.34),
                 rgba(14, 18, 30, 0.44),
                 rgba(240, 250, 255, 0.46),
-                rgba(255, 255, 255, 0.22),
-                rgba(240, 250, 255, 0.68),
+                rgba(255, 255, 255, 0.13),
+                rgba(240, 250, 255, 0.54),
             ),
             WidgetStyle::Glass => (
-                rgba(30, 34, 48, 0.78),
-                rgba(15, 17, 27, 0.86),
+                rgba(28, 32, 46, 0.78),
+                rgba(14, 16, 26, 0.87),
                 rgba(255, 255, 255, 0.19),
-                rgba(255, 255, 255, 0.11),
-                rgba(255, 255, 255, 0.30),
+                rgba(255, 255, 255, 0.07),
+                rgba(255, 255, 255, 0.26),
             ),
             WidgetStyle::Dark => (
                 rgba(16, 17, 23, 0.96),
                 rgba(9, 10, 14, 0.98),
                 rgba(255, 255, 255, 0.13),
-                rgba(255, 255, 255, 0.06),
-                rgba(255, 255, 255, 0.18),
+                rgba(255, 255, 255, 0.04),
+                rgba(255, 255, 255, 0.16),
             ),
             WidgetStyle::Light => (
                 rgba(248, 250, 254, 0.90),
                 rgba(228, 233, 244, 0.92),
                 rgba(255, 255, 255, 0.82),
-                rgba(255, 255, 255, 0.52),
-                rgba(255, 255, 255, 0.95),
+                rgba(255, 255, 255, 0.32),
+                rgba(255, 255, 255, 0.88),
             ),
         }
     };
@@ -1317,7 +1325,7 @@ pub fn draw_glass_card(
     if let Some(bg) = linear_gradient_brush(
         d2d,
         D2D_POINT_2F { x: rect.left, y: rect.top },
-        D2D_POINT_2F { x: rect.right * 0.35 + rect.left * 0.65, y: rect.bottom },
+        D2D_POINT_2F { x: rect.right * 0.28 + rect.left * 0.72, y: rect.bottom },
         top_c,
         bot_c,
     ) {
@@ -1326,27 +1334,17 @@ pub fn draw_glass_card(
         }
     }
 
-    // Subtle upper liquid-glass specular sheen
-    let sheen_rect = D2D_RECT_F {
-        left: rect.left + 1.0,
-        top: rect.top + 1.0,
-        right: rect.right - 1.0,
-        bottom: rect.top + (rect.bottom - rect.top).min(46.0),
-    };
+    // Continuous top-edge ambient optical wash over the exact card geometry (zero visible inner seam!)
+    let card_h = (rect.bottom - rect.top).max(1.0);
     if let Some(sheen) = linear_gradient_brush(
         d2d,
-        D2D_POINT_2F { x: sheen_rect.left, y: sheen_rect.top },
-        D2D_POINT_2F { x: sheen_rect.left, y: sheen_rect.bottom },
+        D2D_POINT_2F { x: rect.left, y: rect.top },
+        D2D_POINT_2F { x: rect.left, y: rect.top + (card_h * 0.42).min(68.0) },
         spec_c,
         rgba(255, 255, 255, 0.0),
     ) {
-        let srr = D2D1_ROUNDED_RECT {
-            rect: sheen_rect,
-            radiusX: (radius - 1.0).max(2.0),
-            radiusY: (radius - 1.0).max(2.0),
-        };
         unsafe {
-            d2d.FillRoundedRectangle(&srr, &sheen);
+            d2d.FillRoundedRectangle(&rr, &sheen);
         }
     }
 

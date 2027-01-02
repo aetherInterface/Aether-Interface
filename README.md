@@ -1,6 +1,6 @@
-# Aether Interface Pro (v6.0.0 — Quantum Multi-Monitor & macOS 26 Tahoe Liquid Glass)
+# Aether Interface Pro (v7.0.0 — Windows.UI.Composition GPU, Live HostBackdropBrush & 240 Hz Choreography)
 
-Entorno de escritorio nativo a **240 Hz** para **Windows 10 y Windows 11** en Rust + Direct2D: motor óptico **Liquid Glass** en tiempo real, **Barra de Menú macOS Tahoe en todos los monitores** con chips en vivo (Música, Clima, CPU/GPU y alerta de micrófono), **Fluid Dock multimonitor** con vistas previas GPU y 4 estilos de iconos (`Original`, `Oscuro`, `Transparente`, `Tintado`), **Isla Dinámica** con mezclador WASAPI por app, **Centro de Control**, **Spotlight**, **Mission Control**, **Quick Look**, pantalla de bloqueo estilo iPhone multimonitor, 13 widgets iOS y asistente por voz local.
+Entorno de escritorio nativo a **240 Hz** para **Windows 10 y Windows 11** en Rust + **Windows.UI.Composition (WinRT GPU)** + Direct2D 1.1: desenfoque real en tiempo real (`HostBackdropBrush` con Gaussian Blur + Vibrancy en GPU), muelles nativos de escala en `dwm.exe`, enumeración del shell en hilo de fondo sin tirones (`ShellWorker`), **Barra de Menú macOS Tahoe en todos los monitores** con chips en vivo (Música, Clima, CPU/GPU y alerta de micrófono), **Fluid Dock multimonitor** con vistas previas GPU y 4 estilos de iconos (`Original`, `Oscuro`, `Transparente`, `Tintado`), **Isla Dinámica** con morph continuo y mezclador WASAPI por app, **Centro de Control**, **Spotlight**, **Mission Control**, **Quick Look**, **Perf HUD** en tiempo real (`Ctrl + Alt + Shift + F`), pantalla de bloqueo estilo iPhone multimonitor, 13 widgets iOS y asistente por voz local.
 
 ## Instalación y Actualización Automática
 
@@ -26,6 +26,7 @@ Descarga el instalador `.msi` desde [GitHub Releases](https://github.com/aetherI
 | `Ctrl + Alt + T` | Mostrar / ocultar barra de tareas de Windows |
 | `Ctrl + Alt + W` | Mostrar / ocultar Widgets iPhone |
 | `Ctrl + Alt + I` | Expandir / contraer Isla Dinámica |
+| `Ctrl + Alt + Shift + F` | Perf HUD en vivo (Hz, p50/p99, UI p99, Drop %, RAM/CPU) |
 
 ## Restauración Segura de Windows
 

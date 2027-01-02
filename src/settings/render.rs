@@ -1292,9 +1292,9 @@ impl SettingsWindow {
             D2D_RECT_F { left: c.left + (ubw + ugap) * 2.0, top: uy, right: c.left + ubw * 3.0 + ugap * 2.0, bottom: uy + 33.0 },
             Some(if cfg.clipboard_history_enabled { [48, 209, 88] } else { [142, 150, 168] }),
             if cfg.clipboard_history_enabled {
-                tr(lang, "Portapapeles: ON", "Clipboard: ON")
+                tr(lang, "Historial: ON", "Clipboard: ON")
             } else {
-                tr(lang, "Portapapeles: OFF", "Clipboard: OFF")
+                tr(lang, "Historial: OFF", "Clipboard: OFF")
             },
             ControlAction::ToggleClipboardHistory,
         );
@@ -2335,15 +2335,15 @@ impl SettingsWindow {
         let tx = logo.right + 18.0;
         draw_text_left(
             gfx, d2d, "Aether Interface Pro",
-            D2D_RECT_F { left: tx, top: y + 20.0, right: c.right - 120.0, bottom: y + 44.0 },
+            D2D_RECT_F { left: tx, top: y + 20.0, right: c.right - 138.0, bottom: y + 44.0 },
             17.5, weight_bold(), rgba(255, 255, 255, 0.98),
         );
-        // Installed version pill
-        let ver_r = D2D_RECT_F { left: c.right - 104.0, top: y + 22.0, right: c.right - 20.0, bottom: y + 44.0 };
+        // Installed version pill (sized generously for SemVer beta & stable tags)
+        let ver_r = D2D_RECT_F { left: c.right - 130.0, top: y + 22.0, right: c.right - 20.0, bottom: y + 44.0 };
         if let Some(vb) = solid_brush(d2d, rgba(ar, ag, ab, 0.24)) {
             unsafe { d2d.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ver_r, radiusX: 8.0, radiusY: 8.0 }, &vb); }
         }
-        draw_text_center(gfx, d2d, &format!("v{}", CURRENT_VERSION), ver_r, 11.2, weight_bold(), rgba(255, 255, 255, 0.96));
+        draw_text_center(gfx, d2d, &format!("v{}", CURRENT_VERSION), ver_r, 10.8, weight_bold(), rgba(255, 255, 255, 0.96));
 
         let (status_txt, status_col) = match status {
             UpdateStatus::Idle => (
@@ -2444,7 +2444,7 @@ impl SettingsWindow {
         y += hero_h + 14.0;
 
         // 2. Release Notes / Distribution Guide Card
-        let notes_h = 114.0;
+        let notes_h = 98.0;
         self.draw_group_box(d2d, c.left, y, w, notes_h);
         draw_text_left(
             gfx, d2d,
@@ -2471,8 +2471,8 @@ impl SettingsWindow {
         );
         y += notes_h + 14.0;
 
-        // 3. Auto-Check Toggle + Reduce Motion + Editable Update Feed URL Card
-        self.draw_group_box(d2d, c.left, y, w, 158.0);
+        // 3. Auto-Check Toggle + Reduce Motion + GPU Compositor Engine + Editable Update Feed URL Card
+        self.draw_group_box(d2d, c.left, y, w, 204.0);
         let gy0 = self.draw_toggle_in_group(
             gfx, d2d, c.left, y, w,
             tr(lang, "Buscar actualizaciones automáticamente al iniciar", "Automatically check for updates on startup"),
@@ -2481,12 +2481,33 @@ impl SettingsWindow {
             ControlAction::ToggleAutoUpdates,
             false,
         );
-        let gy = self.draw_toggle_in_group(
+        let gy1 = self.draw_toggle_in_group(
             gfx, d2d, c.left, gy0, w,
             tr(lang, "Reducir movimiento (accesibilidad y ahorro)", "Reduce Motion (calm instant transitions)"),
             "",
             cfg.reduce_motion,
             ControlAction::ToggleReduceMotion,
+            true,
+        );
+        let gpu_sub = if gfx.has_gpu_compositor() && gfx.has_live_blur() {
+            if cfg.gpu_compositor {
+                tr(lang, "Activo: WinRT GPU · Cristal en vivo HostBackdropBrush", "Active: WinRT GPU · Live HostBackdropBrush glass")
+            } else {
+                tr(lang, "Se cambiará a modo clásico DIB al reiniciar Aether", "Will switch to Legacy DIB on next Aether restart")
+            }
+        } else if gfx.has_gpu_compositor() {
+            tr(lang, "Activo: WinRT GPU (sin blur de fondo en vivo)", "Active: WinRT GPU (without live host backdrop blur)")
+        } else if cfg.gpu_compositor {
+            tr(lang, "Se activará WinRT GPU al reiniciar Aether", "WinRT GPU will activate on next Aether restart")
+        } else {
+            tr(lang, "Activo: Clásico DIB (compatibilidad universal)", "Active: Legacy DIB (universal fallback)")
+        };
+        let gy = self.draw_toggle_in_group(
+            gfx, d2d, c.left, gy1, w,
+            tr(lang, "Motor GPU (Windows.UI.Composition)", "GPU Compositor (Windows.UI.Composition)"),
+            gpu_sub,
+            cfg.gpu_compositor,
+            ControlAction::ToggleGpuCompositor,
             true,
         );
         self.draw_row_divider(d2d, c.left, gy, w);
