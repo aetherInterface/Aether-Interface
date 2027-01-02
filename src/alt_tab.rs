@@ -96,8 +96,7 @@ pub struct AltTabSwitcher {
 
     windows: Vec<OpenWindowInfo>,
     selected: usize,
-    sel_anim_x: f32,
-    sel_anim_y: f32,
+    sel_anim: crate::spring::Spring2D,
     sel_anim_init: bool,
     mouse_local: Option<(f32, f32)>,
     open_cursor_screen: Option<(i32, i32)>,
@@ -177,8 +176,7 @@ impl AltTabSwitcher {
                 manual_preview: false,
                 windows: Vec::new(),
                 selected: 0,
-                sel_anim_x: 0.0,
-                sel_anim_y: 0.0,
+                sel_anim: crate::spring::Spring2D::new(0.0, 0.0),
                 sel_anim_init: false,
                 mouse_local: None,
                 open_cursor_screen: None,
@@ -203,7 +201,9 @@ impl AltTabSwitcher {
             return true;
         }
         let (tx, ty) = self.tile_origin(self.selected);
-        (tx - self.sel_anim_x).abs() > 0.4 || (ty - self.sel_anim_y).abs() > 0.4
+        self.sel_anim.is_moving(crate::spring::SpringConfig::PILL_GLIDE)
+            || (tx - self.sel_anim.x.pos).abs() > 0.4
+            || (ty - self.sel_anim.y.pos).abs() > 0.4
     }
 
     fn lock_mouse_hover_to_cursor(&mut self) {
@@ -622,16 +622,12 @@ impl AltTabSwitcher {
             }
         }
 
-        let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_anim)
-            .as_secs_f32()
-            .clamp(0.001, 0.033);
-        self.last_anim = now;
+        let dt = crate::motion::frame_dt();
+        self.last_anim = Instant::now();
 
         let mut fade_moved = false;
         if self.fade_alpha < 0.995 {
-            self.fade_alpha += (1.0 - self.fade_alpha) * (1.0 - (-28.0 * dt).exp());
+            self.fade_alpha = crate::motion::approach(self.fade_alpha, 1.0, 28.0, dt);
             if self.fade_alpha >= 0.995 {
                 self.fade_alpha = 1.0;
             }
@@ -640,17 +636,13 @@ impl AltTabSwitcher {
 
         let (tx, ty) = self.tile_origin(self.selected);
         if !self.sel_anim_init {
-            self.sel_anim_x = tx;
-            self.sel_anim_y = ty;
+            self.sel_anim.snap(tx, ty);
             self.sel_anim_init = true;
-        } else if (tx - self.sel_anim_x).abs() > 0.35 || (ty - self.sel_anim_y).abs() > 0.35 {
-            let k = 1.0 - (-28.0 * dt).exp();
-            self.sel_anim_x += (tx - self.sel_anim_x) * k;
-            self.sel_anim_y += (ty - self.sel_anim_y) * k;
-            self.dirty = true;
         } else {
-            self.sel_anim_x = tx;
-            self.sel_anim_y = ty;
+            self.sel_anim.set_target(tx, ty);
+            if self.sel_anim.step(dt, crate::spring::SpringConfig::PILL_GLIDE) {
+                self.dirty = true;
+            }
         }
 
         if !self.dirty {
@@ -743,8 +735,8 @@ impl AltTabSwitcher {
         }
         draw_soft_glow_ellipse(
             &d2d,
-            self.sel_anim_x + tw * 0.5,
-            self.sel_anim_y + th * 0.5,
+            self.sel_anim.x.pos + tw * 0.5,
+            self.sel_anim.y.pos + th * 0.5,
             tw * 0.65,
             th * 0.55,
             ar,
@@ -755,10 +747,10 @@ impl AltTabSwitcher {
 
         // 2. Smoothly Gliding Frosted-Glass Active Selection Plate (240 Hz!)
         let sel_r = D2D_RECT_F {
-            left: self.sel_anim_x,
-            top: self.sel_anim_y,
-            right: self.sel_anim_x + tw,
-            bottom: self.sel_anim_y + th,
+            left: self.sel_anim.x.pos,
+            top: self.sel_anim.y.pos,
+            right: self.sel_anim.x.pos + tw,
+            bottom: self.sel_anim.y.pos + th,
         };
         if let Some(sb) = linear_gradient_brush(
             &d2d,

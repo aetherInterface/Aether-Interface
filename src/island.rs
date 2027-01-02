@@ -457,7 +457,7 @@ impl IslandWindow {
         }
 
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.033);
+        let dt = crate::motion::frame_dt();
         self.last_frame = now;
 
         // Strictly SW_HIDE during true fullscreen games on the Primary Monitor only.
@@ -718,35 +718,34 @@ impl IslandWindow {
             (150.0, 30.0)
         };
 
-        // Silky Apple critically-damped spring physics (240 Hz!)
-        let stiffness = 300.0f32;
-        let damping = 30.0f32;
-        let aw = stiffness * (target_w - self.cur_w) - damping * self.vel_w;
-        let ah = stiffness * (target_h - self.cur_h) - damping * self.vel_h;
-        self.vel_w += aw * dt;
-        self.vel_h += ah * dt;
-        self.cur_w += self.vel_w * dt;
-        self.cur_h += self.vel_h * dt;
-
-        let moving = (target_w - self.cur_w).abs() > 0.25
-            || (target_h - self.cur_h).abs() > 0.25
-            || self.vel_w.abs() > 0.8
-            || self.vel_h.abs() > 0.8;
-
-        if !moving {
-            self.cur_w = target_w;
-            self.cur_h = target_h;
-            self.vel_w = 0.0;
-            self.vel_h = 0.0;
-        } else {
+        // Silky Apple sub-stepped spring morph physics (unified motion engine!)
+        let mut sp_w = crate::spring::Spring1D {
+            pos: self.cur_w,
+            vel: self.vel_w,
+            target: target_w,
+        };
+        let mut sp_h = crate::spring::Spring1D {
+            pos: self.cur_h,
+            vel: self.vel_h,
+            target: target_h,
+        };
+        let w_changed = sp_w.step(dt, crate::spring::SpringConfig::ISLAND_MORPH);
+        let h_changed = sp_h.step(dt, crate::spring::SpringConfig::ISLAND_MORPH);
+        self.cur_w = sp_w.pos;
+        self.vel_w = sp_w.vel;
+        self.cur_h = sp_h.pos;
+        self.vel_h = sp_h.vel;
+        if w_changed || h_changed {
             self.dirty = true;
         }
+        let moving = sp_w.is_moving(crate::spring::SpringConfig::ISLAND_MORPH)
+            || sp_h.is_moving(crate::spring::SpringConfig::ISLAND_MORPH);
 
         // Smooth equalizer animation: 60 FPS when expanded (22-bar spectrum), 30 FPS when collapsed & visible (0% CPU when slid_hidden!)
         if live.media.is_playing && !self.slid_hidden {
             self.eq_phase += dt * 7.8;
             let target_peak = live.audio_peak.max(0.30);
-            self.eq_smooth_peak += (target_peak - self.eq_smooth_peak) * (1.0 - (-12.0 * dt).exp());
+            self.eq_smooth_peak = crate::motion::approach(self.eq_smooth_peak, target_peak, 12.0, dt);
             let eq_interval = if self.expanded {
                 Duration::from_millis(16)
             } else {
@@ -792,7 +791,7 @@ impl IslandWindow {
         let target_tab_idx = self.active_tab.index() as f32;
         let mut tab_moving = false;
         if (target_tab_idx - self.tab_pill_idx).abs() > 0.004 {
-            self.tab_pill_idx += (target_tab_idx - self.tab_pill_idx) * (1.0 - (-24.0 * dt).exp());
+            self.tab_pill_idx = crate::motion::approach(self.tab_pill_idx, target_tab_idx, 24.0, dt);
             if (target_tab_idx - self.tab_pill_idx).abs() <= 0.004 {
                 self.tab_pill_idx = target_tab_idx;
             } else {
@@ -801,7 +800,7 @@ impl IslandWindow {
             self.dirty = true;
         }
         if (1.0 - self.tab_fade).abs() > 0.005 {
-            self.tab_fade += (1.0 - self.tab_fade) * (1.0 - (-22.0 * dt).exp());
+            self.tab_fade = crate::motion::approach(self.tab_fade, 1.0, 22.0, dt);
             if (1.0 - self.tab_fade).abs() <= 0.005 {
                 self.tab_fade = 1.0;
             } else {
@@ -836,7 +835,7 @@ impl IslandWindow {
         if dh.abs() > 0.002 {
             // Silky Apple hide/reveal easing (~320 ms smooth dissolve out, ~190 ms crisp spring in)
             let rate = if want_dodge { 9.5 } else { 15.5 };
-            self.hide_progress += dh * (1.0 - (-rate * dt).exp());
+            self.hide_progress = crate::motion::approach(self.hide_progress, target_hide, rate, dt);
             if (target_hide - self.hide_progress).abs() <= 0.002 {
                 self.hide_progress = target_hide;
             }

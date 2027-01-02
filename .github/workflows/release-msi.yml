@@ -54,7 +54,23 @@ jobs:
         run: |
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$ver") { throw 'Tag and Cargo version differ' }
+          if ($ver -match '^(\d+)\.(\d+)\.(\d+)$') {
+            $msiVer = $ver
+          } elseif ($ver -match '^(\d+)\.(\d+)\.(\d+)-[^\d]*(\d+)?$') {
+            $maj = [int]$Matches[1]
+            $min = [int]$Matches[2]
+            $pat = [int]$Matches[3]
+            $pre = if ($Matches[4]) { [int]$Matches[4] } else { 1 }
+            if ($maj -gt 0 -and $min -eq 0 -and $pat -eq 0) {
+              $msiVer = "$($maj - 1).99.$pre"
+            } else {
+              $msiVer = "$maj.$min.$pat"
+            }
+          } else {
+            throw "Unsupported version format for MSI: $ver"
+          }
           "version=$ver" >> $env:GITHUB_OUTPUT
+          "msi_version=$msiVer" >> $env:GITHUB_OUTPUT
       - name: Build MSI
         shell: pwsh
         run: |
@@ -71,7 +87,8 @@ jobs:
           if (!(Test-Path "$wix\candle.exe")) { throw 'WiX 3.14 is required' }
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $ver = "${{ steps.meta.outputs.version }}"
-          & "$wix\candle.exe" -nologo -arch x64 "-dProductVersion=$ver" -out dist\AetherInterface.wixobj installer\AetherInterface.wxs
+          $msiVer = "${{ steps.meta.outputs.msi_version }}"
+          & "$wix\candle.exe" -nologo -arch x64 "-dProductVersion=$msiVer" -out dist\AetherInterface.wixobj installer\AetherInterface.wxs
           if ($LASTEXITCODE) { throw 'candle failed' }
           & "$wix\light.exe" -nologo -ext WixUIExtension -spdb -sice:ICE61 -sice:ICE91 -out "dist\AetherInterface-$ver-x64.msi" dist\AetherInterface.wixobj
           if ($LASTEXITCODE) { throw 'light failed' }
@@ -94,6 +111,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body_path: release-notes.md
           fail_on_unmatched_files: true
           files: |

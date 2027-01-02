@@ -429,6 +429,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     restore_windows_taskbar();
                     if app.cfg.show_menu_bar {
                         app.menu_bar.sync_config(&app.cfg);
+                motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
                         let _ = apply_all_monitors_work_area(
                             false,
                             app.menu_bar.reserved_top_px(&app.cfg),
@@ -626,6 +627,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
             }
             AppAction::ApplyConfigChanges => {
                 app.menu_bar.sync_config(&app.cfg);
+                motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
                 if app.cfg.hide_taskbar {
                     hide_windows_taskbar(
                         app.cfg.reclaim_work_area,
@@ -637,6 +639,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     restore_windows_taskbar();
                     if app.cfg.show_menu_bar {
                         app.menu_bar.sync_config(&app.cfg);
+                motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
                         let _ = apply_all_monitors_work_area(
                             false,
                             app.menu_bar.reserved_top_px(&app.cfg),
@@ -871,6 +874,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                             app.island.reposition(&app.cfg);
                             app.island.mark_dirty();
                             app.menu_bar.sync_config(&app.cfg);
+                motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
                             if app.cfg.hide_taskbar {
                                 hide_windows_taskbar(
                                     app.cfg.reclaim_work_area,
@@ -882,6 +886,7 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                                 restore_windows_taskbar();
                                 if app.cfg.show_menu_bar {
                                     app.menu_bar.sync_config(&app.cfg);
+                motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
                                     let _ = apply_all_monitors_work_area(
                                         false,
                                         app.menu_bar.reserved_top_px(&app.cfg),
@@ -919,8 +924,9 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     .unwrap_or((0.0, 0.0, "GPU N/A".to_string()));
                 let (slots, loaded) = app.dock.icon_counts();
                 let diag = format!(
-                    "Aether Interface Pro v{} | Direct2D 240Hz | RAM: {:.2} MB | CPU: {:.2}% | {} | Display: {}x{} | Dock: {}/{} icons | Desktop Icons: {} | Active Widgets: {} | Taskbar Hidden: {} | Caffeine: {}",
+                    "Aether Interface Pro v{} | Direct2D {:.0}Hz | RAM: {:.2} MB | CPU: {:.2}% | {} | Display: {}x{} | Dock: {}/{} icons | Desktop Icons: {} | Active Widgets: {} | Taskbar Hidden: {} | Caffeine: {} | {}",
                     CURRENT_VERSION,
+                    motion::refresh_hz(),
                     ram_mb,
                     cpu_pct,
                     gpu_str,
@@ -932,11 +938,37 @@ pub(super) fn process_actions_inner(app: &mut AppState) {
                     app.widgets.active_count(),
                     app.cfg.hide_taskbar,
                     app.keep_awake,
+                    motion::perf_report(),
                 );
                 copy_text_to_clipboard(&diag);
                 app.island.show_toast(
                     tr(app.cfg.language, "Diagnóstico copiado", "Diagnostics copied").into(),
                     [48, 209, 88],
+                );
+            }
+            AppAction::ToggleReduceMotion => {
+                app.cfg.reduce_motion = !app.cfg.reduce_motion;
+                app.cfg.save();
+                motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
+                app.settings.dirty = true;
+                app.island.show_toast(
+                    if app.cfg.reduce_motion {
+                        tr(app.cfg.language, "Reducir movimiento activado", "Reduce Motion ON").into()
+                    } else {
+                        tr(app.cfg.language, "Animaciones completas activadas", "Full animations ON").into()
+                    },
+                    app.cfg.accent_rgb(),
+                );
+            }
+            AppAction::TogglePerfHud => {
+                app.perf_hud.toggle();
+                app.island.show_toast(
+                    if app.perf_hud.visible {
+                        tr(app.cfg.language, "Perf HUD activado (Ctrl+Alt+Shift+F)", "Perf HUD ON (Ctrl+Alt+Shift+F)").into()
+                    } else {
+                        tr(app.cfg.language, "Perf HUD oculto", "Perf HUD hidden").into()
+                    },
+                    [56, 189, 248],
                 );
             }
             AppAction::CheckForUpdates { silent } => {

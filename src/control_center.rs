@@ -668,10 +668,7 @@ impl ControlCenterWindow {
             return;
         }
         let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_anim)
-            .as_secs_f32()
-            .clamp(0.001, 0.033);
+        let dt = crate::motion::frame_dt();
         self.last_anim = now;
 
         let slide_cfg = if self.closing {
@@ -720,10 +717,9 @@ impl ControlCenterWindow {
             self.sliders_init = true;
             self.sliders_moving = false;
         } else {
-            let ks = 1.0 - (-26.0 * dt).exp();
             let mut sm = false;
             if (target_b - self.disp_bright).abs() > 0.004 {
-                self.disp_bright += (target_b - self.disp_bright) * ks;
+                self.disp_bright = crate::motion::approach(self.disp_bright, target_b, 26.0, dt);
                 if (target_b - self.disp_bright).abs() <= 0.004 {
                     self.disp_bright = target_b;
                 } else {
@@ -734,7 +730,7 @@ impl ControlCenterWindow {
                 self.disp_bright = target_b;
             }
             if (target_v - self.disp_vol).abs() > 0.004 {
-                self.disp_vol += (target_v - self.disp_vol) * ks;
+                self.disp_vol = crate::motion::approach(self.disp_vol, target_v, 26.0, dt);
                 if (target_v - self.disp_vol).abs() <= 0.004 {
                     self.disp_vol = target_v;
                 } else {

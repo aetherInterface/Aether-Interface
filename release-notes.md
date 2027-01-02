@@ -1,13 +1,13 @@
-## Aether Interface Pro v6.0.2 — Estabilidad Total (0 % CPU en Explorer y Aether) & AppBars Nativos Multimonitor
+## Aether Interface Pro v7.0.0-beta.1 (Pre-release · Fases 0 y 1)
 
-Actualización de estabilidad **`v6.0.2`** verificada en vivo en Windows 10 multimonitor: elimina por completo tanto el bucle de `explorer.exe` introducido en `v6.0.0` como un bucle oculto del hilo principal de la Isla Dinámica al reproducir vídeo/música en segundo plano, logrando **0 % de CPU en Explorer**, **consumo mínimo de CPU en Aether** y **`0 px` de hueco inferior en todos los monitores**.
+Primera versión de prueba de la serie **v7** (marcada como **Pre-release**: no se entrega automáticamente a los usuarios estables de `v6.0.2`).
 
-### Correcciones clave en v6.0.2
-- **Corregido el 100 % de uso de 1 núcleo en la Isla Dinámica en reposo**: `IslandWindow::is_dirty()` ahora respeta `slid_hidden` (y omite las animaciones del ecualizador mientras la Isla está oculta), eliminando un giro sin pausa del bucle de eventos cuando se reproducía contenido (Netflix, YouTube, Spotify) con la Isla replegada. Además, el bucle principal protege cualquier repintado pendiente con `DwmFlush()`.
-- **0.0 % CPU en `explorer.exe` con AppBars Win32 nativos por monitor**: Cada monitor con Barra de Menú superior registra su propio AppBar nativo (`SHAppBarMessage(ABM_NEW / ABM_QUERYPOS / ABM_SETPOS)`), eliminando todas las peleas de `SPI_SETWORKAREA` / `ABN_POSCHANGED` contra `Shell_TrayWnd` y dejando `0 px` de hueco inferior en Monitor 1, Monitor 2 y pantallas adicionales (Maximizar, Aero Snap `Win + ← / →`, Chromium/Electron y UWP).
-- **Recuperación automática tras reinicio de Explorer (`TaskbarCreated`)** y comprobación optimizada de monitor activo (`180 ms`) para animaciones fluidas a `240 Hz`.
+### Fase 0 — Base de telemetría y canal beta
+- **Perf HUD en vivo (`Ctrl + Alt + Shift + F` / `--perf-hud` / Ajustes → Actualizaciones):** cápsula flotante Liquid Glass sin consumo cuando está cerrada (`0 MB`), con tasa de refresco real de DWM (`Hz`), percentiles `p50 / p95 / p99` de intervalo de fotograma, coste `UI p99`, porcentaje de fotogramas perdidos, gráfica en tiempo real frente al presupuesto de fotograma y consumo de RAM/CPU.
+- **Métricas reproducibles (`--perf-report`, `--perf-reset`, `--benchmark`):** exportación directa del informe de rendimiento y diagnóstico ampliado.
+- **Pipeline Pre-release seguro:** las etiquetas `v7.0.0-beta.N` generan un `.msi` con versión numérica ascendente (`6.99.N` → `7.0.0`) y se publican como *Pre-release* en GitHub.
 
-### Todo lo incluido en la serie v6.0
-- **Espacio inferior `0 px` en todos los monitores en Windows 10 y Windows 11**, con restauración 100 % limpia al salir o pulsar `Ctrl + Alt + T`.
-- **Barra de Menú macOS 26 Tahoe en todos los monitores** con auto-ocultado fullscreen independiente por pantalla y **Chips Studio en vivo** (Now Playing con ecualizador, Clima, Telemetría `CPU/RAM/GPU` y alerta de micrófono silenciado).
-- **Fluid Dock Multimonitor** (opcional en Ajustes → Dock) y **Teletransporte instantáneo de ventanas entre monitores (`Ctrl + Alt + Shift + → / ←`)**.
+### Fase 1 — Motor de movimiento unificado (`motion.rs` + `spring.rs`)
+- **Reloj único alineado al VSync real (`DwmGetCompositionTimingInfo`):** elimina el salto de `33 ms` en el primer fotograma tras reposo que provocaba microtirones al iniciar animaciones a 144/240 Hz.
+- **Física de resorte unificada estilo Apple:** soporte `SpringConfig::from_apple(response, damping_ratio)`, `Spring2D` (ya activo en el resaltado de Alt + Tab), `SpringColor`, escalonado (*stagger*) y migración de los 18 `dt.clamp`, 9 suavizados `exp()` y 3 resortes manuales de Dock, Isla Dinámica, Barra de Menú, Centro de Control, Alt+Tab, Bloqueo y Ajustes.
+- **Accesibilidad *Reducir movimiento*:** respeta automáticamente la opción de Windows *"Mostrar animaciones en Windows"* (`SPI_GETCLIENTAREAANIMATION`) e incluye interruptor propio en Ajustes.

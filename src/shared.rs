@@ -337,6 +337,8 @@ pub enum AppAction {
     ExportConfig,
     ImportConfig,
     CopyDiagnostics,
+    ToggleReduceMotion,
+    TogglePerfHud,
     CheckForUpdates { silent: bool },
     DownloadAndInstallUpdate,
     QuitAndRestore,

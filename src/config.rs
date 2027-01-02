@@ -414,6 +414,7 @@ pub struct AppConfig {
     pub hot_corner_br: HotCornerAction,
     pub auto_check_updates: bool,
     pub update_feed_url: String,
+    pub reduce_motion: bool,
 
     // Dock
     pub show_dock: bool,
@@ -518,6 +519,7 @@ impl Default for AppConfig {
             hot_corner_br: HotCornerAction::ToggleWidgets,
             auto_check_updates: true,
             update_feed_url: crate::updater::DEFAULT_UPDATE_FEED_URL.to_string(),
+            reduce_motion: false,
 
             show_dock: true,
             dock_icon_size: 48.0,

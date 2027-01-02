@@ -67,7 +67,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     IsZoomed, PostMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, SwitchToThisWindow, SystemParametersInfoW,
     ASFW_ANY, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_TOP,
-    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_GETWORKAREA, SPI_SETWORKAREA,
+    LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, SPIF_SENDCHANGE, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETWORKAREA, SPI_SETWORKAREA,
     SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WM_CLOSE, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_LAYERED,
@@ -75,6 +76,25 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::config::{AppConfig, RecoveryState};
+
+/// Returns `true` if Windows "Show animations in Windows" (`SPI_GETCLIENTAREAANIMATION`)
+/// is disabled by the user in Accessibility / Visual Effects settings.
+pub fn system_prefers_reduced_motion() -> bool {
+    let mut anim_enabled = BOOL(1);
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut anim_enabled as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            return !anim_enabled.as_bool();
+        }
+    }
+    false
+}
 
 /// Resolves Windows known folders, including redirected OneDrive locations.
 pub fn known_folder(id: &windows::core::GUID) -> Option<std::path::PathBuf> {

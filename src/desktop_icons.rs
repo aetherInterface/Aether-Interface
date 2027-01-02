@@ -754,10 +754,7 @@ impl DesktopIconManager {
         for ic in self.icons.values_mut() {
             ic.hover_spring.set_target(if ic.hovered { 1.0 } else { 0.0 });
             if ic.hover_spring.is_moving(SpringConfig::TACTILE_ORB) {
-                let dt = anim_now
-                    .duration_since(ic.last_anim)
-                    .as_secs_f32()
-                    .clamp(0.001, 0.033);
+                let dt = crate::motion::frame_dt();
                 ic.last_anim = anim_now;
                 if ic.hover_spring.step(dt, SpringConfig::TACTILE_ORB) {
                     ic.dirty = true;

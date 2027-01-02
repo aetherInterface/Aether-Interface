@@ -510,10 +510,7 @@ impl MenuBarWindow {
         }
 
         let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_frame)
-            .as_secs_f32()
-            .clamp(0.001, 0.033);
+        let dt = crate::motion::frame_dt();
         self.last_frame = now;
 
         // Global state change detection (broadcasts dirty across all monitor bars)
@@ -639,7 +636,7 @@ impl MenuBarWindow {
             let mut moved = false;
             let diff = target_h - bar.hide_progress;
             if diff.abs() > 0.004 {
-                bar.hide_progress += diff * (1.0 - (-24.0 * dt).exp());
+                bar.hide_progress = crate::motion::approach(bar.hide_progress, target_h, 24.0, dt);
                 if (target_h - bar.hide_progress).abs() <= 0.004 {
                     bar.hide_progress = target_h;
                 }

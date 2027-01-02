@@ -534,8 +534,7 @@ impl SettingsWindow {
         let entry = self.switch_anim.entry(key).or_insert(target);
         let diff = target - *entry;
         if diff.abs() > 0.004 {
-            let k = 1.0 - (-24.0 * self.frame_dt).exp();
-            *entry += diff * k;
+            *entry = crate::motion::approach(*entry, target, 24.0, self.frame_dt);
             if (target - *entry).abs() <= 0.004 {
                 *entry = target;
             } else {
@@ -2472,15 +2471,23 @@ impl SettingsWindow {
         );
         y += notes_h + 14.0;
 
-        // 3. Auto-Check Toggle + Editable Update Feed URL Card
-        self.draw_group_box(d2d, c.left, y, w, 122.0);
-        let gy = self.draw_toggle_in_group(
+        // 3. Auto-Check Toggle + Reduce Motion + Editable Update Feed URL Card
+        self.draw_group_box(d2d, c.left, y, w, 158.0);
+        let gy0 = self.draw_toggle_in_group(
             gfx, d2d, c.left, y, w,
             tr(lang, "Buscar actualizaciones automáticamente al iniciar", "Automatically check for updates on startup"),
             "",
             cfg.auto_check_updates,
             ControlAction::ToggleAutoUpdates,
             false,
+        );
+        let gy = self.draw_toggle_in_group(
+            gfx, d2d, c.left, gy0, w,
+            tr(lang, "Reducir movimiento (accesibilidad y ahorro)", "Reduce Motion (calm instant transitions)"),
+            "",
+            cfg.reduce_motion,
+            ControlAction::ToggleReduceMotion,
+            true,
         );
         self.draw_row_divider(d2d, c.left, gy, w);
         let url_val = self.update_url_buf.clone();
@@ -2500,19 +2507,27 @@ impl SettingsWindow {
         );
 
         // 4. Bottom utility buttons
+        let bw = (w - 20.0) / 3.0;
         self.draw_button(
             gfx, d2d,
-            D2D_RECT_F { left: c.left, top: c.bottom - 38.0, right: c.left + 230.0, bottom: c.bottom },
-            tr(lang, "Restaurar URL por defecto", "Reset default feed URL"),
+            D2D_RECT_F { left: c.left, top: c.bottom - 38.0, right: c.left + bw, bottom: c.bottom },
+            tr(lang, "Restaurar URL", "Reset feed URL"),
             rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.90),
             ControlAction::ResetUpdateUrl,
         );
         self.draw_button(
             gfx, d2d,
-            D2D_RECT_F { left: c.left + 242.0, top: c.bottom - 38.0, right: c.left + 470.0, bottom: c.bottom },
-            tr(lang, "Abrir carpeta del ejecutable", "Open install folder"),
+            D2D_RECT_F { left: c.left + bw + 10.0, top: c.bottom - 38.0, right: c.left + bw * 2.0 + 10.0, bottom: c.bottom },
+            tr(lang, "Abrir carpeta", "Open folder"),
             rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.90),
             ControlAction::OpenInstallFolder,
+        );
+        self.draw_button(
+            gfx, d2d,
+            D2D_RECT_F { left: c.right - bw, top: c.bottom - 38.0, right: c.right, bottom: c.bottom },
+            "Perf HUD (Ctrl+Alt+Shift+F)",
+            rgba(ar, ag, ab, 0.24), rgba(255, 255, 255, 0.95),
+            ControlAction::TogglePerfHud,
         );
     }
 

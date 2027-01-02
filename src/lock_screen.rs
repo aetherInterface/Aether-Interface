@@ -410,9 +410,8 @@ impl LockScreenWindow {
             return;
         }
 
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.0005, 0.033);
-        self.last_frame = now;
+        let dt = crate::motion::frame_dt();
+        self.last_frame = Instant::now();
 
         let lt = unsafe { GetLocalTime() };
         if lt.wMinute != self.last_minute {
@@ -1461,17 +1460,14 @@ fn ease_out_quart(t: f32) -> f32 {
     1.0 - u * u * u * u
 }
 
-/// Critically-damped spring return for abandoned swipe-up gestures (silky 240 Hz bounce-back).
+/// Critically-damped spring return for abandoned swipe-up gestures (unified sub-stepped solver).
 fn step_spring_return(pos: f32, vel: f32, dt: f32) -> (f32, f32) {
-    let stiffness = 420.0f32;
-    let damping = 32.0f32;
-    let acc = -stiffness * pos - damping * vel;
-    let nv = vel + acc * dt;
-    let np = pos + nv * dt;
-    if np.abs() < 0.35 && nv.abs() < 2.0 {
+    let mut sp = crate::spring::Spring1D { pos, vel, target: 0.0 };
+    sp.step(dt, crate::spring::SpringConfig::BOUNCY);
+    if !sp.is_moving(crate::spring::SpringConfig::BOUNCY) {
         (0.0, 0.0)
     } else {
-        (np.min(18.0), nv)
+        (sp.pos.min(18.0), sp.vel)
     }
 }
 

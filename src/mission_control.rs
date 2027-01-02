@@ -458,12 +458,8 @@ impl MissionControlWindow {
         if !self.visible {
             return;
         }
-        let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_anim)
-            .as_secs_f32()
-            .clamp(0.001, 0.033);
-        self.last_anim = now;
+        let dt = crate::motion::frame_dt();
+        self.last_anim = Instant::now();
         let fade_moved = self.alpha_spring.step(dt, SpringConfig::SCALAR_FAST);
 
         if self.closing {

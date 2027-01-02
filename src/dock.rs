@@ -561,7 +561,7 @@ impl DockWindow {
         }
 
         let now = Instant::now();
-        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.033);
+        let dt = crate::motion::frame_dt();
         self.last_frame = now;
 
         let mut pt = POINT::default();
@@ -651,19 +651,21 @@ impl DockWindow {
             self.dirty = true;
         }
 
-        // Critically-damped spring for ultra-smooth macOS hide/reveal slide
+        // Unified critically-damped spring for ultra-smooth macOS hide/reveal slide
         let target_h = if self.target_hidden { 1.0 } else { 0.0 };
-        let dh = target_h - self.hide_progress;
         let mut still_moving = false;
-        if dh.abs() > 0.002 || self.hide_vel.abs() > 0.01 {
-            let accel = 260.0 * dh - 30.0 * self.hide_vel;
-            self.hide_vel += accel * dt;
-            self.hide_progress = (self.hide_progress + self.hide_vel * dt).clamp(0.0, 1.05);
-            still_moving = true;
+        let mut hide_sp = Spring1D {
+            pos: self.hide_progress,
+            vel: self.hide_vel,
+            target: target_h,
+        };
+        if hide_sp.step(dt, SpringConfig::HIDE_SLIDE) {
+            self.hide_progress = hide_sp.pos.clamp(0.0, 1.05);
+            self.hide_vel = hide_sp.vel;
             self.dirty = true;
-        } else {
-            self.hide_progress = target_h;
-            self.hide_vel = 0.0;
+        }
+        if hide_sp.is_moving(SpringConfig::HIDE_SLIDE) {
+            still_moving = true;
         }
 
         // Periodically refresh Recycle Bin full/empty status (every 4s, ~0% CPU)

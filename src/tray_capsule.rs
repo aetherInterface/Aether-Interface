@@ -460,15 +460,11 @@ impl TrayCapsuleWindow {
                 self.pop_apps = collect_background_apps(own_pid);
                 self.pop_dirty = true;
             }
-            let now = Instant::now();
-            let dt = now
-                .duration_since(self.pop_last_anim)
-                .as_secs_f32()
-                .clamp(0.001, 0.033);
-            self.pop_last_anim = now;
+            let dt = crate::motion::frame_dt();
+            self.pop_last_anim = Instant::now();
             let mut fade_moved = false;
             if self.pop_fade < 0.995 {
-                self.pop_fade += (1.0 - self.pop_fade) * (1.0 - (-24.0 * dt).exp());
+                self.pop_fade = crate::motion::approach(self.pop_fade, 1.0, 24.0, dt);
                 if self.pop_fade >= 0.995 {
                     self.pop_fade = 1.0;
                 }

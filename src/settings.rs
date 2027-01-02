@@ -180,6 +180,8 @@ enum ControlAction {
     TriggerLockNow,
 
     ToggleAutoUpdates,
+    ToggleReduceMotion,
+    TogglePerfHud,
     CheckUpdates,
     InstallUpdate,
     ResetUpdateUrl,
@@ -480,9 +482,8 @@ impl SettingsWindow {
         if !self.visible {
             return;
         }
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_anim).as_secs_f32().clamp(0.001, 0.033);
-        self.last_anim = now;
+        let dt = crate::motion::frame_dt();
+        self.last_anim = Instant::now();
         self.frame_dt = dt;
         let slide_cfg = if self.closing {
             SpringConfig::PANEL_CLOSE
@@ -1525,6 +1526,12 @@ impl SettingsWindow {
                         ControlAction::ToggleAutoUpdates => {
                             cfg.auto_check_updates = !cfg.auto_check_updates;
                             cfg.save();
+                        }
+                        ControlAction::ToggleReduceMotion => {
+                            actions.push(AppAction::ToggleReduceMotion);
+                        }
+                        ControlAction::TogglePerfHud => {
+                            actions.push(AppAction::TogglePerfHud);
                         }
                         ControlAction::CheckUpdates => {
                             actions.push(AppAction::CheckForUpdates { silent: false });

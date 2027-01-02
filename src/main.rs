@@ -30,8 +30,10 @@ mod macos_cursor;
 mod media_audio;
 mod menu_bar;
 mod mission_control;
+mod motion;
 mod net_data;
 mod osd_hud;
+mod perf_hud;
 mod power_dialog;
 mod quick_look;
 mod settings;
@@ -110,6 +112,7 @@ use crate::menu_bar::MenuBarWindow;
 use crate::mission_control::MissionControlWindow;
 use crate::net_data::{default_stocks, fetch_stock_quote, fetch_weather, url_encode_simple};
 use crate::osd_hud::{OsdHudWindow, OsdKind};
+use crate::perf_hud::PerfHudWindow;
 use crate::power_dialog::PowerDialogWindow;
 use crate::quick_look::QuickLookWindow;
 use crate::settings::{SettingsTab, SettingsWindow};
@@ -125,7 +128,8 @@ use crate::shell::{
     restore_all_windows_ui, restore_windows_taskbar, resume_wallpaper_engine_if_running,
     set_desktop_icons_visible, set_keep_awake, set_start_with_windows, set_windows_dark_mode,
     set_windows_power_plan, should_dock_auto_hide_on_monitor, snap_foreground_window,
-    snap_window_hwnd, snapshot_original_work_areas_if_unset, unclip_cursor_if_stuck,
+    snap_window_hwnd, snapshot_original_work_areas_if_unset, system_prefers_reduced_motion,
+    unclip_cursor_if_stuck,
 };
 use crate::siri::{
     normalize_voice, parse_siri_chain, play_song_on_pc, resolve_builtin_app_alias, SearchEngine,
@@ -204,6 +208,7 @@ const HK_MISSION_CONTROL: i32 = 15;
 const HK_STUDIO_SCREENSHOT: i32 = 16;
 const HK_MOVE_MON_NEXT: i32 = 17;
 const HK_MOVE_MON_PREV: i32 = 18;
+const HK_PERF_HUD: i32 = 19;
 
 struct RestoreGuard;
 impl Drop for RestoreGuard {
@@ -225,6 +230,7 @@ struct AppState {
     menu_bar: MenuBarWindow,
     mission_control: MissionControlWindow,
     osd_hud: OsdHudWindow,
+    perf_hud: PerfHudWindow,
     widgets: WidgetManager,
     desktop_icons: DesktopIconManager,
     settings: SettingsWindow,
@@ -680,6 +686,7 @@ fn spawn_net_fetch(
 mod actions;
 use actions::*;
 fn tick_frame(app: &mut AppState) -> bool {
+    let _frame_dt = motion::begin_frame();
     let now = Instant::now();
 
     if let Some(until) = app.benchmark_until {
@@ -691,8 +698,9 @@ fn tick_frame(app: &mut AppState) -> bool {
             };
             if let Ok(live) = app.media_svc.state.lock() {
                 let (slots, loaded) = app.dock.icon_counts();
+                let perf_line = motion::perf_report();
                 let report = format!(
-                    "BENCHMARK_OK ram_mb={:.2} cpu_pct={:.2} avg_frame_ms={:.3} frames={} dodge_dock={} dock_slots={} icons_loaded={}\n",
+                    "BENCHMARK_OK ram_mb={:.2} cpu_pct={:.2} avg_frame_ms={:.3} frames={} dodge_dock={} dock_slots={} icons_loaded={}\n{}\n",
                     live.telemetry.own_ram_mb,
                     live.telemetry.own_cpu_pct,
                     avg_ms,
@@ -700,6 +708,7 @@ fn tick_frame(app: &mut AppState) -> bool {
                     app.should_dodge_dock,
                     slots,
                     loaded,
+                    perf_line,
                 );
                 let _ = std::fs::write(config::app_data_dir().join("benchmark.txt"), report);
             }
@@ -878,6 +887,8 @@ fn tick_frame(app: &mut AppState) -> bool {
             );
             app.dock.refresh_apps(&app.gfx, &app.cfg);
         }
+        // Keep Reduce Motion synced with Windows "Show animations in Windows" accessibility toggle
+        motion::set_reduce_motion(app.cfg.reduce_motion || system_prefers_reduced_motion());
         app.spotlight.poll_clipboard_history(app.cfg.clipboard_history_enabled);
         if app.settings.visible {
             app.settings.dirty = true;
@@ -1044,6 +1055,8 @@ fn tick_frame(app: &mut AppState) -> bool {
     }
     app.osd_hud
         .tick_and_render(&mut app.gfx, &app.cfg, app.is_true_fullscreen);
+    app.perf_hud
+        .tick_and_render(&mut app.gfx, &app.cfg, &live_snap, app.avg_frame_ms);
     if let Some((_dst, lbl)) = app.snap_zones.tick_and_render(
         &mut app.gfx,
         &app.cfg,
@@ -1151,7 +1164,7 @@ fn tick_frame(app: &mut AppState) -> bool {
         app.bench_render_us_total += t0.elapsed().as_micros() as u64;
     }
 
-    app.dock.is_animating()
+    let still_anim = app.dock.is_animating()
         || app.dock_preview.is_animating()
         || app.island.is_animating()
         || app.menu_bar.is_animating()
@@ -1171,7 +1184,9 @@ fn tick_frame(app: &mut AppState) -> bool {
         || app.color_picker.is_animating()
         || app.lock_screen.is_animating()
         || app.desktop_icons.is_animating()
-        || app.widgets.is_animating()
+        || app.widgets.is_animating();
+    motion::record_present(still_anim || app.benchmark_until.is_some(), frame_ms);
+    still_anim
 }
 
 fn is_any_animating() -> bool {
@@ -1259,6 +1274,7 @@ unsafe extern "system" fn host_wnd_proc(
                     app.dock.sync_layout(&app.cfg);
                     app.island.reposition(&app.cfg);
                     app.menu_bar.reregister_appbars(&app.cfg);
+                    app.perf_hud.reposition();
                     app.tray_capsule.sync_config(&app.cfg);
                     if app.cfg.hide_taskbar {
                         install_taskbar_hide_hook(true);
@@ -1333,6 +1349,7 @@ unsafe extern "system" fn host_wnd_proc(
                             HK_STUDIO_SCREENSHOT => app.pending_actions.push(AppAction::CaptureStudioScreenshot),
                             HK_MOVE_MON_NEXT => app.pending_actions.push(AppAction::MoveWindowToMonitor(1)),
                             HK_MOVE_MON_PREV => app.pending_actions.push(AppAction::MoveWindowToMonitor(-1)),
+                            HK_PERF_HUD => app.pending_actions.push(AppAction::TogglePerfHud),
                             _ => {}
                         }
                         process_actions_inner(app);
@@ -1416,6 +1433,14 @@ unsafe extern "system" fn host_wnd_proc(
                             25 => app.pending_actions.push(AppAction::OpenSettingsTab(0)),
                             26 => app.pending_actions.push(AppAction::OpenFinder),
                             27 => app.pending_actions.push(AppAction::OpenSettingsTab(1)),
+                            28 => app.pending_actions.push(AppAction::TogglePerfHud),
+                            29 => {
+                                let _ = std::fs::write(
+                                    config::app_data_dir().join("perf_report.txt"),
+                                    format!("{}\n", motion::perf_report()),
+                                );
+                            }
+                            30 => motion::reset_perf_stats(),
                             _ => app.pending_actions.push(AppAction::OpenSettings),
                         }
                         process_actions_inner(app);
@@ -1632,6 +1657,7 @@ unsafe extern "system" fn host_wnd_proc(
                         app.dock.sync_layout(&app.cfg);
                         app.island.reposition(&app.cfg);
                         app.menu_bar.sync_config(&app.cfg);
+                        app.perf_hud.reposition();
                         app.tray_capsule.sync_config(&app.cfg);
                         if app.cfg.hide_taskbar {
                             hide_windows_taskbar(
@@ -1822,6 +1848,12 @@ fn main() {
             26
         } else if args.iter().any(|a| a == "--settings-appearance") {
             27
+        } else if args.iter().any(|a| a == "--perf-hud") {
+            28
+        } else if args.iter().any(|a| a == "--perf-report") {
+            29
+        } else if args.iter().any(|a| a == "--perf-reset") {
+            30
         } else {
             0
         };
@@ -1933,6 +1965,7 @@ fn main() {
         let _ = RegisterHotKey(host_hwnd, HK_STUDIO_SCREENSHOT, mods, b'P' as u32); // Ctrl + Alt + P -> Studio Instant Screenshot!
         let _ = RegisterHotKey(host_hwnd, HK_MOVE_MON_NEXT, mods | MOD_SHIFT, VK_RIGHT.0 as u32); // Ctrl + Alt + Shift + → -> Move window to next monitor!
         let _ = RegisterHotKey(host_hwnd, HK_MOVE_MON_PREV, mods | MOD_SHIFT, VK_LEFT.0 as u32); // Ctrl + Alt + Shift + ← -> Move window to prev monitor!
+        let _ = RegisterHotKey(host_hwnd, HK_PERF_HUD, mods | MOD_SHIFT, b'F' as u32); // Ctrl + Alt + Shift + F -> Live V7 Perf HUD!
     }
     if !benchmark_mode {
         cleanup_legacy_aether_cache();
@@ -1948,6 +1981,11 @@ fn main() {
     let mut island = IslandWindow::new(&gfx, &cfg).expect("IslandWindow init failed");
     let mission_control = MissionControlWindow::new().expect("MissionControlWindow init failed");
     let osd_hud = OsdHudWindow::new().expect("OsdHudWindow init failed");
+    let mut perf_hud = PerfHudWindow::new().expect("PerfHudWindow init failed");
+    if args.iter().any(|a| a == "--perf-hud") {
+        perf_hud.show();
+    }
+    motion::set_reduce_motion(cfg.reduce_motion || system_prefers_reduced_motion());
     let mut widgets = WidgetManager::new();
     let init_power_plan = query_active_power_plan();
     widgets.set_active_power_plan(init_power_plan);
@@ -2074,6 +2112,7 @@ fn main() {
         menu_bar,
         mission_control,
         osd_hud,
+        perf_hud,
         widgets,
         desktop_icons,
         settings,
@@ -2146,6 +2185,7 @@ fn main() {
                     timeBeginPeriod(1);
                     high_res_active = true;
                 }
+                motion::set_hot_loop(true);
                 while PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_QUIT {
                         quit = true;
@@ -2167,6 +2207,7 @@ fn main() {
                     let _ = DwmFlush();
                 }
             } else {
+                motion::set_hot_loop(false);
                 if high_res_active {
                     timeEndPeriod(1);
                     high_res_active = false;
@@ -2202,6 +2243,7 @@ fn main() {
         let _ = UnregisterHotKey(host_hwnd, HK_STUDIO_SCREENSHOT);
         let _ = UnregisterHotKey(host_hwnd, HK_MOVE_MON_NEXT);
         let _ = UnregisterHotKey(host_hwnd, HK_MOVE_MON_PREV);
+        let _ = UnregisterHotKey(host_hwnd, HK_PERF_HUD);
     }
 
     APP.with(|cell| {

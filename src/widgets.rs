@@ -516,10 +516,7 @@ impl WidgetManager {
             sw.hover_local = next_hl;
             sw.hover_spring.set_target(if sw.hovered && !sw.dragging { 1.0 } else { 0.0 });
             if sw.hover_spring.is_moving(SpringConfig::SCALAR_FAST) {
-                let dt = now
-                    .duration_since(sw.last_anim)
-                    .as_secs_f32()
-                    .clamp(0.001, 0.033);
+                let dt = crate::motion::frame_dt();
                 sw.last_anim = now;
                 if sw.hover_spring.step(dt, SpringConfig::SCALAR_FAST) {
                     sw.dirty = true;

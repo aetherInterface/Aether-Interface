@@ -382,12 +382,8 @@ impl SnapZonesBar {
     }
 
     fn render_frame(&mut self, gfx: &mut GfxContext, cfg: &AppConfig) {
-        let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_anim)
-            .as_secs_f32()
-            .clamp(0.001, 0.033);
-        self.last_anim = now;
+        let dt = crate::motion::frame_dt();
+        self.last_anim = Instant::now();
 
         let slide_cfg = if self.closing {
             SpringConfig::PANEL_CLOSE

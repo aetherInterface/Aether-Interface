@@ -231,10 +231,7 @@ impl OsdHudWindow {
         };
 
         let now = Instant::now();
-        let dt = now
-            .duration_since(self.last_anim)
-            .as_secs_f32()
-            .clamp(0.001, 0.033);
+        let dt = crate::motion::frame_dt();
         self.last_anim = now;
 
         let fading_out = now >= until;
